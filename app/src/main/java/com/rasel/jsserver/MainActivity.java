@@ -19,6 +19,7 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -47,6 +48,7 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private TextView status;
     private EditText portEdit;
+    private CheckBox tunnelCb;
     private LinearLayout listBox;
     private final Handler h = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -103,6 +105,15 @@ public class MainActivity extends Activity {
         prp.topMargin = dp(8);
         root.addView(portRow, prp);
 
+        tunnelCb = new CheckBox(this);
+        tunnelCb.setText("বাইরের লিংক চালু রাখুন (মোবাইল ডাটাতেও কাজ করবে)");
+        tunnelCb.setTextColor(FG);
+        tunnelCb.setTextSize(14);
+        tunnelCb.setChecked(prefs.getBoolean("tunnel", true));
+        LinearLayout.LayoutParams tcp = lp();
+        tcp.topMargin = dp(4);
+        root.addView(tunnelCb, tcp);
+
         LinearLayout r1 = hbox();
         r1.addView(btn("＋ .js / .zip যোগ করুন", ACCENT, BG, v -> pick()), weight());
         r1.addView(btn("বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), weight());
@@ -115,6 +126,10 @@ public class MainActivity extends Activity {
         r2.addView(btn("লগ", CARD, FG, v -> showLog()), weight());
         r2.addView(btn("ব্যাটারি", CARD, FG, v -> batterySettings()), weight());
         root.addView(r2, lp());
+
+        LinearLayout r3 = hbox();
+        r3.addView(btn("লিংক শেয়ার করুন", CARD, FG, v -> shareLink()), weight());
+        root.addView(r3, lp());
 
         TextView t = text("আপনার সার্ভারগুলো", 14, MUTED, true);
         LinearLayout.LayoutParams tp = lp();
@@ -158,7 +173,8 @@ public class MainActivity extends Activity {
 
     private void startServer(final String name) {
         final int port = port();
-        prefs.edit().putString("port", String.valueOf(port)).apply();
+        final boolean tunnel = tunnelCb.isChecked();
+        prefs.edit().putString("port", String.valueOf(port)).putBoolean("tunnel", tunnel).apply();
         File dir = ServerStore.dirOf(this, name);
         final String entry = ServerStore.findEntry(dir);
         if (entry == null) {
@@ -172,10 +188,11 @@ public class MainActivity extends Activity {
                     .putExtra("name", name)
                     .putExtra("dir", dir.getAbsolutePath())
                     .putExtra("entry", entry)
-                    .putExtra("port", port);
+                    .putExtra("port", port)
+                    .putExtra("tunnel", tunnel);
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
             else startService(i);
-            prefs.edit().putString("running", name).putInt("runningPort", port).apply();
+            prefs.edit().putString("running", name).putInt("runningPort", port).putBoolean("runningTunnel", tunnel).apply();
             startedAt = System.currentTimeMillis();
             lastSig = "";
             refresh();
@@ -247,12 +264,42 @@ public class MainActivity extends Activity {
                 .setPositiveButton("ঠিক আছে", null).show();
     }
 
-    private void copyLink() {
+    /** Public (tunnel) link written by the service, or null. */
+    private String publicUrl() {
+        try {
+            String name = prefs.getString("running", "");
+            if (name.isEmpty()) return null;
+            File f = new File(new File(getFilesDir(), "tunnel"), name + ".url");
+            if (!f.exists()) return null;
+            String s = ServerStore.tail(f, 300).trim();
+            return s.isEmpty() ? null : s;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String bestLink() {
+        String pub = publicUrl();
+        if (pub != null) return pub;
         List<String> urls = urls(prefs.getInt("runningPort", 3000));
-        if (urls.isEmpty()) return;
+        return urls.isEmpty() ? null : urls.get(0).split(" ")[0];
+    }
+
+    private void copyLink() {
+        String link = bestLink();
+        if (link == null) return;
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        cm.setPrimaryClip(ClipData.newPlainText("link", urls.get(0)));
-        toast("কপি হয়েছে: " + urls.get(0));
+        cm.setPrimaryClip(ClipData.newPlainText("link", link));
+        toast("কপি হয়েছে: " + link);
+    }
+
+    private void shareLink() {
+        String link = bestLink();
+        if (link == null) return;
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_TEXT, link);
+        startActivity(Intent.createChooser(i, "লিংক শেয়ার করুন"));
     }
 
     // ------------------------------------------------------------ state
@@ -281,6 +328,12 @@ public class MainActivity extends Activity {
         if (up) {
             sb.append("● চলছে");
             if (!running.isEmpty()) sb.append(" — ").append(running);
+            if (prefs.getBoolean("runningTunnel", false)) {
+                String pub = publicUrl();
+                if (pub != null) sb.append("\n\n🌐 বাইরের লিংক (মোবাইল ডাটাতেও চলবে):\n").append(pub);
+                else sb.append("\n\n🌐 বাইরের লিংক তৈরি হচ্ছে…");
+            }
+            sb.append("\n\nএকই WiFi-তে:");
             for (String u : urls(p)) sb.append("\n").append(u);
             sb.append("\n(ট্যাপ করলে লিংক কপি হবে)");
         } else if (starting) {

@@ -43,6 +43,11 @@ function save() {
   }, 500);
 }
 
+// real visitor IP when running behind a tunnel (cloudflare / ssh tunnels)
+function clientIp(req) {
+  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return req.headers['cf-connecting-ip'] || xf || req.socket.remoteAddress;
+}
 const lastSent = new Map(); // ip -> timestamp, simple spam guard
 const lastUpload = new Map();
 
@@ -371,7 +376,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && req.url.startsWith('/upload')) {
-    const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress;
+    const ip = clientIp(req);
     const now = Date.now();
     if (now - (lastUpload.get(ip) || 0) < 1500) { res.writeHead(429); return res.end(); }
     lastUpload.set(ip, now);
@@ -433,7 +438,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/send') {
-    const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress;
+    const ip = clientIp(req);
     const now = Date.now();
     if (now - (lastSent.get(ip) || 0) < 400) {
       res.writeHead(429); return res.end();

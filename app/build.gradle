@@ -51,3 +51,8 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    // pure-Java SSH client: used for the public tunnel (works on mobile data too)
+    implementation 'com.github.mwiede:jsch:0.2.17'
+}

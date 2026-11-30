@@ -41,6 +41,7 @@ public class NodeService extends Service {
         final String dir = intent.getStringExtra("dir");
         final String entry = intent.getStringExtra("entry");
         final int port = intent.getIntExtra("port", 3000);
+        final boolean tunnel = intent.getBooleanExtra("tunnel", false);
 
         Notification n = buildNotification(name + " · port " + port);
         if (Build.VERSION.SDK_INT >= 34) {
@@ -82,7 +83,44 @@ public class NodeService extends Service {
         }, "node-main", 4 * 1024 * 1024);
         t.start();
 
+        if (tunnel) {
+            final File urlFile = urlFileOf(name);
+            urlFile.getParentFile().mkdirs();
+            urlFile.delete();
+            final String base = name + " · port " + port;
+            new Tunnel().start(port, new Tunnel.Listener() {
+                @Override
+                public void onUrl(String url) {
+                    try {
+                        java.io.FileWriter w = new java.io.FileWriter(urlFile);
+                        w.write(url);
+                        w.close();
+                    } catch (Exception ignored) {
+                    }
+                    notifyText(url);
+                }
+
+                @Override
+                public void onDown() {
+                    urlFile.delete();
+                    notifyText(base);
+                }
+            });
+        }
+
         return START_NOT_STICKY;
+    }
+
+    File urlFileOf(String name) {
+        return new File(new File(getFilesDir(), "tunnel"), name + ".url");
+    }
+
+    private void notifyText(String text) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            nm.notify(1, buildNotification(text));
+        } catch (Exception ignored) {
+        }
     }
 
     private Notification buildNotification(String text) {
