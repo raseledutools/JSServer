@@ -1,0 +1,405 @@
+package com.rasel.jsserver;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+    private static final int REQ_PICK = 1;
+    private static final int REQ_NOTIF = 2;
+
+    private static final int BG = 0xFF12292B, CARD = 0xFF1E3F42, ACCENT = 0xFFF4B942,
+            FG = 0xFFEAF2F2, MUTED = 0xFF8FA9AB, DANGER = 0xFFE5646E;
+
+    private SharedPreferences prefs;
+    private TextView status;
+    private EditText portEdit;
+    private LinearLayout listBox;
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private String lastSig = "";
+    private long startedAt = 0;
+
+    private final Runnable poll = new Runnable() {
+        @Override
+        public void run() {
+            refresh();
+            h.postDelayed(this, 2000);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        prefs = getSharedPreferences("js", MODE_PRIVATE);
+        try {
+            ServerStore.ensureBundled(this);
+        } catch (Exception ignored) {
+        }
+        getWindow().setStatusBarColor(BG);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        LinearLayout root = vbox();
+        root.setPadding(dp(16), dp(24), dp(16), dp(32));
+        sv.addView(root);
+
+        root.addView(text("JS Server", 26, FG, true));
+        root.addView(text("ফোনেই .js সার্ভার চালান, Termux ছাড়া", 13, MUTED, false));
+
+        status = text("", 15, FG, false);
+        status.setPadding(dp(14), dp(14), dp(14), dp(14));
+        status.setBackground(round(CARD, 14));
+        status.setOnClickListener(v -> copyLink());
+        LinearLayout.LayoutParams sp = lp();
+        sp.topMargin = dp(16);
+        root.addView(status, sp);
+
+        LinearLayout portRow = hbox();
+        portRow.setGravity(Gravity.CENTER_VERTICAL);
+        portRow.addView(text("Port", 14, MUTED, false));
+        portEdit = new EditText(this);
+        portEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        portEdit.setText(prefs.getString("port", "3000"));
+        portEdit.setTextColor(FG);
+        portEdit.setMinEms(5);
+        LinearLayout.LayoutParams pe = new LinearLayout.LayoutParams(-2, -2);
+        pe.leftMargin = dp(10);
+        portRow.addView(portEdit, pe);
+        LinearLayout.LayoutParams prp = lp();
+        prp.topMargin = dp(8);
+        root.addView(portRow, prp);
+
+        LinearLayout r1 = hbox();
+        r1.addView(btn("＋ .js / .zip যোগ করুন", ACCENT, BG, v -> pick()), weight());
+        r1.addView(btn("বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), weight());
+        LinearLayout.LayoutParams r1p = lp();
+        r1p.topMargin = dp(8);
+        root.addView(r1, r1p);
+
+        LinearLayout r2 = hbox();
+        r2.addView(btn("ব্রাউজারে খুলুন", CARD, FG, v -> openBrowser()), weight());
+        r2.addView(btn("লগ", CARD, FG, v -> showLog()), weight());
+        r2.addView(btn("ব্যাটারি", CARD, FG, v -> batterySettings()), weight());
+        root.addView(r2, lp());
+
+        TextView t = text("আপনার সার্ভারগুলো", 14, MUTED, true);
+        LinearLayout.LayoutParams tp = lp();
+        tp.topMargin = dp(20);
+        root.addView(t, tp);
+
+        listBox = vbox();
+        root.addView(listBox, lp());
+
+        setContentView(sv);
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        h.post(poll);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        h.removeCallbacks(poll);
+    }
+
+    // ------------------------------------------------------------ actions
+
+    private int port() {
+        try {
+            int p = Integer.parseInt(portEdit.getText().toString().trim());
+            if (p >= 1024 && p <= 65535) return p;
+        } catch (Exception ignored) {
+        }
+        toast("Port ১০২৪–৬৫৫৩৫ এর মধ্যে দিন, ৩০০০ ধরা হলো");
+        portEdit.setText("3000");
+        return 3000;
+    }
+
+    private void startServer(final String name) {
+        final int port = port();
+        prefs.edit().putString("port", String.valueOf(port)).apply();
+        File dir = ServerStore.dirOf(this, name);
+        final String entry = ServerStore.findEntry(dir);
+        if (entry == null) {
+            toast("কোনো .js ফাইল পাওয়া যায়নি");
+            return;
+        }
+        // always restart in a fresh process (Node can only start once per process)
+        startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
+        h.postDelayed(() -> {
+            Intent i = new Intent(this, NodeService.class)
+                    .putExtra("name", name)
+                    .putExtra("dir", dir.getAbsolutePath())
+                    .putExtra("entry", entry)
+                    .putExtra("port", port);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+            prefs.edit().putString("running", name).putInt("runningPort", port).apply();
+            startedAt = System.currentTimeMillis();
+            lastSig = "";
+            refresh();
+        }, 800);
+    }
+
+    private void stopServer() {
+        startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
+        prefs.edit().putString("running", "").apply();
+        startedAt = 0;
+        lastSig = "";
+        h.postDelayed(this::refresh, 900);
+    }
+
+    private void pick() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, REQ_PICK);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_PICK || res != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        io.execute(() -> {
+            try {
+                final String n = ServerStore.importUri(this, uri);
+                runOnUiThread(() -> {
+                    toast("যোগ হয়েছে: " + n);
+                    lastSig = "";
+                    refresh();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("ব্যর্থ: " + e.getMessage()));
+            }
+        });
+    }
+
+    private void openBrowser() {
+        int p = prefs.getInt("runningPort", port());
+        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:" + p)));
+    }
+
+    private void batterySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Exception e) {
+            startActivity(new Intent(Settings.ACTION_SETTINGS));
+        }
+        toast("JS Server খুঁজে \"Don't optimize\" / \"No restrictions\" দিন");
+    }
+
+    private void showLog() {
+        String name = prefs.getString("running", "");
+        if (name.isEmpty()) {
+            List<String> l = ServerStore.list(this);
+            if (l.isEmpty()) return;
+            name = l.get(0);
+        }
+        String log = ServerStore.tail(ServerStore.logOf(this, name), 6000);
+        TextView tv = text(log.isEmpty() ? "(লগ খালি)" : log, 12, FG, false);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this).setTitle("লগ: " + name).setView(sv)
+                .setPositiveButton("ঠিক আছে", null).show();
+    }
+
+    private void copyLink() {
+        List<String> urls = urls(prefs.getInt("runningPort", 3000));
+        if (urls.isEmpty()) return;
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("link", urls.get(0)));
+        toast("কপি হয়েছে: " + urls.get(0));
+    }
+
+    // ------------------------------------------------------------ state
+
+    private void refresh() {
+        final int p = prefs.getInt("runningPort", 3000);
+        io.execute(() -> {
+            final boolean up = isUp(p);
+            runOnUiThread(() -> render(up, p));
+        });
+    }
+
+    private boolean isUp(int p) {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", p), 400);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void render(boolean up, int p) {
+        String running = prefs.getString("running", "");
+        boolean starting = !up && !running.isEmpty() && System.currentTimeMillis() - startedAt < 8000;
+        StringBuilder sb = new StringBuilder();
+        if (up) {
+            sb.append("● চলছে");
+            if (!running.isEmpty()) sb.append(" — ").append(running);
+            for (String u : urls(p)) sb.append("\n").append(u);
+            sb.append("\n(ট্যাপ করলে লিংক কপি হবে)");
+        } else if (starting) {
+            sb.append("◌ চালু হচ্ছে…");
+        } else if (!running.isEmpty()) {
+            sb.append("○ বন্ধ — সার্ভার থেমে গেছে, \"লগ\" দেখুন");
+        } else {
+            sb.append("○ বন্ধ আছে");
+        }
+        status.setText(sb.toString());
+
+        List<String> names = ServerStore.list(this);
+        String sig = names + "|" + up + "|" + running;
+        if (sig.equals(lastSig)) return;
+        lastSig = sig;
+        listBox.removeAllViews();
+        for (final String n : names) {
+            boolean isRunning = up && n.equals(running);
+            LinearLayout row = hbox();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(14), dp(8), dp(8), dp(8));
+            row.setBackground(round(CARD, 12));
+            TextView nm = text((isRunning ? "● " : "") + n, 15, isRunning ? ACCENT : FG, false);
+            row.addView(nm, new LinearLayout.LayoutParams(0, -2, 1f));
+            row.addView(btn(isRunning ? "রিস্টার্ট" : "চালু", ACCENT, BG, v -> startServer(n)), new LinearLayout.LayoutParams(-2, -2));
+            row.addView(btn("মুছুন", BG, DANGER, v -> confirmDelete(n)), new LinearLayout.LayoutParams(-2, -2));
+            LinearLayout.LayoutParams rp = lp();
+            rp.topMargin = dp(8);
+            listBox.addView(row, rp);
+        }
+        if (names.isEmpty()) listBox.addView(text("কোনো সার্ভার নেই। ওপরের বাটনে .js যোগ করুন।", 13, MUTED, false));
+    }
+
+    private void confirmDelete(final String name) {
+        new AlertDialog.Builder(this)
+                .setTitle("\"" + name + "\" মুছবেন?")
+                .setMessage("এর সব ডাটা (মেসেজ, আপলোড করা ফাইল) চিরতরে মুছে যাবে।")
+                .setPositiveButton("মুছুন", (d, w) -> {
+                    if (name.equals(prefs.getString("running", ""))) stopServer();
+                    ServerStore.deleteTree(ServerStore.dirOf(this, name));
+                    lastSig = "";
+                    refresh();
+                })
+                .setNegativeButton("না", null).show();
+    }
+
+    private List<String> urls(int p) {
+        List<String> out = new ArrayList<>();
+        try {
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        out.add("http://" + a.getHostAddress() + ":" + p);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        out.add("http://127.0.0.1:" + p + "  (এই ফোনে)");
+        return out;
+    }
+
+    // ------------------------------------------------------------ view helpers
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    private LinearLayout vbox() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private LinearLayout hbox() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        return l;
+    }
+
+    private LinearLayout.LayoutParams lp() {
+        return new LinearLayout.LayoutParams(-1, -2);
+    }
+
+    private LinearLayout.LayoutParams weight() {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
+        p.rightMargin = dp(6);
+        return p;
+    }
+
+    private GradientDrawable round(int color, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+
+    private TextView text(String s, int sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
+        return t;
+    }
+
+    private Button btn(String s, int bg, int fg, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setTextColor(fg);
+        b.setTextSize(13);
+        b.setBackground(round(bg, 10));
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+    }
+}
