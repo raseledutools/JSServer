@@ -193,6 +193,10 @@ public class MainActivity extends Activity {
         r3.addView(btn("আপডেট খুঁজুন", CARD, FG, v -> checkUpdate(true)), weight());
         root.addView(r3, lp());
 
+        LinearLayout r4 = hbox();
+        r4.addView(btn("Google Drive যুক্ত করুন", ACCENT, BG, v -> driveConnect()), weight());
+        root.addView(r4, lp());
+
         TextView t = text("আপনার সার্ভারগুলো", 14, MUTED, true);
         LinearLayout.LayoutParams tp = lp();
         tp.topMargin = dp(20);
@@ -312,6 +316,35 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> toast("ব্যর্থ: " + e.getMessage()));
             }
         });
+    }
+
+    // One-time Google login for Drive storage. Needs the "chat" server running; the login page is served by it.
+    private void driveConnect() {
+        String cfg = "";
+        try {
+            File dj = new File(ServerStore.dirOf(this, "chat"), "drive.json");
+            if (dj.isFile()) {
+                java.io.FileInputStream in = new java.io.FileInputStream(dj);
+                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                byte[] b = new byte[2048];
+                int n;
+                while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+                in.close();
+                cfg = bo.toString("UTF-8");
+            }
+        } catch (Exception ignored) {
+        }
+        if (!cfg.contains("client_id")) {
+            toast("drive.json নেই। GitHub secret DRIVE_JSON দিয়ে APK আবার build করুন।");
+            return;
+        }
+        if (!"chat".equals(prefs.getString("running", ""))) {
+            toast("আগে নিচের তালিকা থেকে chat সার্ভার চালু করুন।");
+            return;
+        }
+        if (cfg.contains("refresh_token")) toast("Drive আগেই যুক্ত আছে। আবার লগইন করা হচ্ছে।");
+        int p = prefs.getInt("runningPort", port());
+        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:" + p + "/drive-setup")));
     }
 
     private void openBrowser() {
