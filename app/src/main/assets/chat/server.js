@@ -102,6 +102,39 @@ async function uploadOnce(filePath, name, size, isPublic) {
   }
   return id;
 }
+// ---- direct upload: the phone only creates the Drive upload session; the sender's device then sends the file
+// straight to Google (never through the tunnel or this phone). origin lets the browser read Google's answers (CORS).
+async function driveSession(name, size, origin) {
+  try {
+    const tok = await driveToken();
+    const folder = await driveFolder(tok);
+    const meta = JSON.stringify({ name, parents: [folder] });
+    const headers = { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json; charset=UTF-8',
+      'Content-Length': Buffer.byteLength(meta), 'X-Upload-Content-Length': size };
+    if (origin && /^https?:\/\/[A-Za-z0-9.\-]+(:\d+)?$/.test(origin)) headers.Origin = origin;
+    const init = await gReq({ method: 'POST', hostname: 'www.googleapis.com',
+      path: '/upload/drive/v3/files?uploadType=resumable&fields=id', headers }, meta);
+    const loc = init.headers.location;
+    if (!loc) throw new Error('drive session: ' + init.status + ' ' + init.body.slice(0, 200));
+    return loc;
+  } catch (e) { gFolder = null; gTok = null; throw e; }
+}
+// the sender says the file is on Drive: check it is really ours and complete, then (optionally) open it to anyone with the link
+async function driveFinalize(id, name, size, isPublic) {
+  const tok = await driveToken();
+  const r = await gReq({ method: 'GET', hostname: 'www.googleapis.com',
+    path: '/drive/v3/files/' + encodeURIComponent(id) + '?fields=id,name,size', headers: { Authorization: 'Bearer ' + tok } });
+  const f = gJson(r);
+  if (r.status !== 200 || f.id !== id || +f.size !== +size || f.name !== name) {
+    if (r.status === 401) gTok = null;
+    throw new Error('drive check: ' + r.status);
+  }
+  if (!isPublic) return;
+  const perm = JSON.stringify({ role: 'reader', type: 'anyone' });
+  const shared = await gReq({ method: 'POST', hostname: 'www.googleapis.com', path: '/drive/v3/files/' + encodeURIComponent(id) + '/permissions',
+    headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(perm) } }, perm);
+  if (shared.status < 200 || shared.status > 299) throw new Error('drive share: ' + shared.status);
+}
 async function removeFromDrive(id) {
   const tok = await driveToken();
   const r = await gReq({ method: 'DELETE', hostname: 'www.googleapis.com', path: '/drive/v3/files/' + encodeURIComponent(id),
@@ -326,7 +359,8 @@ const tel = require('./tel')({
   dir: __dirname, uploadDir: UPLOAD_DIR, maxFile: MAX_FILE,
   clientIp, receive, finish: finishStored, removeFile, kindOf, index: indexMessage, reindex, unindex,
   hasFile: (stored) => fs.existsSync(path.join(UPLOAD_DIR, stored)),
-  drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive } : null,
+  drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive,
+    session: driveSession, finalize: driveFinalize } : null,
   ice: () => ICE
 });
 

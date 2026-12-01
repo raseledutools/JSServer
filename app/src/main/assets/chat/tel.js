@@ -382,6 +382,51 @@ module.exports = function createTelephone(opt) {
     });
   }
 
+  // ---- direct-to-Drive upload (videos / files): this phone only hands out the Drive upload session (POST /tel/drive-init)
+  // and records the message when the sender reports the file is complete (POST /tel/drive-done). The bytes go sender -> Google.
+  const directs = new Map();                      // me:cid -> { to, fname, size, kind, dur, rt, rn, caption, url, ts }
+  function driveInit(req, res, me, d) {
+    if (!opt.drive || !opt.drive.session) return fail(res, 404, 'no drive');
+    const cid = clean(d.cid, 40);
+    if (!/^[A-Za-z0-9_-]{6,40}$/.test(cid)) return fail(res, 400, 'cid');
+    if (db.msgs.some((x) => x.cid === cid && x.from === me)) return json(res, 200, { done: true });
+    const size = parseInt(d.size, 10);
+    if (!(size > 0) || size > opt.maxFile) return fail(res, 413, 'size');
+    const to = target(me, d.to);
+    if (!to) return fail(res, 400, 'to');
+    const key = me + ':' + cid;
+    const old = directs.get(key);
+    if (old && old.url && !d.fresh && old.size === size) return json(res, 200, { url: old.url });
+    const fname = String(d.fname || 'file').replace(/[\\/\x00-\x1f]/g, '_').trim().slice(0, 100) || 'file';
+    const origin = String(req.headers.origin || d.origin || '');
+    opt.drive.session(fname, size, origin).then((url) => {
+      directs.set(key, { to, fname, size, kind: clean(d.kind, 10), dur: parseInt(d.dur, 10) || 0, rt: d.rt, rn: d.rn,
+        caption: clean(d.caption, 1000), url, ts: Date.now() });
+      json(res, 200, { url });
+    }).catch((e) => { console.log('drive-init: ' + e.message); fail(res, 502, 'drive'); });
+  }
+  function driveDone(req, res, me, d) {
+    const cid = clean(d.cid, 40), id = clean(d.id, 120);
+    if (db.msgs.some((x) => x.cid === cid && x.from === me)) return json(res, 200, { ok: true, done: true });
+    const p = directs.get(me + ':' + cid);
+    if (!p || !/^[A-Za-z0-9_-]{10,120}$/.test(id)) return fail(res, 400, 'unknown upload');
+    if (p.busy) return fail(res, 429, 'busy');
+    p.busy = true;
+    opt.drive.finalize(id, p.fname, p.size, true).then(() => {
+      if (db.msgs.some((x) => x.cid === cid && x.from === me)) return json(res, 200, { ok: true, done: true });
+      const file = { driveId: id, name: p.fname, size: p.size };
+      let type = opt.kindOf(file);
+      if (p.kind === 'audio') type = 'audio';
+      const m = { from: me, to: p.to, type, text: p.caption, file, cid };
+      if (p.dur > 0) m.dur = Math.min(p.dur, DAY);
+      reply(m, { rt: p.rt, rn: p.rn });
+      addMsg(m);
+      directs.delete(me + ':' + cid);
+      json(res, 200, { ok: true, id: m.id });
+    }).catch((e) => { p.busy = false; console.log('drive-done: ' + e.message); fail(res, 502, 'drive'); });
+  }
+  setInterval(() => { const now = Date.now(); for (const [k, v] of directs) if (now - v.ts > 6 * 86400000) directs.delete(k); }, 3600000).unref();
+
   // forget stale half-finished uploads (24 h) and old "finished" marks (15 min)
   setInterval(() => {
     const now = Date.now();
@@ -580,6 +625,8 @@ module.exports = function createTelephone(opt) {
     }
     if (req.method === 'GET' && op === 'upload-status') { uploadStatus(res, me, clean(u.searchParams.get('cid'), 40)); return true; }
     if (req.method === 'POST' && op === 'upload') { upload(req, res, me, u.searchParams); return true; }
+    if (req.method === 'POST' && op === 'drive-init') { readJson(req, res, (d) => driveInit(req, res, me, d)); return true; }
+    if (req.method === 'POST' && op === 'drive-done') { readJson(req, res, (d) => driveDone(req, res, me, d)); return true; }
     if (req.method === 'POST' && has(actions, op)) { readJson(req, res, (d) => actions[op](me, d, res, req)); return true; }
     fail(res, 404, 'not found');
     return true;

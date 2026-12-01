@@ -1264,9 +1264,37 @@ function idbDo(mode, fn) {
 }
 function idbDel(cid) { idbDo('readwrite', function (s) { return s.delete(cid); }).catch(function () {}); }
 function newCid() { return dev + Date.now().toString(36) + Math.random().toString(36).slice(2, 5); }
+/* photos are made smaller on the sender's device first (max 1600 px, JPEG): 5-10 MB become ~300-500 KB */
+var qChain = Promise.resolve(), MAXPX = 1600;
+function shrinkImage(blob, params) {
+  return new Promise(function (resolve) {
+    if (params.kind === 'audio' || !/^image\/(jpeg|png|webp|heic|heif)$/i.test(blob.type || '') || blob.size < 300 * 1024) return resolve(null);
+    var url = URL.createObjectURL(blob), img = new Image(), fin = false;
+    function end(b) { if (fin) return; fin = true; URL.revokeObjectURL(url); resolve(b || null); }
+    var t = setTimeout(function () { end(null); }, 10000);
+    img.onload = function () {
+      clearTimeout(t);
+      try {
+        var w = img.naturalWidth, hh = img.naturalHeight;
+        if (!w || !hh) return end(null);
+        var k = Math.min(1, MAXPX / Math.max(w, hh)), cw = Math.max(1, Math.round(w * k)), ch = Math.max(1, Math.round(hh * k));
+        var c = document.createElement('canvas'); c.width = cw; c.height = ch;
+        var g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch); g.drawImage(img, 0, 0, cw, ch);
+        c.toBlob(function (o) { end(o && o.size < blob.size * 0.9 ? o : null); }, 'image/jpeg', 0.82);
+      } catch (e) { end(null); }
+    };
+    img.onerror = function () { clearTimeout(t); end(null); };
+    img.src = url;
+  });
+}
 function queueFile(blob, params) {
   if (!me || !token) return toast('আগে লগইন করুন।');
-  addOutbox({ cid: newCid(), me: me, q: 'file', blob: blob, params: params, ts: now() }, true);
+  qChain = qChain.then(function () { return shrinkImage(blob, params); }).then(function (small) {
+    if (small) { blob = small; params.fname = String(params.fname || 'photo').replace(/\.[^.\/]*$/, '') + '.jpg'; }
+    addOutbox({ cid: newCid(), me: me, q: 'file', blob: blob, params: params, ts: now() }, true);
+  }).catch(function () {
+    addOutbox({ cid: newCid(), me: me, q: 'file', blob: blob, params: params, ts: now() }, true);
+  });
 }
 function queueText(body) {
   var cid = newCid(); body.cid = cid;
@@ -1393,7 +1421,93 @@ function sendNow(it) {
     dog = setInterval(function () { if (Date.now() - last > 45000) { try { x.abort(); } catch (e) {} } }, 5000);   // a stalled piece is repeated, never the whole file
     try { x.send(blob.slice(off, stop)); } catch (e) { clearInterval(dog); again(); }
   }
-  ask(0);
+
+  /* Videos and files go from this device straight to Google Drive (the phone only hands out the upload link and
+     records the message). If Drive can't be reached this way, the old path through the phone is used. */
+  function direct() {
+    var D = 4 * 1024 * 1024, goff = 0, fails = 0, url = '', fresh = false, ok1 = false;   // pieces are a multiple of 256 KB, as Drive wants
+    function initBody(f) {
+      return { cid: it.cid, fname: p.fname, size: total, to: p.to, kind: p.kind, dur: p.dur, rt: p.rt, rn: p.rn,
+        caption: p.caption, origin: location.origin, fresh: !!f };
+    }
+    function fail() {
+      if (done) return;
+      fails++;
+      if (!ok1 && fails >= 3) { it.noDirect = true; return ask(0); }        // never worked (blocked?): old way
+      if (fails > 10) return end(0);                                         // the outbox tries again later and continues
+      setTimeout(url ? status : init, Math.min(700 * fails, 8000));
+    }
+    function init() {
+      if (done) return;
+      api('drive-init', initBody(fresh)).then(function (d) {
+        if (d.done) return end(200, d);
+        if (!d.url) throw new Error('no url');
+        url = d.url; fresh = false; goff = 0; status();
+      }).catch(function (e) {
+        var st = e && e.status;
+        if (st === 401) return end(401);
+        if (st === 404) { it.noDirect = true; return ask(0); }
+        if (st === 400 || st === 413) return end(st);
+        fail();
+      });
+    }
+    function rangeEnd(x, dflt) { var m = /bytes=0-(\d+)/.exec(x.getResponseHeader('Range') || ''); return m ? +m[1] + 1 : dflt; }
+    function status() {                                                      // where is Google? (also after a reload)
+      if (done) return;
+      var x = new XMLHttpRequest();
+      x.open('PUT', url); x.setRequestHeader('Content-Range', 'bytes */' + total); x.timeout = 20000;
+      x.onload = function () {
+        if (x.status === 308) { ok1 = true; goff = rangeEnd(x, goff); if (goff >= total) return fail(); shown(goff); return put(); }
+        if (x.status === 200 || x.status === 201) return got(x);
+        if (x.status === 404 || x.status === 410) { url = ''; fresh = true; return init(); }
+        fail();
+      };
+      x.onerror = x.ontimeout = function () { fail(); };
+      x.send();
+    }
+    function put() {
+      if (done) return;
+      var stop = Math.min(goff + D, total), x = new XMLHttpRequest(), last = Date.now(), dog;
+      x.open('PUT', url);
+      x.setRequestHeader('Content-Range', 'bytes ' + goff + '-' + (stop - 1) + '/' + total);
+      x.upload.onprogress = function (e) { last = Date.now(); shown(goff + e.loaded); };
+      x.onload = function () {
+        clearInterval(dog);
+        if (x.status === 308) {
+          ok1 = true; fails = 0;
+          var n = rangeEnd(x, stop); if (n >= total) return fail();
+          goff = n; shown(goff); return put();
+        }
+        if (x.status === 200 || x.status === 201) return got(x);
+        if (x.status === 404 || x.status === 410) { url = ''; fresh = true; return init(); }
+        fail();
+      };
+      x.onerror = x.onabort = function () { clearInterval(dog); fail(); };
+      dog = setInterval(function () { if (Date.now() - last > 45000) { try { x.abort(); } catch (e) {} } }, 5000);
+      try { x.send(blob.slice(goff, stop)); } catch (e) { clearInterval(dog); fail(); }
+    }
+    function got(x) {
+      var j = {}; try { j = JSON.parse(x.responseText) || {}; } catch (e) {}
+      if (!j.id) return fail();
+      ok1 = true; fails = 0; it.prog = 99; shown(total);
+      commit(j.id, false);
+    }
+    function commit(id, retried) {                                            // tell the phone: the file is on Drive
+      if (done) return;
+      api('drive-done', { cid: it.cid, id: id }).then(function (d) { end(200, d); }).catch(function (e) {
+        var st = e && e.status;
+        if (st === 401) return end(401);
+        if (st === 400 && !retried) {                                         // phone forgot the upload (restart): register it again
+          return api('drive-init', initBody(true)).then(function () { commit(id, true); }).catch(function () { setTimeout(function () { commit(id, false); }, 2000); });
+        }
+        if (++fails > 10) return end(0);
+        setTimeout(function () { commit(id, retried); }, Math.min(1000 * fails, 8000));
+      });
+    }
+    init();
+  }
+  var viaDrive = S.drive && !p.story && p.kind !== 'audio' && !it.noDirect && (blob.type || '').indexOf('image/') !== 0;
+  if (viaDrive) direct(); else ask(0);
 }
 function finish(it, code, d) {
   var isFile = it.rec.q === 'file';
