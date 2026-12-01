@@ -48,10 +48,11 @@ public class MainActivity extends Activity {
     private static final int REQ_NOTIF = 2;
 
     private static final int BG = 0xFF12292B, CARD = 0xFF1E3F42, ACCENT = 0xFFF4B942,
-            FG = 0xFFEAF2F2, MUTED = 0xFF8FA9AB, DANGER = 0xFFE5646E;
+            FG = 0xFFEAF2F2, MUTED = 0xFF8FA9AB, DANGER = 0xFFE5646E, OK = 0xFF4CD68A, FIELD = 0xFF173436;
 
     private SharedPreferences prefs;
     private TextView status;
+    private TextView statusTitle;
     private EditText portEdit;
     private CheckBox tunnelCb;
     private CheckBox autoCb;
@@ -89,6 +90,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
         }
         getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
 
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(BG);
@@ -96,64 +98,65 @@ public class MainActivity extends Activity {
         root.setPadding(dp(16), dp(24), dp(16), dp(32));
         sv.addView(root);
 
-        root.addView(text("JS Server", 26, FG, true));
-        root.addView(text("ফোনেই .js সার্ভার চালান, Termux ছাড়া", 13, MUTED, false));
-        root.addView(text("সংস্করণ " + Updater.installedName(this), 12, MUTED, false));
+        // ---- header
+        LinearLayout head = hbox();
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout ht = vbox();
+        ht.addView(text("JS Server", 26, FG, true));
+        ht.addView(text("ফোনেই .js সার্ভার চালান, Termux ছাড়া", 13, MUTED, false));
+        head.addView(ht, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView ver = text("v" + Updater.installedName(this), 12, ACCENT, true);
+        ver.setPadding(dp(12), dp(5), dp(12), dp(5));
+        ver.setBackground(round(CARD, 20));
+        head.addView(ver);
+        root.addView(head, lp());
 
-        status = text("", 15, FG, false);
-        status.setPadding(dp(14), dp(14), dp(14), dp(14));
-        status.setBackground(round(CARD, 14));
-        status.setOnClickListener(v -> copyLink());
-        LinearLayout.LayoutParams sp = lp();
-        sp.topMargin = dp(16);
-        root.addView(status, sp);
+        // ---- status card (tap = copy link)
+        LinearLayout sc = vbox();
+        sc.setPadding(dp(16), dp(14), dp(16), dp(14));
+        sc.setBackground(round(CARD, 16));
+        sc.setOnClickListener(v -> copyLink());
+        statusTitle = text("", 17, FG, true);
+        status = text("", 13, MUTED, false);
+        status.setLineSpacing(0, 1.15f);
+        sc.addView(statusTitle, lp());
+        LinearLayout.LayoutParams stp = lp();
+        stp.topMargin = dp(6);
+        sc.addView(status, stp);
+        root.addView(sc, top(16));
 
         updBtn = btn("", ACCENT, BG, v -> startUpdate());
         updBtn.setVisibility(View.GONE);
-        LinearLayout.LayoutParams ubp = lp();
-        ubp.topMargin = dp(8);
-        root.addView(updBtn, ubp);
+        root.addView(updBtn, top(10));
+
+        // ---- settings card
+        root.addView(section("সেটিংস"), top(22));
+        LinearLayout set = vbox();
+        set.setPadding(dp(16), dp(12), dp(16), dp(12));
+        set.setBackground(round(CARD, 16));
 
         LinearLayout portRow = hbox();
         portRow.setGravity(Gravity.CENTER_VERTICAL);
-        portRow.addView(text("Port", 14, MUTED, false));
-        portEdit = new EditText(this);
+        portRow.addView(text("Port", 14, FG, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        portEdit = field("3000");
         portEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
         portEdit.setText(prefs.getString("port", "3000"));
-        portEdit.setTextColor(FG);
-        portEdit.setMinEms(5);
-        LinearLayout.LayoutParams pe = new LinearLayout.LayoutParams(-2, -2);
-        pe.leftMargin = dp(10);
-        portRow.addView(portEdit, pe);
-        LinearLayout.LayoutParams prp = lp();
-        prp.topMargin = dp(8);
-        root.addView(portRow, prp);
+        portEdit.setGravity(Gravity.CENTER);
+        portRow.addView(portEdit, new LinearLayout.LayoutParams(dp(96), -2));
+        set.addView(portRow, lp());
 
-        tunnelCb = new CheckBox(this);
-        tunnelCb.setText("বাইরের লিংক চালু রাখুন (মোবাইল ডাটাতেও কাজ করবে)");
-        tunnelCb.setTextColor(FG);
-        tunnelCb.setTextSize(14);
+        tunnelCb = check("বাইরের লিংক চালু রাখুন (মোবাইল ডাটাতেও কাজ করবে)");
         tunnelCb.setChecked(prefs.getBoolean("tunnel", true));
-        LinearLayout.LayoutParams tcp = lp();
-        tcp.topMargin = dp(4);
-        root.addView(tunnelCb, tcp);
+        set.addView(tunnelCb, top(6));
 
-        final CheckBox remoteCb = new CheckBox(this);
-        remoteCb.setText("ওয়েব পেজ থেকে দূর থেকে চালু (Firebase)");
-        remoteCb.setTextColor(FG);
-        remoteCb.setTextSize(14);
+        final CheckBox remoteCb = check("ওয়েব পেজ থেকে দূর থেকে চালু (Firebase)");
         remoteCb.setChecked(prefs.getBoolean("remote", false));
-        LinearLayout.LayoutParams rcp = lp();
-        rcp.topMargin = dp(4);
-        root.addView(remoteCb, rcp);
+        set.addView(remoteCb, top(2));
 
-        final EditText pinEdit = new EditText(this);
-        pinEdit.setHint("PIN (পেজেও একই দিতে হবে)");
-        pinEdit.setHintTextColor(MUTED);
-        pinEdit.setTextColor(FG);
+        final EditText pinEdit = field("PIN (পেজেও একই দিতে হবে)");
         pinEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         pinEdit.setText(prefs.getString("remote_pin", ""));
-        root.addView(pinEdit, lp());
+        set.addView(pinEdit, top(6));
 
         remoteCb.setOnCheckedChangeListener((cb, on) -> {
             String pin = pinEdit.getText().toString().trim();
@@ -177,50 +180,26 @@ public class MainActivity extends Activity {
             else startService(ri);
         }
 
-        autoCb = new CheckBox(this);
-        autoCb.setText("Wi-Fi তে অটো আপডেট");
-        autoCb.setTextColor(FG);
-        autoCb.setTextSize(14);
+        autoCb = check("Wi-Fi তে অটো আপডেট");
         autoCb.setChecked(prefs.getBoolean("autoUpdate", true));
         autoCb.setOnCheckedChangeListener((btn, on) -> prefs.edit().putBoolean("autoUpdate", on).apply());
-        root.addView(autoCb, lp());
+        set.addView(autoCb, top(2));
+        root.addView(set, lp());
 
-        LinearLayout r1 = hbox();
-        r1.addView(btn("＋ .js / .zip যোগ করুন", ACCENT, BG, v -> pick()), weight());
-        r1.addView(btn("সব বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), weight());
-        LinearLayout.LayoutParams r1p = lp();
-        r1p.topMargin = dp(8);
-        root.addView(r1, r1p);
+        // ---- actions
+        root.addView(section("অ্যাকশন"), top(22));
+        root.addView(btn("Telephone সার্ভার চালু (পেজে লিংক যাবে)", ACCENT, BG, v -> startTelephone()), lp());
+        root.addView(btn("＋ .js / .zip যোগ করুন", CARD, ACCENT, v -> pick()), top(8));
+        root.addView(btn("← Telephone চ্যাটে ফিরুন", CARD, FG, v -> startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP))), top(8));
 
-        LinearLayout r2 = hbox();
-        r2.addView(btn("ব্রাউজারে খুলুন", CARD, FG, v -> openBrowser()), weight());
-        r2.addView(btn("লগ", CARD, FG, v -> showLog()), weight());
-        r2.addView(btn("ব্যাটারি", CARD, FG, v -> batterySettings()), weight());
-        root.addView(r2, lp());
+        root.addView(section("টুলস"), top(22));
+        root.addView(pair(btn("ব্রাউজারে খুলুন", CARD, FG, v -> openBrowser()), btn("লগ", CARD, FG, v -> showLog())), lp());
+        root.addView(pair(btn("লিংক শেয়ার", CARD, FG, v -> shareLink()), btn("ব্যাটারি", CARD, FG, v -> batterySettings())), top(8));
+        root.addView(pair(btn("Google Drive যুক্ত", CARD, FG, v -> driveConnect()), btn("আপডেট খুঁজুন", CARD, FG, v -> checkUpdate(true))), top(8));
+        root.addView(btn("☁ Backup (JSON + সব ফাইল Drive এ)", CARD, ACCENT, v -> backupNow()), top(8));
+        root.addView(btn("■ সব সার্ভার বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), top(8));
 
-        LinearLayout r3 = hbox();
-        r3.addView(btn("লিংক শেয়ার করুন", CARD, FG, v -> shareLink()), weight());
-        r3.addView(btn("আপডেট খুঁজুন", CARD, FG, v -> checkUpdate(true)), weight());
-        root.addView(r3, lp());
-
-        LinearLayout r4 = hbox();
-        r4.addView(btn("Telephone সার্ভার চালু (পেজে লিংক যাবে)", ACCENT, BG, v -> startTelephone()), weight());
-        root.addView(r4, lp());
-
-        LinearLayout r4b = hbox();
-        r4b.addView(btn("← Telephone চ্যাটে ফিরুন", CARD, FG, v -> startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP))), weight());
-        root.addView(r4b, lp());
-
-        LinearLayout r5 = hbox();
-        r5.addView(btn("Google Drive যুক্ত করুন", CARD, FG, v -> driveConnect()), weight());
-        r5.addView(btn("☁ Backup (JSON + সব ফাইল Drive এ)", ACCENT, BG, v -> backupNow()), weight());
-        root.addView(r5, lp());
-
-        TextView t = text("আপনার সার্ভারগুলো", 14, MUTED, true);
-        LinearLayout.LayoutParams tp = lp();
-        tp.topMargin = dp(20);
-        root.addView(t, tp);
-
+        root.addView(section("আপনার সার্ভারগুলো"), top(22));
         listBox = vbox();
         root.addView(listBox, lp());
 
@@ -589,20 +568,18 @@ public class MainActivity extends Activity {
 
     private void render(java.util.Map<String, Boolean> up) {
         boolean starting = System.currentTimeMillis() - startedAt < 8000;
+        int live = 0;
+        for (boolean v : up.values()) if (v) live++;
         StringBuilder sb = new StringBuilder();
-        if (up.isEmpty()) {
-            sb.append("○ বন্ধ আছে");
-        }
         for (java.util.Map.Entry<String, Boolean> e : up.entrySet()) {
             String n = e.getKey();
             int p = Slots.portOf(this, n, 0);
             if (sb.length() > 0) sb.append("\n\n");
             if (e.getValue()) {
-                sb.append("● চলছে — ").append(n).append(" (port ").append(p).append(")");
+                sb.append("● ").append(n).append("  ·  port ").append(p);
                 if (Slots.tunnelOf(this, n)) {
                     String pub = publicUrl(n);
-                    if (pub != null) sb.append("\n🌐 ").append(pub);
-                    else sb.append("\n🌐 বাইরের লিংক তৈরি হচ্ছে…");
+                    sb.append("\n🌐 ").append(pub != null ? pub : "বাইরের লিংক তৈরি হচ্ছে…");
                 }
                 for (String u : urls(p)) sb.append("\n").append(u);
             } else if (starting) {
@@ -611,8 +588,15 @@ public class MainActivity extends Activity {
                 sb.append("○ ").append(n).append(" থেমে গেছে, \"লগ\" দেখুন");
             }
         }
-        if (!up.isEmpty()) sb.append("\n(ট্যাপ করলে লিংক কপি হবে)");
-        status.setText(sb.toString());
+        if (up.isEmpty()) {
+            statusTitle.setText("○ কোনো সার্ভার চলছে না");
+            statusTitle.setTextColor(FG);
+            status.setText("নিচের তালিকা থেকে \"চালু\" চাপুন।");
+        } else {
+            statusTitle.setText(live > 0 ? "● " + live + "টি সার্ভার চলছে" : (starting ? "◌ চালু হচ্ছে…" : "○ সার্ভার থেমে গেছে"));
+            statusTitle.setTextColor(live > 0 ? OK : FG);
+            status.setText(sb.toString() + (live > 0 ? "\n\n(কার্ডে ট্যাপ করলে লিংক কপি হবে)" : ""));
+        }
 
         List<String> names = ServerStore.list(this);
         String sig = names + "|" + up + "|" + starting;
@@ -623,18 +607,18 @@ public class MainActivity extends Activity {
             boolean isRunning = Boolean.TRUE.equals(up.get(n));
             LinearLayout row = hbox();
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(14), dp(8), dp(8), dp(8));
-            row.setBackground(round(CARD, 12));
-            TextView nm = text((isRunning ? "● " : "") + n, 15, isRunning ? ACCENT : FG, false);
-            row.addView(nm, new LinearLayout.LayoutParams(0, -2, 1f));
-            row.addView(btn(isRunning ? "রিস্টার্ট" : "চালু", ACCENT, BG, v -> startServer(n)), new LinearLayout.LayoutParams(-2, -2));
-            if (isRunning) row.addView(btn("বন্ধ", BG, DANGER, v -> stopServer(n)), new LinearLayout.LayoutParams(-2, -2));
-            row.addView(btn("মুছুন", BG, DANGER, v -> confirmDelete(n)), new LinearLayout.LayoutParams(-2, -2));
-            LinearLayout.LayoutParams rp = lp();
-            rp.topMargin = dp(8);
-            listBox.addView(row, rp);
+            row.setPadding(dp(14), dp(10), dp(10), dp(10));
+            row.setBackground(round(CARD, 14));
+            LinearLayout info = vbox();
+            info.addView(text((isRunning ? "● " : "○ ") + n, 15, isRunning ? OK : FG, true));
+            info.addView(text(isRunning ? "port " + Slots.portOf(this, n, 0) + " · চলছে" : "বন্ধ", 12, MUTED, false));
+            row.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
+            row.addView(chip(isRunning ? "রিস্টার্ট" : "চালু", ACCENT, BG, v -> startServer(n)), chipLp());
+            if (isRunning) row.addView(chip("বন্ধ", BG, DANGER, v -> stopServer(n)), chipLp());
+            row.addView(chip("মুছুন", BG, DANGER, v -> confirmDelete(n)), chipLp());
+            listBox.addView(row, top(8));
         }
-        if (names.isEmpty()) listBox.addView(text("কোনো সার্ভার নেই। ওপরের বাটনে .js যোগ করুন।", 13, MUTED, false));
+        if (names.isEmpty()) listBox.addView(text("কোনো সার্ভার নেই। ওপরের \"＋ .js / .zip যোগ করুন\" চাপুন।", 13, MUTED, false));
     }
 
     private void confirmDelete(final String name) {
@@ -716,10 +700,90 @@ public class MainActivity extends Activity {
         b.setText(s);
         b.setAllCaps(false);
         b.setTextColor(fg);
-        b.setTextSize(13);
-        b.setBackground(round(bg, 10));
+        b.setTextSize(14);
+        b.setTypeface(b.getTypeface(), android.graphics.Typeface.BOLD);
+        b.setMinHeight(dp(48));
+        b.setMinimumHeight(dp(48));
+        b.setPadding(dp(14), dp(8), dp(14), dp(8));
+        b.setStateListAnimator(null);
+        b.setBackground(ripple(bg, 12));
         b.setOnClickListener(l);
         return b;
+    }
+
+    /** small button for the server rows */
+    private Button chip(String s, int bg, int fg, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setTextColor(fg);
+        b.setTextSize(12.5f);
+        b.setMinHeight(dp(36));
+        b.setMinimumHeight(dp(36));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(12), 0, dp(12), 0);
+        b.setStateListAnimator(null);
+        b.setBackground(ripple(bg, 10));
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams chipLp() {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, dp(36));
+        p.leftMargin = dp(6);
+        return p;
+    }
+
+    private android.graphics.drawable.Drawable ripple(int color, int radiusDp) {
+        return new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x33FFFFFF), round(color, radiusDp), null);
+    }
+
+    private LinearLayout.LayoutParams top(int topDp) {
+        LinearLayout.LayoutParams p = lp();
+        p.topMargin = dp(topDp);
+        return p;
+    }
+
+    private TextView section(String s) {
+        TextView t = text(s.toUpperCase(), 12, MUTED, true);
+        t.setLetterSpacing(0.08f);
+        t.setPadding(dp(4), 0, 0, dp(8));
+        return t;
+    }
+
+    private EditText field(String hint) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setHintTextColor(MUTED);
+        e.setTextColor(FG);
+        e.setTextSize(14);
+        e.setSingleLine(true);
+        e.setPadding(dp(12), dp(10), dp(12), dp(10));
+        e.setBackground(round(FIELD, 10));
+        return e;
+    }
+
+    private CheckBox check(String label) {
+        CheckBox c = new CheckBox(this);
+        c.setText(label);
+        c.setTextColor(FG);
+        c.setTextSize(14);
+        c.setButtonTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+        return c;
+    }
+
+    /** two buttons side by side with a gap */
+    private LinearLayout pair(View a, View b) {
+        LinearLayout r = hbox();
+        LinearLayout.LayoutParams pa = new LinearLayout.LayoutParams(0, -2, 1f);
+        pa.rightMargin = dp(4);
+        LinearLayout.LayoutParams pb = new LinearLayout.LayoutParams(0, -2, 1f);
+        pb.leftMargin = dp(4);
+        r.addView(a, pa);
+        r.addView(b, pb);
+        return r;
     }
 
     private void toast(String s) {
