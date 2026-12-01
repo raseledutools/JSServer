@@ -291,6 +291,12 @@ module.exports = function createTelephone(opt) {
   }
 
   function upload(req, res, me, q) {
+    // the same upload sent again (the answer got lost on a weak link): do not post it twice
+    const cid = clean(q.get('cid'), 40);
+    if (cid && q.get('story') !== '1') {
+      const old = db.msgs.find((x) => x.cid === cid && x.from === me);
+      if (old) { req.resume(); return json(res, 200, { ok: true, id: old.id }); }
+    }
     const now = Date.now();
     if (now - (lastUpload.get(me) || 0) < 800) { res.writeHead(429, { Connection: 'close' }); return res.end(); }
     lastUpload.set(me, now);
@@ -309,6 +315,7 @@ module.exports = function createTelephone(opt) {
         return json(res, 200, { ok: true });
       }
       const m = { from: me, to, type, text: clean(q.get('caption'), 1000), file };
+      if (cid) m.cid = cid;
       const dur = parseInt(q.get('dur'), 10);
       if (dur > 0) m.dur = Math.min(dur, DAY);
       reply(m, { rt: q.get('rt'), rn: q.get('rn') });

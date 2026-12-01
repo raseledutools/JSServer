@@ -325,7 +325,7 @@ function loadLocal() {
   var l = lsJson('tel_local_' + me, {});
   Object.keys(L).forEach(function (k) { if (l[k] != null) L[k] = l[k]; });
   var c = lsJson('tel_cache_' + me, null);          // local copy: the list never waits for the network
-  if (c) { S.epoch = c.epoch; S.rev = c.rev; S.msgs = c.msgs || {}; S.users = c.users || {}; S.groups = c.groups || {}; S.stories = c.stories || []; }
+  if (c) { S.epoch = c.epoch; S.rev = c.rev; S.msgs = c.msgs || {}; S.users = c.users || {}; S.groups = c.groups || {}; S.stories = c.stories || []; if (c.maxFile) S.maxFile = c.maxFile; }
 }
 function saveLocal() { lsSet('tel_local_' + me, JSON.stringify(L)); }
 var cacheT = null;
@@ -337,7 +337,7 @@ function saveCache() {
     var keep = {};
     list.slice(-800).forEach(function (m) { keep[m.id] = m; });
     // a trimmed copy must be refreshed in full next time
-    lsSet('tel_cache_' + me, JSON.stringify({ epoch: S.epoch, rev: list.length > 800 ? 0 : S.rev, msgs: keep, users: S.users, groups: S.groups, stories: S.stories }));
+    lsSet('tel_cache_' + me, JSON.stringify({ epoch: S.epoch, rev: list.length > 800 ? 0 : S.rev, msgs: keep, users: S.users, groups: S.groups, stories: S.stories, maxFile: S.maxFile }));
   }, 1000);
 }
 function inSet(a, v) { return a.indexOf(v) >= 0; }
@@ -399,7 +399,7 @@ function act(op, body, okText) {
 }
 
 /* ---------- sync (long poll) ---------- */
-var syncCtl = null, syncT = null, syncGen = 0;
+var syncCtl = null, syncT = null, syncGen = 0, syncFails = 0;
 function kick() { startSync(); }                       // restart now, e.g. right after sending
 function startSync() {
   syncGen++; clearTimeout(syncT);
@@ -421,13 +421,14 @@ function loop(gen, wait) {
     })
     .then(function (d) {
       clearTimeout(to); if (gen !== syncGen) return;
-      setConnected(true); apply(d);
+      syncFails = 0; setConnected(true); apply(d);
       syncT = setTimeout(function () { loop(gen, true); }, 250);
     })
     .catch(function () {
       clearTimeout(to); if (gen !== syncGen) return;
-      setConnected(false);
-      if (REMOTE) check();
+      syncFails++;
+      if (syncFails >= 2 && !running) setConnected(false);   // a busy upload or one lost packet is not 'no connection'
+      if (REMOTE && !running) check();
       syncT = setTimeout(function () { loop(gen, false); }, 3000);
     });
 }
@@ -436,6 +437,7 @@ function setConnected(v) {
   connected = v;
   view.classList.toggle('off', !v && !!token);
   refresh();
+  if (v) runOutbox();
 }
 function apply(d) {
   var sig = JSON.stringify([d.users, d.groups, d.stories, d.typing]);
@@ -548,7 +550,7 @@ function renderLogin() {
     api('login', { number: n, pin: pin.value, name: name.value.trim() }).then(function (d) {
       me = d.num; token = d.token; lsSet('tel_num', me); lsSet('tel_token', token);
       if (d.name) lsSet('chatName', d.name);
-      loadLocal(); screen = 'home'; tab = 'chats'; render(); startSync();
+      loadLocal(); loadOutbox(); screen = 'home'; tab = 'chats'; render(); startSync();
       try { if (window.Notification && Notification.permission === 'default') Notification.requestPermission(); } catch (x) {}
     }).catch(function (x) {
       btn.disabled = false;
@@ -823,7 +825,7 @@ function groupInfo(id) {
 }
 
 /* ============================== chat ============================== */
-var pending = null, pendingUrl = null, sending = 0, outbox = [], nodes = {};
+var pending = null, pendingUrl = null, outbox = [], running = null, runT = null, nodes = {};
 function renderChat() {
   var p = curPeer, headName = h('div', { class: 't ell' }), headSub = h('div', { class: 's ell' }), headAv = h('div', { style: 'display:contents' });
   var head = h('div', { class: 'chead' }, ib('back', 'Back', back), headAv,
@@ -887,25 +889,14 @@ function renderChat() {
     d.btn('Cancel', 'outline', function () {});
   }
   function doSend() {
-    if (!connected) return toast('সার্ভারের সাথে সংযোগ নেই।');
+    if (!me || !token) return;
     var text = input.value.trim(), r = replyFields();
     if (pending) {
-      if (sending) return toast('Please wait for the current upload');
-      var f = pending; upload(f, { to: p, caption: text, fname: f.name || 'file', rt: r.rt, rn: r.rn });
+      var f = pending; queueFile(f, { to: p, caption: text, fname: f.name || 'file', rt: r.rt, rn: r.rn });
       clearPending();
     } else {
       if (!text) return;
-      var body = { to: p, text: text, rt: r.rt, rn: r.rn, cid: dev + Date.now().toString(36) };
-      var local = { id: 'p' + body.cid, from: me, to: p, type: 'text', text: text, rt: r.rt, rn: r.rn, ts: now(), dl: [], read: [], reacts: {}, waiting: true, cid: body.cid };
-      outbox.push(local);
-      api('send', body).then(function (d) {
-        outbox.splice(outbox.indexOf(local), 1);
-        local.id = d.id; delete local.waiting; if (!S.msgs[d.id]) S.msgs[d.id] = local; refresh(); kick();
-      }).catch(function () {
-        outbox.splice(outbox.indexOf(local), 1);
-        if (!drafts[p]) { drafts[p] = text; if (curPeer === p) { nodes.input.value = text; nodes.input.oninput(); } }
-        toast('Could not send: সংযোগ দেখুন'); refresh();
-      });
+      queueText({ to: p, text: text, rt: r.rt, rn: r.rn });
     }
     input.value = ''; drafts[p] = ''; grow(); setReply(null); sendIcon(); fill(true);
   }
@@ -923,9 +914,7 @@ function renderChat() {
     headSub.textContent = sub; headSub.className = 's ell' + (live ? ' live' : '');
     var near = toBottom || msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 120;
     var list = allMsgs().filter(function (m) { return peerOf(m) === p; })
-      .concat(outbox.filter(function (m) {
-        return m.to === p && !Object.keys(S.msgs).some(function (k) { return S.msgs[k].cid === m.cid; });
-      }));
+      .concat(pruneOutbox().filter(function (m) { return m.to === p && m.from === me; }));
     // rows that did not change are kept, so a playing voice note or video is not interrupted
     var want = [], lastDay = '', fresh = {};
     list.forEach(function (m) {
@@ -944,7 +933,7 @@ function renderChat() {
   }
   refresh = function () { fill(false); };
   fill(true); setReply(replyTo); grow();
-  if (sending) showUpload(sending);
+  updStrip();
 }
 function replyFields() {
   if (!replyTo) return {};
@@ -971,6 +960,8 @@ function bubble(m) {
   else if (f && f.driveId && !f.stored) {                      // on Drive: play / download from there
     if (m.type === 'video' || m.type === 'audio') b.appendChild(h('iframe', { src: driveUrl(f) + '/preview', allow: 'autoplay; fullscreen', allowfullscreen: true, style: 'height:' + (m.type === 'audio' ? 90 : 162) + 'px' }));
     b.appendChild(fileCard(driveUrl(f) + '/view', f));
+  } else if (f && f.local) {
+    b.appendChild(localMedia(m, f));
   } else if (f) {
     if (m.type === 'image') b.appendChild(h('img', { class: 'pic', loading: 'lazy', alt: f.name, src: fileUrl(f), onclick: function () { showImage(fileUrl(f)); } }));
     else if (m.type === 'audio') b.appendChild(audioRow(m));
@@ -978,7 +969,7 @@ function bubble(m) {
     else b.appendChild(fileCard(fileUrl(f) + '?dl=1', f));
   }
   if (m.text && m.type !== 'call' && !m.del) b.appendChild(h('div', { class: 'txt' }, linkify(m.text)));
-  var meta = h('div', { class: 'meta' }, inSet(L.starred, m.id) ? '⭐ ' : null, m.del ? null : whereTag(m.file, !!m.file), h('span', { text: timeStr(m.ts) }));
+  var meta = h('div', { class: 'meta' }, inSet(L.starred, m.id) ? '⭐ ' : null, m.del ? null : m.waiting ? (m.rec && m.rec.q === 'file' ? progSpan(m) : null) : whereTag(m.file, !!m.file), h('span', { text: timeStr(m.ts) }));
   if (mine) add(meta, m.waiting ? ' 🕓' : icon(wasDelivered(m) ? 'check2' : 'check', wasRead(m) ? 'read' : ''));
   b.appendChild(meta);
   var row = h('div', { class: 'mrow' + (mine ? ' mine' : '') }, b);
@@ -1075,33 +1066,153 @@ function forwardPicker(m) {
   d.add(box).btn('Cancel', 'outline', function () {});
 }
 
-/* ---------- uploads ---------- */
-function showUpload(pc) { if (screen === 'chat' && nodes.up) { nodes.up.hidden = false; nodes.upInfo.textContent = 'Uploading… ' + (pc < 0 ? 0 : pc) + '%'; } }
-function upload(blob, params, done) {
-  if (!base) return toast('সার্ভারের সাথে সংযোগ নেই।');
-  var q = Object.keys(params).filter(function (k) { return params[k] != null && params[k] !== ''; }).map(function (k) { return k + '=' + encodeURIComponent(params[k]); }).join('&');
-  var x = new XMLHttpRequest();
+/* ---------- outbox: anything you send is saved on this device first and goes out when the server is reachable ---------- */
+var idbP = null, idbWarned = false;
+function idb() {
+  if (idbP) return idbP;
+  idbP = new Promise(function (res, rej) {
+    try {
+      var r = indexedDB.open('tel_outbox', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('q', { keyPath: 'cid' }); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error); };
+    } catch (e) { rej(e); }
+  });
+  return idbP;
+}
+function idbDo(mode, fn) {
+  return idb().then(function (db) {
+    return new Promise(function (res, rej) {
+      var t = db.transaction('q', mode), q = fn(t.objectStore('q'));
+      t.oncomplete = function () { res(q && q.result); };
+      t.onerror = t.onabort = function () { rej(t.error); };
+    });
+  });
+}
+function idbDel(cid) { idbDo('readwrite', function (s) { return s.delete(cid); }).catch(function () {}); }
+function newCid() { return dev + Date.now().toString(36) + Math.random().toString(36).slice(2, 5); }
+function queueFile(blob, params) {
+  if (!me || !token) return toast('আগে লগইন করুন।');
+  addOutbox({ cid: newCid(), me: me, q: 'file', blob: blob, params: params, ts: now() }, true);
+}
+function queueText(body) {
+  var cid = newCid(); body.cid = cid;
+  addOutbox({ cid: cid, me: me, q: 'text', body: body, ts: now() }, true);
+}
+function addOutbox(rec, save) {
+  var p = rec.params || {}, b = rec.body || {}, isFile = rec.q === 'file', mime = (rec.blob && rec.blob.type) || '';
+  var m = { id: 'p' + rec.cid, cid: rec.cid, from: me, to: isFile ? (p.story ? '' : p.to) : b.to, ts: rec.ts, dl: [], read: [], reacts: {},
+    waiting: true, q: rec.q, rec: rec, tries: 0, prog: 0, rt: isFile ? p.rt : b.rt, rn: isFile ? p.rn : b.rn,
+    text: isFile ? (p.caption || '') : b.text,
+    type: !isFile ? 'text' : p.kind === 'audio' ? 'audio' : mime.indexOf('image/') === 0 ? 'image' : mime.indexOf('video/') === 0 ? 'video' : 'file' };
+  if (isFile) m.file = { name: p.fname || 'file', size: rec.blob.size, local: URL.createObjectURL(rec.blob) };
+  outbox.push(m);
+  if (save) idbDo('readwrite', function (s) { return s.put(rec); }).catch(function () {
+    if (!idbWarned) { idbWarned = true; toast('এই ব্রাউজারে অফলাইন সেভ চলছে না, পেজ খোলা রাখুন।'); }
+  });
+  refresh(); updStrip(); runOutbox();
+}
+function loadOutbox() {
+  idbDo('readonly', function (s) { return s.getAll(); }).then(function (all) {
+    (all || []).forEach(function (rec) {
+      if (rec.me !== me || outbox.some(function (m) { return m.cid === rec.cid; })) return;
+      addOutbox(rec, false);
+    });
+  }).catch(function () {});
+}
+function pruneOutbox() {
+  outbox = outbox.filter(function (m) {
+    var gone = !m.q && Object.keys(S.msgs).some(function (k) { return S.msgs[k].cid === m.cid; });
+    if (gone && m.file && m.file.local) URL.revokeObjectURL(m.file.local);
+    return !gone;
+  });
+  return outbox;
+}
+function dropOutbox(m) {
+  var i = outbox.indexOf(m); if (i >= 0) outbox.splice(i, 1);
+  if (m.file && m.file.local) URL.revokeObjectURL(m.file.local);
+  idbDel(m.cid);
+}
+function progText(m) { return m.prog > 0 ? m.prog + '%' : m.tries ? '⚠ আবার চেষ্টা হবে' : 'অপেক্ষায়'; }
+function progSpan(m) { m.pel = h('span', { class: 'prog', text: progText(m) + ' ' }); return m.pel; }
+function updStrip() {
+  if (screen !== 'chat' || !nodes.up) return;
+  var n = outbox.filter(function (m) { return m.q && m.from === me; }).length;
+  if (!n) { nodes.up.hidden = true; return; }
+  nodes.up.hidden = false;
+  nodes.upInfo.textContent = running && running.prog > 0 ? 'Uploading… ' + running.prog + '%' + (n > 1 ? ' (আরও ' + (n - 1) + 'টি অপেক্ষায়)' : '')
+    : '🕓 ' + n + 'টি পাঠানো বাকি — সার্ভার পেলে নিজে থেকে যাবে';
+}
+function localMedia(m, f) {
+  if (m.type === 'image') return h('img', { class: 'pic', alt: f.name, src: f.local });
+  if (m.type === 'audio') return h('audio', { src: f.local, controls: true, preload: 'metadata', style: 'max-width:100%' });
+  return h('div', { class: 'fcard' }, h('span', { class: 'ic', text: m.type === 'video' ? '🎬' : '📄' }),
+    h('span', null, h('div', { class: 'fn', text: f.name }), h('div', { class: 'fs', text: fmtSize(f.size) })));
+}
+function runOutbox() {
+  clearTimeout(runT);
+  if (!base || !token) return;
+  outbox.forEach(function (m) {                      // texts go out at once, never stuck behind a big upload
+    if (m.q === 'text' && !m.busy && m.from === me) { m.busy = true; sendNow(m); }
+  });
+  if (running) return;
+  var it = outbox.filter(function (m) { return m.q === 'file' && m.from === me; })[0];
+  if (!it) return updStrip();
+  running = it; it.prog = 0; sendNow(it); updStrip();
+}
+function sendNow(it) {
+  var rec = it.rec, done = false;
+  function end(code, d) { if (done) return; done = true; finish(it, code, d); }
+  if (rec.q === 'text') {
+    api('send', rec.body).then(function (d) { end(200, d); }).catch(function (e) { end(e && e.status || 0); });
+    return;
+  }
+  var p = rec.params;
+  var q = Object.keys(p).filter(function (k) { return p[k] != null && p[k] !== ''; }).map(function (k) { return k + '=' + encodeURIComponent(p[k]); }).concat('cid=' + encodeURIComponent(it.cid)).join('&');
+  var x = new XMLHttpRequest(), last = Date.now(), dog;
   x.open('POST', base + '/tel/upload?' + q);
   x.setRequestHeader('Content-Type', 'application/octet-stream');
   x.setRequestHeader('Authorization', 'Bearer ' + token);
-  sending = -1; showUpload(0);
-  x.upload.onprogress = function (e) { if (e.lengthComputable) { sending = Math.round(e.loaded / e.total * 100) || -1; showUpload(sending); } };
-  function end(ok, code) {
-    sending = 0; if (nodes.up) nodes.up.hidden = true;
-    if (!ok) toast(code === 413 ? 'ফাইল খুব বড়।' : code === 429 ? 'একটু অপেক্ষা করে আবার চেষ্টা করুন।' : 'আপলোড হয়নি। আবার চেষ্টা করুন।');
-    else { kick(); if (done) done(); }
-  }
-  x.onload = function () { end(x.status === 200, x.status); };
-  x.onerror = function () { end(false, 0); };
-  x.send(blob);
+  x.upload.onprogress = function (e) {
+    last = Date.now();
+    if (e.lengthComputable) { it.prog = Math.min(99, Math.round(e.loaded / e.total * 100)) || 0; if (it.pel) it.pel.textContent = progText(it) + ' '; updStrip(); }
+  };
+  x.onload = function () { clearInterval(dog); end(x.status); };
+  x.onerror = x.onabort = function () { clearInterval(dog); end(0); };
+  dog = setInterval(function () { if (Date.now() - last > 60000) { try { x.abort(); } catch (e) {} } }, 5000);   // stalled link: try again
+  try { x.send(rec.blob); } catch (e) { clearInterval(dog); end(0); }
 }
+function finish(it, code, d) {
+  var isFile = it.rec.q === 'file';
+  if (isFile) running = null; else it.busy = false;
+  it.prog = 0;
+  if (code === 200) {
+    it.q = null; idbDel(it.cid);
+    if (it.rec.params && it.rec.params.story) { dropOutbox(it); toast('Status posted'); }
+    kick(); refresh(); updStrip();
+    runT = setTimeout(runOutbox, isFile ? 900 : 0);      // the server accepts one upload per ~0.8 s
+    return;
+  }
+  if (code === 401) { updStrip(); return; }                  // logged out: the item stays saved for the next login
+  it.tries = (it.tries || 0) + 1;
+  var hard = code === 400 || code === 403 || code === 404 || code === 413 || (code >= 500 && it.tries >= 6);
+  if (hard) {
+    dropOutbox(it);
+    toast(code === 413 ? 'ফাইল খুব বড়, পাঠানো যায়নি।' : 'পাঠানো যায়নি।');
+    refresh(); updStrip();
+    runT = setTimeout(runOutbox, 300);
+    return;
+  }
+  if (it.pel) it.pel.textContent = progText(it) + ' ';
+  updStrip();
+  runT = setTimeout(runOutbox, code === 429 ? 1200 : Math.min(3000 * it.tries, 20000));
+}
+window.addEventListener('online', function () { if (token) kick(); });
 
 /* ---------- voice notes ---------- */
 var rec = null;
 function startRecording() {
   if (rec) return;
-  if (!connected) return toast('সার্ভারের সাথে সংযোগ নেই।');
-  if (sending) return toast('Please wait for the current upload');
   if (!navigator.mediaDevices || !window.MediaRecorder) return toast('এই লিংকে mic চলে না। https লিংক ব্যবহার করুন।');
   var r = rec = { peer: curPeer, chunks: [] };
   navigator.mediaDevices.getUserMedia({ audio: true }).then(function (st) {
@@ -1115,7 +1226,7 @@ function startRecording() {
       if (r.cancel || ms < 700) return;
       var t = r.mr.mimeType || 'audio/webm', ext = t.indexOf('mp4') >= 0 ? 'm4a' : t.indexOf('ogg') >= 0 ? 'ogg' : 'webm';
       var rf = r.reply || {};
-      upload(new Blob(r.chunks, { type: t }), { to: r.peer, fname: 'voice-' + Date.now() + '.' + ext, kind: 'audio', dur: ms, rt: rf.rt, rn: rf.rn });
+      queueFile(new Blob(r.chunks, { type: t }), { to: r.peer, fname: 'voice-' + Date.now() + '.' + ext, kind: 'audio', dur: ms, rt: rf.rt, rn: rf.rn });
     };
     r.mr.start();
     nodes.bar.hidden = true; nodes.recRow.hidden = false;
@@ -1161,7 +1272,6 @@ function statusRows(list) {
   if (!others.length) list.appendChild(note('No recent updates.'));
 }
 function composeStatus() {
-  if (!connected) return toast('সার্ভারের সাথে সংযোগ নেই।');
   var d = dialog('New status', 'Disappears after 24 hours');
   var text = h('textarea', { rows: 3, placeholder: "What's on your mind?", maxlength: 700, 'aria-label': 'Status text' });
   var cols = ['#1f7aec', '#b0368a', '#8e5bd6', '#d6663a', '#00a884', '#2e2e2e'], sel = cols[0], sw = h('div', { class: 'swatch' });
@@ -1174,8 +1284,8 @@ function composeStatus() {
   file.onchange = function () {
     var f = file.files[0]; if (!f) return;
     if (f.size > S.maxFile) return toast('ফাইল খুব বড়।');
-    var caption = text.value.trim().slice(0, 300); d.close(); toast('Uploading…');
-    upload(f, { story: 1, fname: f.name || 'status', caption: caption }, function () { toast('Status posted'); });
+    var caption = text.value.trim().slice(0, 300); d.close(); toast(connected ? 'Uploading…' : 'সংযোগ পেলে পোস্ট হবে');
+    queueFile(f, { story: 1, fname: f.name || 'status', caption: caption });
   };
   d.add(text).add(sw).add(file);
   d.btn('Post status', 'primary', function () {
@@ -1539,7 +1649,7 @@ function askStart() {                                  // sent ONLY when the ser
 }
 
 /* ============================== start ============================== */
-if (me && token) loadLocal();
+if (me && token) { loadLocal(); loadOutbox(); }
 render();
 if (REMOTE) {
   $('srv').classList.add('show');
