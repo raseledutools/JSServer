@@ -424,6 +424,50 @@ function typingIn(chat) { return S.typing.filter(function (t) { return t.chat ==
 function fileUrl(f) { return (base || '') + '/files/' + encodeURIComponent(f.stored || ''); }
 function driveUrl(f) { return 'https://drive.google.com/file/d/' + encodeURIComponent(f.driveId); }
 /* direct file address on Drive (public link): plays in the chat and downloads at once, no Drive app / viewer */
+/* WhatsApp-style: inside the app a Drive file is downloaded once into the phone's JSChat folder and plays / opens from there, offline.
+   Deleted from the folder -> the chat shows the download button again. */
+var NATIVE = typeof JSApp !== 'undefined' && typeof JSApp.dlHas === 'function', DL = {}, HAS = {};
+function dlHas(id) {
+  var c = HAS[id], t = Date.now();
+  if (c && t - c.at < 2000) return c.ok;
+  var ok = false; try { ok = !!JSApp.dlHas(id); } catch (e) {}
+  HAS[id] = { ok: ok, at: t }; return ok;
+}
+window.__dl = function (id, pct, state) {
+  if (state === 'p') {
+    DL[id] = { pct: pct };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-dl]'), function (e) { if (e.getAttribute('data-dl') === id) e.textContent = pct + '%'; });
+    return;
+  }
+  delete DL[id]; delete HAS[id];
+  if (state === 'err') toast('ডাউনলোড হয়নি। আবার চেষ্টা করুন।');
+  refresh();
+};
+document.addEventListener('visibilitychange', function () { if (!document.hidden && NATIVE) { HAS = {}; refresh(); } });
+function localSrc(f) { return '/_dl/' + encodeURIComponent(f.driveId); }
+function driveBubble(m, f) {
+  var id = f.driveId;
+  if (dlHas(id)) {
+    if (m.type === 'video') return videoCard(localSrc(f), f);
+    if (m.type === 'audio') return audioRow(m);
+    var oc = h('div', { class: 'fcard', role: 'button', tabindex: 0, onclick: function () {
+      var ok = false; try { ok = !!JSApp.dlOpen(id); } catch (e) {}
+      if (!ok) { HAS = {}; refresh(); toast('ফাইলটি ফোল্ডারে নেই। আবার ডাউনলোড করুন।'); }
+    } }, h('span', { class: 'ic', text: '📄' }),
+      h('span', null, h('div', { class: 'fn', text: f.name }), h('div', { class: 'fs', text: fmtSize(f.size) + ' · ফোনে আছে' })));
+    return oc;
+  }
+  var busy = !!DL[id] || (function () { try { return !!JSApp.dlBusy(id); } catch (e) { return false; } })();
+  var lab = h('span', { class: 'fs', 'data-dl': id, text: busy ? ((DL[id] ? DL[id].pct : 0) + '%') : fmtSize(f.size) });
+  return h('div', { class: 'fcard', role: 'button', tabindex: 0, onclick: function () {
+    if (DL[id] || busy) { try { JSApp.dlCancel(id); } catch (e) {} return; }
+    DL[id] = { pct: 0 };
+    try { JSApp.dlStart(id, driveDl(f), f.name || 'file', m.type, f.size || 0); } catch (e) { delete DL[id]; toast('ডাউনলোড চালু করা যায়নি।'); }
+    refresh();
+  } }, h('span', { class: 'ic', text: busy ? '✕' : '⬇' }),
+    h('span', null, h('div', { class: 'fn', text: (m.type === 'video' ? '🎬 ' : m.type === 'audio' ? '🎤 ' : '') + (f.name || 'file') }),
+      h('div', null, lab, busy ? h('span', { class: 'fs', text: ' · ডাউনলোড হচ্ছে (বাতিল করতে চাপুন)' }) : h('span', { class: 'fs', text: ' · ডাউনলোড করতে চাপুন' }))));
+}
 function driveDl(f) { return 'https://drive.usercontent.google.com/download?id=' + encodeURIComponent(f.driveId) + '&export=download&confirm=t'; }
 
 /* ============================== server calls ============================== */
@@ -1019,7 +1063,8 @@ function bubble(m) {
   if (m.del) b.appendChild(h('div', { class: 'gone', text: '🚫 This message was deleted' }));
   else if (m.type === 'call') b.appendChild(callRow(m, mine));
   else if (f && f.driveId && !f.stored) {                      // on Drive: play / download from there
-    if (m.type === 'video') b.appendChild(videoCard(driveDl(f), f));
+    if (NATIVE) b.appendChild(driveBubble(m, f));
+    else if (m.type === 'video') b.appendChild(videoCard(driveDl(f), f));
     else if (m.type === 'audio') b.appendChild(audioRow(m));
     else b.appendChild(fileCard(driveDl(f), f));
   } else if (f && f.local) {
@@ -1075,7 +1120,10 @@ function playVideo(url, name) {
     si = (si + 1) % speeds.length; v.playbackRate = speeds[si]; spd.textContent = speeds[si] + '×'; } });
   var mute = h('button', { type: 'button', class: 'vb', 'aria-label': 'Sound', onclick: function () { v.muted = !v.muted; setMute(); } }, icon('vol'));
   var fsb = document.fullscreenEnabled ? h('button', { type: 'button', class: 'vb', 'aria-label': 'Full screen', onclick: fsToggle }, icon('full')) : null;
-  var save = h('a', { class: 'vb', 'aria-label': 'Save', href: isBlob || url.indexOf('?') >= 0 ? url : url + '?dl=1', download: isBlob ? (name || 'video') : null, target: '_blank', rel: 'noopener' }, icon('dl'));
+  var localId = (/^\/_dl\/([\w-]+)/.exec(url) || [])[1];
+  var save = localId
+    ? h('a', { class: 'vb', 'aria-label': 'Open with', href: '#', onclick: function (e) { e.preventDefault(); try { JSApp.dlOpen(decodeURIComponent(localId)); } catch (x) {} } }, icon('dl'))
+    : h('a', { class: 'vb', 'aria-label': 'Save', href: isBlob || url.indexOf('?') >= 0 ? url : url + '?dl=1', download: isBlob ? (name || 'video') : null, target: '_blank', rel: 'noopener' }, icon('dl'));
   var top = h('div', { class: 'vtop' }, ib('back', 'Close', l.close), h('div', { class: 'vt', text: name || 'Video' }), save);
   var mid = h('div', { class: 'vmid' },
     h('button', { type: 'button', class: 'vb', 'aria-label': 'Back 10 seconds', text: '−10', onclick: function () { skip(-10); } }), playBtn,
@@ -1201,7 +1249,7 @@ function audioRow(m) {
   function total() { return au && isFinite(au.duration) && au.duration > 0 ? au.duration : secs; }
   function make() {
     if (au) return;
-    au = new Audio(m.file && m.file.driveId && !m.file.stored ? driveDl(m.file) : fileUrl(m.file));
+    au = new Audio(m.file && m.file.driveId && !m.file.stored ? (NATIVE && dlHas(m.file.driveId) ? localSrc(m.file) : driveDl(m.file)) : fileUrl(m.file));
     au.onplay = function () { btn.textContent = '⏸'; };
     au.onpause = function () { btn.textContent = '▶'; };
     au.onended = function () { fillBar.style.width = '0'; if (total()) label.textContent = mmss(total()); };

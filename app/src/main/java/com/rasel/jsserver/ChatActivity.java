@@ -23,7 +23,10 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.Toast;
 
+import android.os.ParcelFileDescriptor;
 import java.io.InputStream;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -43,6 +46,7 @@ public class ChatActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> filePicker;
     private PermissionRequest pendingPerm;
+    private LocalMedia media;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -60,6 +64,7 @@ public class ChatActivity extends Activity {
             }
         }
 
+        media = new LocalMedia(this);
         web = new WebView(this);
         WebSettings ws = web.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -76,6 +81,7 @@ public class ChatActivity extends Activity {
                 Uri u = r.getUrl();
                 if ("GET".equals(r.getMethod()) && "https".equals(u.getScheme()) && PAGE_HOST.equals(u.getHost())) {
                     String p = u.getPath() == null ? "" : u.getPath();
+                    if (p.startsWith("/_dl/")) return serveLocal(p.substring(5), r.getRequestHeaders());
                     if (p.equals("/telephone") || p.equals("/telephone/") || p.equals("/telephone/index.html")) {
                         try {
                             InputStream in = getAssets().open("chat/ui.html");
@@ -128,6 +134,68 @@ public class ChatActivity extends Activity {
         @JavascriptInterface
         public void openServer() {
             runOnUiThread(ChatActivity.this::askServerPassword);
+        }
+
+        /** media saved on this phone (in the JSChat folder) */
+        @JavascriptInterface
+        public boolean dlHas(String id) { return media.exists(id); }
+
+        @JavascriptInterface
+        public boolean dlBusy(String id) { return media.isRunning(id); }
+
+        @JavascriptInterface
+        public void dlStart(String id, String url, String name, String kind, long size) {
+            if (!url.startsWith("https://drive.usercontent.google.com/")) return;
+            media.download(id, url, name, kind, size, (fid, pct, state) -> runOnUiThread(() -> {
+                if (web != null) web.evaluateJavascript("window.__dl&&window.__dl('" + fid + "'," + pct + ",'" + state + "')", null);
+            }));
+        }
+
+        @JavascriptInterface
+        public void dlCancel(String id) { media.cancel(id); }
+
+        @JavascriptInterface
+        public boolean dlOpen(String id) {
+            if (!media.exists(id)) return false;
+            runOnUiThread(() -> media.view(ChatActivity.this, id));
+            return true;
+        }
+    }
+
+    /** https://PAGE_HOST/_dl/ID : the saved file, with byte ranges so the player can seek */
+    private WebResourceResponse serveLocal(String id, Map<String, String> headers) {
+        Map<String, String> h = new HashMap<>();
+        h.put("Cache-Control", "no-store");
+        h.put("Accept-Ranges", "bytes");
+        try {
+            if (!LocalMedia.validId(id)) throw new java.io.FileNotFoundException();
+            ParcelFileDescriptor p = media.open(id);
+            long len = p.getStatSize();
+            if (len <= 0) { p.close(); throw new java.io.FileNotFoundException(); }
+            long start = 0, end = len - 1;
+            int code = 200; String reason = "OK";
+            String range = null;
+            for (Map.Entry<String, String> e : headers.entrySet()) if ("range".equalsIgnoreCase(e.getKey())) range = e.getValue();
+            if (range != null) {
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("bytes=(\\d*)-(\\d*)").matcher(range);
+                if (m.matches() && (!m.group(1).isEmpty() || !m.group(2).isEmpty())) {
+                    if (!m.group(1).isEmpty()) {
+                        start = Long.parseLong(m.group(1));
+                        if (!m.group(2).isEmpty()) end = Math.min(Long.parseLong(m.group(2)), len - 1);
+                    } else start = Math.max(0, len - Long.parseLong(m.group(2)));
+                    if (start > end || start >= len) {
+                        p.close();
+                        h.put("Content-Range", "bytes */" + len);
+                        return new WebResourceResponse("text/plain", "UTF-8", 416, "Range Not Satisfiable", h, new java.io.ByteArrayInputStream(new byte[0]));
+                    }
+                    code = 206; reason = "Partial Content";
+                    h.put("Content-Range", "bytes " + start + "-" + end + "/" + len);
+                }
+            }
+            h.put("Content-Length", String.valueOf(end - start + 1));
+            return new WebResourceResponse(media.mimeOf(id), null, code, reason, h, LocalMedia.slice(p, start, end - start + 1));
+        } catch (Exception e) {
+            return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", h, new java.io.ByteArrayInputStream(new byte[0]));
         }
     }
 
