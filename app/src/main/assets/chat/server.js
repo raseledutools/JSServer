@@ -22,7 +22,8 @@ try {
   if (c.client_id && c.client_secret) DRIVE_CFG = c;
 } catch (e) {}
 const DRIVE = !!(DRIVE_CFG && DRIVE_CFG.refresh_token);
-const MAX_FILE = (DRIVE ? 300 : 25) * 1024 * 1024; // per file
+const MAX_FILE = DRIVE ? 10 * 1024 * 1024 * 1024 : 25 * 1024 * 1024;   // per file: with Drive 10 GB (the file goes straight to Drive)
+const MAX_LOCAL = Math.min(MAX_FILE, 300 * 1024 * 1024);               // a file that has to pass through this phone's storage
 
 function gReq(opts, body) {
   return new Promise((resolve, reject) => {
@@ -320,7 +321,7 @@ function indexMessage(m) {
 // Stream one uploaded file to disk, then hand { stored, name, size, image } to done().
 function receive(req, res, origName, done) {
   const declared = parseInt(req.headers['content-length']) || 0;
-  if (declared > MAX_FILE) { res.writeHead(413, { Connection: 'close' }); return res.end('too big'); }
+  if (declared > MAX_LOCAL) { res.writeHead(413, { Connection: 'close' }); return res.end('too big'); }
 
   const id = crypto.randomBytes(8).toString('hex');
   const tmp = path.join(UPLOAD_DIR, id + '.part');
@@ -336,7 +337,7 @@ function receive(req, res, origName, done) {
   req.on('data', (c) => {
     if (failed) return;
     size += c.length;
-    if (size > MAX_FILE) { fail(413); return req.destroy(); }
+    if (size > MAX_LOCAL) { fail(413); return req.destroy(); }
     if (head.length < 16) head = Buffer.concat([head, c]).slice(0, 16);
     if (!out.write(c)) { req.pause(); out.once('drain', () => req.resume()); }
   });
@@ -392,7 +393,7 @@ const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:1
 try { const t = JSON.parse(fs.readFileSync(path.join(__dirname, 'turn.json'), 'utf8')); if (Array.isArray(t)) ICE.push(...t); } catch (e) {}
 
 const tel = require('./tel')({
-  dir: __dirname, uploadDir: UPLOAD_DIR, maxFile: MAX_FILE,
+  dir: __dirname, uploadDir: UPLOAD_DIR, maxFile: MAX_FILE, maxLocal: MAX_LOCAL,
   clientIp, receive, finish: finishStored, removeFile, kindOf, index: indexMessage, reindex, unindex,
   hasFile: (stored) => fs.existsSync(path.join(UPLOAD_DIR, stored)),
   drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive,

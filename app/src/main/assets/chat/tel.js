@@ -227,7 +227,7 @@ module.exports = function createTelephone(opt) {
     });
     const sig = (signals.get(me) || []).filter((s) => s.seq > sigAfter && now - s.ts < 60000 && (!s.toDev || s.toDev === dev));
     return { epoch: db.epoch, rev: db.rev, full, now, msgs, users, groups, stories, typing: ty,
-      signals: sig, ice: opt.ice(), maxFile: opt.maxFile, drive: !!opt.drive };
+      signals: sig, ice: opt.ice(), maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive };
   }
 
   // ---- HTTP -----------------------------------------------------------------
@@ -348,7 +348,7 @@ module.exports = function createTelephone(opt) {
     const bad = (code, msg) => { req.resume(); fail(res, code, msg); };
     if (!/^[A-Za-z0-9_-]{6,40}$/.test(cid || '')) return bad(400, 'cid');
     const total = parseInt(q.get('total'), 10), off = parseInt(q.get('off'), 10);
-    if (!(total > 0) || total > opt.maxFile || !(off >= 0) || off > total) return bad(400, 'range');
+    if (!(total > 0) || total > (opt.maxLocal || opt.maxFile) || !(off >= 0) || off > total) return bad(400, 'range');
     const key = me + ':' + cid;
     if (finished.has(key)) { req.resume(); return json(res, 200, { ok: true, done: true }); }
     const part = partPath(me, cid), cur = partSize(part);
@@ -599,7 +599,7 @@ module.exports = function createTelephone(opt) {
     const u = new URL(req.url, 'http://x');
     if (!u.pathname.startsWith('/tel/')) return false;
     const op = u.pathname.slice(5);
-    if (req.method === 'GET' && op === 'ping') { json(res, 200, { tel: 1, maxFile: opt.maxFile, drive: !!opt.drive }); return true; }
+    if (req.method === 'GET' && op === 'ping') { json(res, 200, { tel: 1, maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive }); return true; }
     if (req.method === 'POST' && op === 'login') { readJson(req, res, (d) => login(req, res, d)); return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }

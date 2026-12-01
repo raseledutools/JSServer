@@ -346,7 +346,7 @@ function listTime(ts) {
   var d = dayLabel(ts);
   return d === 'Today' ? timeStr(ts) : d === 'Yesterday' ? d : new Date(ts).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit' });
 }
-function fmtSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+function fmtSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(2) + ' GB'; }
 function mmss(s) { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2); }
 var toastT = null;
 function toast(t) { var e = $('toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(function () { e.hidden = true; }, 3200); }
@@ -360,7 +360,7 @@ var REMOTE = /\.github\.io$/.test(location.hostname) || /[?&]remote\b/.test(loca
 var base = REMOTE ? null : location.origin;
 var me = lsGet('tel_num') || '', token = lsGet('tel_token') || '';
 var dev = lsGet('tel_dev'); if (!dev) { dev = Math.random().toString(36).slice(2, 12); lsSet('tel_dev', dev); }
-var S = { epoch: '', rev: 0, msgs: {}, users: {}, groups: {}, stories: [], typing: [], ice: [], maxFile: 25 * 1048576, drive: false, skew: 0 };
+var S = { epoch: '', rev: 0, msgs: {}, users: {}, groups: {}, stories: [], typing: [], ice: [], maxFile: 25 * 1048576, maxLocal: 25 * 1048576, drive: false, skew: 0 };
 var L = { pins: [], favs: [], archived: [], hidden: [], starred: [], storySeen: [], groupSeen: {}, cleared: {}, callsSeen: 0 };
 var screen = 'home', tab = 'chats', curPeer = '', query = '', filter = 0, showArchived = false, replyTo = null;
 var connected = false, sigAfter = 0, handledCalls = {}, drafts = {}, ack = {};
@@ -541,7 +541,7 @@ function apply(d) {
   S.epoch = d.epoch; S.rev = d.rev; S.users = {}; S.groups = {};
   d.users.forEach(function (u) { S.users[u.num] = u; });
   d.groups.forEach(function (g) { S.groups[g.id] = g; });
-  S.stories = d.stories; S.typing = d.typing; S.ice = d.ice; S.maxFile = d.maxFile; S.drive = !!d.drive;
+  S.stories = d.stories; S.typing = d.typing; S.ice = d.ice; S.maxFile = d.maxFile; S.maxLocal = d.maxLocal || d.maxFile; S.drive = !!d.drive;
   d.signals.forEach(function (s) { if (s.seq > sigAfter) { sigAfter = s.seq; onSignal(s); } });
   if (changed) { if (screen === 'chat' && isGroup(curPeer) && !S.groups[curPeer]) goHome(); else refresh(); saveCache(); }
   if (changed) notifyNew(d);
@@ -661,7 +661,7 @@ function loggedOut() {
 function logout() {
   api('logout').catch(function () {}).then(function () {
     lsSet('tel_cache_' + me, null);
-    S = { epoch: '', rev: 0, msgs: {}, users: {}, groups: {}, stories: [], typing: [], ice: [], maxFile: S.maxFile, drive: S.drive, skew: 0 };
+    S = { epoch: '', rev: 0, msgs: {}, users: {}, groups: {}, stories: [], typing: [], ice: [], maxFile: S.maxFile, maxLocal: S.maxLocal, drive: S.drive, skew: 0 };
     loggedOut();
   });
 }
@@ -966,7 +966,7 @@ function renderChat() {
       if (pending.length >= 20) return;
       pending.push(f);
     });
-    if (big) toast(big + 'টি ফাইল খুব বড়, বাদ দেওয়া হয়েছে। সর্বোচ্চ ' + Math.round(S.maxFile / 1048576) + ' MB।');
+    if (big) toast(big + 'টি ফাইল খুব বড়, বাদ দেওয়া হয়েছে। সর্বোচ্চ ' + fmtSize(S.maxFile) + '।');
     if (arr.length + pending.length > 20 && pending.length >= 20) toast('একবারে সর্বোচ্চ ২০টি ফাইল।');
     showPending();
   }
@@ -987,7 +987,7 @@ function renderChat() {
   msgs.ondragover = function (e) { e.preventDefault(); };
   msgs.ondrop = function (e) { e.preventDefault(); addPending(e.dataTransfer.files); };
   function attachMenu() {
-    var d = dialog('Share', 'Photos, videos, audio or any file (up to ' + Math.round(S.maxFile / 1048576) + ' MB).');
+    var d = dialog('Share', 'Photos, videos, audio or any file (up to ' + fmtSize(S.maxFile) + ').');
     [['🖼  Photo', 'image/*'], ['🎬  Video', 'video/*'], ['🎵  Audio', 'audio/*'], ['📎  Document', '']].forEach(function (x) {
       d.btn(x[0], 'ghost', function () { file.accept = x[1]; file.click(); });
     });
@@ -1359,7 +1359,7 @@ function addOutbox(rec, save) {
     type: !isFile ? 'text' : p.kind === 'audio' ? 'audio' : mime.indexOf('image/') === 0 ? 'image' : mime.indexOf('video/') === 0 ? 'video' : 'file' };
   if (isFile) m.file = { name: p.fname || 'file', size: rec.blob.size, local: URL.createObjectURL(rec.blob) };
   outbox.push(m);
-  if (save) idbDo('readwrite', function (s) { return s.put(rec); }).catch(function () {
+  if (save && !(isFile && rec.blob.size > 200 * 1048576)) idbDo('readwrite', function (s) { return s.put(rec); }).catch(function () {
     if (!idbWarned) { idbWarned = true; toast('এই ব্রাউজারে অফলাইন সেভ চলছে না, পেজ খোলা রাখুন।'); }
   });
   refresh(); updStrip(); runOutbox();
@@ -1484,7 +1484,8 @@ function sendNow(it) {
     function fail() {
       if (done) return;
       fails++;
-      if ((goff === 0 && fails >= 3) || fails > 6) { it.noDirect = true; return ask(0); }   // direct way not working: old way through the phone, never stuck
+      if (total > S.maxLocal) { if (fails > 10) return end(0); }                              // too big for the old way: keep trying direct
+      else if ((goff === 0 && fails >= 3) || fails > 6) { it.noDirect = true; return ask(0); }   // direct way not working: old way through the phone, never stuck
       setTimeout(url ? status : init, Math.min(700 * fails, 8000));
     }
     function init() {
@@ -1496,7 +1497,7 @@ function sendNow(it) {
       }).catch(function (e) {
         var st = e && e.status;
         if (st === 401) return end(401);
-        if (st === 404) { it.noDirect = true; return ask(0); }
+        if (st === 404 && total <= S.maxLocal) { it.noDirect = true; return ask(0); }
         if (st === 400 || st === 413) return end(st);
         fail();
       });
@@ -1937,7 +1938,7 @@ function probe(url) {                                  // true only if the phone
   return fetch(u + '/tel/ping', { cache: 'no-store', signal: ctl.signal }).then(function (r) {
     clearTimeout(to);
     if (r.status === 404) return 'old';
-    return r.ok ? r.json().then(function (d) { if (d.maxFile) S.maxFile = d.maxFile; S.drive = !!d.drive; return !!d.tel; }) : false;
+    return r.ok ? r.json().then(function (d) { if (d.maxFile) S.maxFile = d.maxFile; S.maxLocal = d.maxLocal || d.maxFile || S.maxLocal; S.drive = !!d.drive; return !!d.tel; }) : false;
   }).catch(function () { clearTimeout(to); return false; });
 }
 function check() {
