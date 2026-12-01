@@ -502,7 +502,18 @@ t.onkeydown = function (e) {
 </body>
 </html>`;
 
+// The chat UI lives on the fixed web page; this server only answers API calls from it.
+const ALLOWED_ORIGINS = ['https://raseledutools.github.io'];
 const server = http.createServer((req, res) => {
+  const origin = req.headers.origin;
+  if (origin && (ALLOWED_ORIGINS.indexOf(origin) >= 0 || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   if (req.method === 'GET' && req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(PAGE);
@@ -517,7 +528,7 @@ const server = http.createServer((req, res) => {
     let online = 0;
     for (const [k, t] of seen) { if (now - t > 6000) seen.delete(k); else online++; }
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    return res.end(JSON.stringify({ messages: messages.filter((m) => m.id > after), online }));
+    return res.end(JSON.stringify({ messages: messages.filter((m) => m.id > after), online, maxFile: MAX_FILE }));
   }
 
   if (req.method === 'GET' && req.url.startsWith('/files/')) {
