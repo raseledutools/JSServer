@@ -163,7 +163,50 @@ function clientIp(req) {
 const lastSent = new Map(); // ip -> timestamp, simple spam guard
 const lastUpload = new Map();
 
+// ---- media index: one record per chat line / file, kept even after old messages are trimmed ----
+const INDEX_FILE = path.join(__dirname, 'media.json');
+const MAX_INDEX = 5000;
+const EXT_KIND = {
+  audio: ['mp3', 'm4a', 'aac', 'wav', 'ogg', 'oga', 'opus', 'flac', 'amr'],
+  video: ['mp4', 'webm', 'mov', 'm4v', 'mkv', '3gp', 'avi']
+};
+const EXT_MIME = {
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
+  opus: 'audio/opus', flac: 'audio/flac', amr: 'audio/amr', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+  m4v: 'video/x-m4v', mkv: 'video/x-matroska', '3gp': 'video/3gpp', avi: 'video/x-msvideo',
+  jpg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', pdf: 'application/pdf', zip: 'application/zip'
+};
+function extOf(name) { return String(name || '').split('.').pop().toLowerCase().replace(/[^a-z0-9]/g, ''); }
+function kindOf(file) {
+  if (file.image) return 'image';
+  const e = extOf(file.name);
+  if (EXT_KIND.audio.indexOf(e) >= 0) return 'audio';
+  if (EXT_KIND.video.indexOf(e) >= 0) return 'video';
+  return 'file';
+}
+let mediaIndex = [];
+try { mediaIndex = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8')); } catch (e) {}
+let indexTimer = null;
+function saveIndex() {
+  clearTimeout(indexTimer);
+  indexTimer = setTimeout(() => { fs.writeFile(INDEX_FILE, JSON.stringify(mediaIndex), () => {}); }, 500);
+}
+function indexMessage(m) {
+  const rec = { id: m.id, type: m.type, sender: m.name, text: m.text || '', time: m.time };
+  if (m.file) {
+    rec.name = m.file.name; rec.size = m.file.size;
+    rec.mime = EXT_MIME[extOf(m.file.name)] || 'application/octet-stream';
+    if (m.file.driveId) rec.driveId = m.file.driveId; else rec.stored = m.file.stored;
+  }
+  mediaIndex.push(rec);
+  if (mediaIndex.length > MAX_INDEX) mediaIndex = mediaIndex.slice(-MAX_INDEX);
+  saveIndex();
+}
+
 function pushMessage(message) {
+  if (message.file && !message.file.type) message.file.type = kindOf(message.file);
+  if (!message.type) message.type = message.file ? message.file.type : 'chat';
+  indexMessage(message);
   messages.push(message);
   if (messages.length > MAX_KEEP) {
     const dropped = messages.slice(0, messages.length - MAX_KEEP);
@@ -312,10 +355,15 @@ function render(m) {
       if (m.file.driveId) {
         var dv = 'https://drive.google.com/file/d/' + m.file.driveId;
         var vext = String(m.file.name).split('.').pop().toLowerCase();
-        if (['mp4', 'webm', 'mov', 'm4v', 'mkv'].indexOf(vext) >= 0) {
+        var kind = m.type || '';
+        if (!kind || kind === 'file') {
+          if (['mp4', 'webm', 'mov', 'm4v', 'mkv', '3gp', 'avi'].indexOf(vext) >= 0) kind = 'video';
+          else if (['mp3', 'm4a', 'aac', 'wav', 'ogg', 'oga', 'opus', 'flac', 'amr'].indexOf(vext) >= 0) kind = 'audio';
+        }
+        if (kind === 'video' || kind === 'audio') {
           var fr = document.createElement('iframe');
           fr.src = dv + '/preview'; fr.allow = 'autoplay; fullscreen'; fr.setAttribute('allowfullscreen', '');
-          fr.style.cssText = 'width:100%;max-width:320px;height:200px;border:0;border-radius:10px;display:block;margin-bottom:6px';
+          fr.style.cssText = 'width:100%;max-width:320px;height:' + (kind === 'audio' ? '90' : '200') + 'px;border:0;border-radius:10px;display:block;margin-bottom:6px';
           d.appendChild(fr);
         }
         c.href = dv + '/view'; c.target = '_blank'; c.rel = 'noopener'; c.removeAttribute('download');

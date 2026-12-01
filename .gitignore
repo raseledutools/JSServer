@@ -6,3 +6,4 @@ local.properties
 *.apk
 
 app/src/main/assets/chat/drive.json
+app/src/main/assets/chat/media.json
