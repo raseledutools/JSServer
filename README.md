@@ -5,6 +5,13 @@
 ## বিল্ড ও অটো আপডেট
 main-এ push করলে Actions সাইন করা APK বানিয়ে `v<N>` ট্যাগে Release করে (N = বিল্ড নম্বর = versionCode)। ইনস্টল করা অ্যাপ প্রতি ১৫ মিনিটে (অ্যাপ বন্ধ থাকলেও) নতুন ট্যাগ খোঁজে, নোটিফিকেশন দেয়, আর Wi-Fi তে নিজে ডাউনলোড করে ইনস্টল করে। রিলিজে `JSServer.apk` নামটাই থাকতে হবে। রিপো public থাকতে হবে।
 
+## Telephone (chat server)
+`app/src/main/assets/chat/`: `server.js` (ফাইল, Drive), `tel.js` (Telephone API), `ui.html` (screen)। `ui.html` আর `raseledutools.github.io/telephone/index.html` হুবহু একই ফাইল, একটা বদলালে অন্যটাতেও কপি করুন।
+- লগইন: ফোন নম্বর + PIN (প্রথমবারের PIN-ই থাকে)।
+- ডাটা: `telephone.json` ও `uploads/`। কেউ PIN ভুলে গেলে ওই ফাইলের `users` থেকে তার নম্বর মুছতে হবে (সার্ভার বন্ধ রেখে)।
+- মোবাইল ডাটায় call না লাগলে `server.js`-এর পাশে `turn.json` দিন: `[{"urls":["turn:..."],"username":"...","credential":"..."}]`
+- APK আপডেটের পর সার্ভার একবার বন্ধ করে আবার চালু করুন।
+
 ## ব্যবহার
 1. অ্যাপ খুলুন। `chat` সার্ভারটা আগে থেকেই আছে (আপনার server.js)।
 2. "চালু" চাপুন। নোটিফিকেশনে "JS Server চলছে" দেখাবে।

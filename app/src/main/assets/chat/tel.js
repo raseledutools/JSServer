@@ -1,0 +1,460 @@
+// Telephone API (zero dependency): the Rajib Tutorial app's Telephone, served by this phone.
+// Number + PIN login, 1:1 chats, groups, status (24h), read ticks, typing, online / last seen,
+// reactions, reply, forward, delete, and signalling for voice / video calls. All under /tel/*.
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const MAIN = 'g_main';              // the old public "Group Chat": every member is in it
+const MAX_KEEP = 3000;
+const DAY = 24 * 3600 * 1000;
+
+module.exports = function createTelephone(opt) {
+  const DIR = opt.dir;
+  const UPLOAD_DIR = opt.uploadDir;
+  const DB_FILE = path.join(DIR, 'telephone.json');
+
+  let db = null, saveTimer = null, writing = false, again = false;
+
+  // messages of the old single group chat (messages.json) move into "Group Chat"
+  function migrateOldChat() {
+    let old = [];
+    try { old = JSON.parse(fs.readFileSync(path.join(DIR, 'messages.json'), 'utf8')); } catch (e) { return; }
+    old.forEach((m) => {
+      if (!m || !m.name) return;
+      const n = { id: newId(), from: 'old:' + m.name, fromName: m.name, to: MAIN, type: 'text',
+        text: String(m.text || ''), ts: +m.time || Date.now(), rev: ++db.rev, dl: [], read: [], reacts: {} };
+      if (m.file) {
+        n.file = { name: m.file.name, size: m.file.size };
+        if (m.file.driveId) n.file.driveId = m.file.driveId; else n.file.stored = m.file.stored;
+        n.type = m.file.image ? 'image' : opt.kindOf(m.file);
+      }
+      db.msgs.push(n);
+    });
+    save();
+  }
+
+  function newId() { return Date.now().toString(36) + crypto.randomBytes(5).toString('hex'); }
+
+  function save() {
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => { saveTimer = null; flush(); }, 400);
+  }
+  function flush() {
+    if (writing) { again = true; return; }
+    writing = true;
+    const tmp = DB_FILE + '.tmp';
+    fs.writeFile(tmp, JSON.stringify(db), (err) => {
+      const done = () => { writing = false; if (again) { again = false; flush(); } };
+      if (err) return done();
+      fs.rename(tmp, DB_FILE, done);
+    });
+  }
+
+  try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch (e) {
+    // never overwrite a database we could not read
+    if (fs.existsSync(DB_FILE)) { try { fs.renameSync(DB_FILE, DB_FILE + '.bad-' + Date.now()); } catch (x) {} }
+  }
+  if (!db) {
+    db = { epoch: crypto.randomBytes(6).toString('hex'), rev: 0, users: {}, msgs: [], groups: {}, stories: [] };
+    db.groups[MAIN] = { id: MAIN, name: 'Group Chat', members: [], admin: '', createdAt: Date.now() };
+    migrateOldChat();
+  }
+
+  // ---- long poll ------------------------------------------------------------
+  const waiters = new Set();
+  let wakeTimer = null;
+  const wakeSet = new Set();        // numbers to wake; '*' = everyone
+  function wake(who) {
+    (who || ['*']).forEach((n) => wakeSet.add(n));
+    if (wakeTimer) return;
+    wakeTimer = setTimeout(() => {
+      wakeTimer = null;
+      const all = wakeSet.has('*');
+      Array.from(waiters).forEach((w) => { if (all || wakeSet.has(w.num)) w.done(); });
+      wakeSet.clear();
+    }, 40);
+  }
+
+  const lastPoll = new Map();       // number -> time of the last sync request
+  const typing = new Map();         // "to|from" -> time
+  const signals = new Map();        // number -> [{seq, from, room, kind, data, dev, toDev, ts}]
+  let sigSeq = Date.now();
+  const fails = new Map();          // number -> {n, until}
+  const regs = new Map();           // ip -> [times]
+  const lastUpload = new Map();
+
+  // ---- helpers --------------------------------------------------------------
+  function normNum(s) {
+    let d = String(s || '').replace(/\D/g, '');
+    if (d.length === 13 && d.startsWith('880')) d = d.slice(2);
+    if (d.length === 10 && d.startsWith('1')) d = '0' + d;
+    return /^\d{6,15}$/.test(d) ? d : '';
+  }
+  const clean = (s, n) => String(s == null ? '' : s).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').trim().slice(0, n);
+  const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+  const isGroup = (id) => String(id).startsWith('g_');
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const user = (n) => (has(db.users, n) ? db.users[n] : null);
+  const group = (id) => (has(db.groups, id) ? db.groups[id] : null);
+  const inGroup = (g, n) => !!g && (g.id === MAIN || g.members.indexOf(n) >= 0);
+  const canSee = (m, n) => (isGroup(m.to) ? inGroup(group(m.to), n) : m.from === n || m.to === n);
+  const audience = (m) => {
+    if (!isGroup(m.to)) return [m.from, m.to];
+    const g = group(m.to);
+    return !g || g.id === MAIN ? ['*'] : g.members;
+  };
+  function changed() { db.rev++; save(); wake(); }       // users / groups / status changed
+  function touch(m) { m.rev = ++db.rev; save(); wake(audience(m)); }
+  const findMsg = (id) => db.msgs.find((m) => m.id === id);
+
+  function fileInUse(stored) {
+    return db.msgs.some((m) => m.file && m.file.stored === stored) || db.stories.some((s) => s.file && s.file.stored === stored);
+  }
+  function dropFile(file) { if (file && file.stored && !fileInUse(file.stored)) opt.removeFile(file.stored); }
+
+  function addMsg(m) {
+    Object.assign(m, { id: newId(), ts: Date.now(), dl: [], read: [], reacts: {} });
+    db.msgs.push(m);
+    if (opt.index) opt.index(m);
+    if (db.msgs.length > MAX_KEEP) db.msgs.splice(0, db.msgs.length - MAX_KEEP).forEach((x) => dropFile(x.file));
+    typing.delete(m.to + '|' + m.from);
+    touch(m);
+    return m;
+  }
+
+  function target(me, to) {        // a chat the user may write to
+    to = String(to || '');
+    if (isGroup(to)) return inGroup(group(to), me) ? to : '';
+    const n = normNum(to);
+    return n && n !== me ? n : '';
+  }
+
+  function purgeStories() {
+    const old = db.stories.filter((s) => Date.now() - s.ts > DAY);
+    if (!old.length) return;
+    db.stories = db.stories.filter((s) => Date.now() - s.ts <= DAY);
+    old.forEach((s) => dropFile(s.file));
+    changed();
+  }
+  setInterval(purgeStories, 60000).unref();
+
+  function snapshot(me, since, sigAfter, dev) {
+    const full = since <= 0 || since > db.rev;
+    const now = Date.now();
+    const msgs = db.msgs.filter((m) => (full || m.rev > since) && canSee(m, me));
+    const users = Object.keys(db.users).map((n) => {
+      const u = db.users[n];
+      const hide = u.hideSeen && n !== me;
+      return { num: n, name: u.name, on: !hide && now - (lastPoll.get(n) || 0) < 35000, seen: hide ? 0 : u.seen || 0 };
+    });
+    const groups = Object.keys(db.groups).map((k) => db.groups[k]).filter((g) => inGroup(g, me))
+      .map((g) => ({ id: g.id, name: g.name, admin: g.admin, members: g.id === MAIN ? Object.keys(db.users) : g.members }));
+    const stories = db.stories.filter((s) => now - s.ts <= DAY).map((s) => {
+      const o = Object.assign({}, s);
+      if (s.from !== me) o.views = []; return o;
+    });
+    const ty = [];
+    typing.forEach((t, k) => {
+      if (now - t > 5000) { typing.delete(k); return; }
+      const [to, from] = k.split('|');
+      if (from === me) return;
+      if (to === me) ty.push({ chat: from, from });
+      else if (isGroup(to) && inGroup(group(to), me)) ty.push({ chat: to, from });
+    });
+    const sig = (signals.get(me) || []).filter((s) => s.seq > sigAfter && now - s.ts < 60000 && (!s.toDev || s.toDev === dev));
+    return { epoch: db.epoch, rev: db.rev, full, now, msgs, users, groups, stories, typing: ty,
+      signals: sig, ice: opt.ice(), maxFile: opt.maxFile };
+  }
+
+  // ---- HTTP -----------------------------------------------------------------
+  function json(res, code, obj) {
+    if (res.headersSent || res.destroyed) return;
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(obj));
+  }
+  const fail = (res, code, error) => json(res, code, { error });
+
+  function readJson(req, res, cb) {
+    let size = 0; const parts = [];
+    req.on('data', (c) => { size += c.length; if (size > 200000) req.destroy(); else parts.push(c); });
+    req.on('end', () => {
+      let d;
+      try { d = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}'); } catch (e) { return fail(res, 400, 'bad json'); }
+      if (!d || typeof d !== 'object') return fail(res, 400, 'bad json');
+      try { cb(d); } catch (e) { console.log('tel: ' + e.stack); fail(res, 500, 'server error'); }
+    });
+  }
+
+  function auth(req) {
+    const t = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    const num = t.split(':')[0];
+    const u = user(num);
+    return u && u.tokens.indexOf(sha(t)) >= 0 ? num : '';
+  }
+
+  function login(req, res, d) {
+    const num = normNum(d.number);
+    const pin = String(d.pin || '');
+    if (!num) return fail(res, 400, 'number');
+    if (pin.length < 4 || pin.length > 64) return fail(res, 400, 'pin');
+    const now = Date.now();
+    const f = fails.get(num);
+    if (f && f.until > now) return fail(res, 429, 'wait');
+    let u = user(num);
+    if (u) {
+      const h = crypto.scryptSync(pin, u.salt, 32);
+      if (!crypto.timingSafeEqual(h, Buffer.from(u.hash, 'hex'))) {
+        const n = ((f && f.n) || 0) + 1;
+        fails.set(num, { n: n >= 5 ? 0 : n, until: n >= 5 ? now + 5 * 60000 : 0 });
+        return fail(res, 403, 'wrong pin');
+      }
+    } else {
+      const ip = opt.clientIp(req);
+      const list = (regs.get(ip) || []).filter((t) => now - t < 3600000);
+      if (list.length >= 20) return fail(res, 429, 'wait');
+      list.push(now); regs.set(ip, list);
+      const salt = crypto.randomBytes(16).toString('hex');
+      u = db.users[num] = { name: '', salt, hash: crypto.scryptSync(pin, salt, 32).toString('hex'), tokens: [], createdAt: now, seen: now };
+    }
+    fails.delete(num);
+    const name = clean(d.name, 30);
+    if (name) u.name = name;
+    const token = num + ':' + crypto.randomBytes(24).toString('hex');
+    u.tokens.push(sha(token));
+    if (u.tokens.length > 10) u.tokens.shift();
+    changed();
+    json(res, 200, { token, num, name: u.name });
+  }
+
+  function upload(req, res, me, q) {
+    const now = Date.now();
+    if (now - (lastUpload.get(me) || 0) < 800) { res.writeHead(429, { Connection: 'close' }); return res.end(); }
+    lastUpload.set(me, now);
+    const story = q.get('story') === '1';
+    const to = story ? '' : target(me, q.get('to'));
+    if (!story && !to) { res.writeHead(400, { Connection: 'close' }); return res.end(); }
+    const fname = String(q.get('fname') || 'file').replace(/[\\/\x00-\x1f]/g, '_').trim().slice(0, 100) || 'file';
+    opt.receive(req, res, fname, (file) => {
+      let type = file.image ? 'image' : opt.kindOf(file);
+      if (q.get('kind') === 'audio' && !file.image) type = 'audio';      // voice notes are .webm / .mp4
+      delete file.image;
+      if (story) {
+        if (type !== 'image' && type !== 'video') { opt.removeFile(file.stored); return fail(res, 400, 'photo or video only'); }
+        addStory(me, { type, file, text: clean(q.get('caption'), 300) });
+        return json(res, 200, { ok: true });
+      }
+      const m = { from: me, to, type, text: clean(q.get('caption'), 1000), file };
+      const dur = parseInt(q.get('dur'), 10);
+      if (dur > 0) m.dur = Math.min(dur, DAY);
+      reply(m, { rt: q.get('rt'), rn: q.get('rn') });
+      addMsg(m);
+      json(res, 200, { ok: true, id: m.id });
+      if (opt.drive && type !== 'image') {          // keep serving from the phone until it is safely on Drive
+        const stored = file.stored, fp = path.join(UPLOAD_DIR, stored);
+        opt.drive(fp, file.name, file.size).then((driveId) => {
+          db.msgs.forEach((x) => {
+            if (x.file && x.file.stored === stored) { x.file = { driveId, name: x.file.name, size: x.file.size }; touch(x); }
+          });
+          if (!fileInUse(stored)) opt.removeFile(stored);
+        }).catch((e) => console.log('Drive upload failed, keeping file on the phone: ' + e.message));
+      }
+    });
+  }
+
+  function reply(m, d) {
+    const rt = clean(d.rt, 120);
+    if (rt) { m.rt = rt; m.rn = clean(d.rn, 40); }
+  }
+
+  function addStory(me, s) {
+    Object.assign(s, { id: newId(), from: me, ts: Date.now(), views: [] });
+    db.stories.push(s);
+    const mine = db.stories.filter((x) => x.from === me);
+    if (mine.length > 30) { db.stories.splice(db.stories.indexOf(mine[0]), 1); dropFile(mine[0].file); }
+    changed();
+  }
+
+  const actions = {
+    send(me, d, res) {
+      const to = target(me, d.to);
+      if (!to) return fail(res, 400, 'to');
+      if (d.fwd) {                                  // forward: reuse the stored file
+        const s = findMsg(String(d.fwd));
+        if (!s || s.del || s.type === 'call' || !canSee(s, me)) return fail(res, 404, 'gone');
+        const m = { from: me, to, type: s.type, text: s.text, fw: true };
+        if (s.file) m.file = Object.assign({}, s.file);
+        if (s.dur) m.dur = s.dur;
+        return json(res, 200, { ok: true, id: addMsg(m).id });
+      }
+      const cid = clean(d.cid, 40);                 // retried request: do not post twice
+      if (cid) { const old = db.msgs.find((x) => x.cid === cid && x.from === me); if (old) return json(res, 200, { ok: true, id: old.id }); }
+      let m;
+      if (d.type === 'call') {
+        if (isGroup(to)) return fail(res, 400, 'no group calls');
+        const room = clean(d.room, 60);
+        if (!room) return fail(res, 400, 'room');
+        m = { from: me, to, type: 'call', text: d.text === 'video' ? 'video' : 'voice', room, ans: 0 };
+      } else {
+        const text = clean(d.text, 4000);
+        if (!text) return fail(res, 400, 'empty');
+        m = { from: me, to, type: 'text', text };
+        reply(m, d);
+      }
+      if (cid) m.cid = cid;
+      json(res, 200, { ok: true, id: addMsg(m).id });
+    },
+    ack(me, d, res) {
+      (Array.isArray(d.ids) ? d.ids.slice(0, 500) : []).forEach((id) => {
+        const m = findMsg(String(id));
+        if (!m || m.from === me || !canSee(m, me)) return;
+        let changed = false;
+        if (m.dl.indexOf(me) < 0) { m.dl.push(me); changed = true; }
+        if (d.read && m.read.indexOf(me) < 0) { m.read.push(me); changed = true; }
+        if (changed) touch(m);
+      });
+      json(res, 200, { ok: true });
+    },
+    react(me, d, res) {
+      const m = findMsg(String(d.id));
+      if (!m || m.del || !canSee(m, me)) return fail(res, 404, 'gone');
+      const e = clean(d.emoji, 8);
+      if (e) m.reacts[me] = e; else delete m.reacts[me];
+      touch(m); json(res, 200, { ok: true });
+    },
+    delete(me, d, res) {
+      const m = findMsg(String(d.id));
+      if (!m || m.from !== me) return fail(res, 404, 'gone');
+      const f = m.file;
+      Object.assign(m, { del: true, text: '', reacts: {} });
+      delete m.file; delete m.rt; delete m.rn;
+      dropFile(f);
+      touch(m); json(res, 200, { ok: true });
+    },
+    call(me, d, res) {                              // 1 accepted, 2 declined (receiver), 3 no answer (caller)
+      const m = findMsg(String(d.id));
+      if (!m || m.type !== 'call' || !canSee(m, me)) return fail(res, 404, 'gone');
+      const a = +d.ans;
+      const allowed = m.to === me ? a === 1 || a === 2 : a === 3;
+      if (!allowed || m.ans !== 0) return json(res, 200, { ok: false, ans: m.ans });
+      m.ans = a; if (a === 1) m.dev = clean(d.dev, 40);
+      touch(m); json(res, 200, { ok: true, ans: a });
+    },
+    signal(me, d, res) {
+      const to = normNum(d.to);
+      if (!user(to) || to === me) return fail(res, 404, 'user');
+      const kind = clean(d.kind, 12);
+      if (['ready', 'offer', 'answer', 'ice', 'bye'].indexOf(kind) < 0) return fail(res, 400, 'kind');
+      const q = (signals.get(to) || []).filter((s) => Date.now() - s.ts < 60000).slice(-199);
+      q.push({ seq: ++sigSeq, from: me, room: clean(d.room, 60), kind, data: d.data || null,
+        dev: clean(d.dev, 40), toDev: clean(d.toDev, 40), ts: Date.now() });
+      signals.set(to, q);
+      wake([to]); json(res, 200, { ok: true });
+    },
+    typing(me, d, res) {
+      const to = target(me, d.to);
+      if (to) { typing.set(to + '|' + me, Date.now()); db.rev++; wake(isGroup(to) ? audience({ from: me, to }) : [to]); }
+      json(res, 200, { ok: true });
+    },
+    profile(me, d, res) {
+      const u = user(me);
+      if (typeof d.name === 'string') u.name = clean(d.name, 30);
+      if (typeof d.hideSeen === 'boolean') u.hideSeen = d.hideSeen;
+      changed(); json(res, 200, { ok: true, name: u.name, hideSeen: !!u.hideSeen });
+    },
+    group(me, d, res) {
+      const members = (Array.isArray(d.members) ? d.members : []).map(normNum).filter((n) => user(n));
+      if (d.op === 'create') {
+        const name = clean(d.name, 40);
+        if (!name) return fail(res, 400, 'name');
+        const id = 'g_' + newId();
+        db.groups[id] = { id, name, members: Array.from(new Set([me].concat(members))), admin: me, createdAt: Date.now() };
+        changed();
+        return json(res, 200, { ok: true, id });
+      }
+      const g = group(String(d.id));
+      if (!g || g.id === MAIN || !inGroup(g, me)) return fail(res, 404, 'group');
+      if (d.op === 'rename') {
+        const name = clean(d.name, 40);
+        if (!name) return fail(res, 400, 'name');
+        g.name = name;
+      } else if (d.op === 'add') {
+        g.members = Array.from(new Set(g.members.concat(members)));
+        db.msgs.forEach((m) => { if (m.to === g.id) m.rev = ++db.rev; });       // new people get the history
+      } else if (d.op === 'leave') {
+        g.members = g.members.filter((n) => n !== me);
+        if (g.admin === me) g.admin = g.members[0] || '';
+        if (!g.members.length) {
+          const gone = db.msgs.filter((m) => m.to === g.id);
+          db.msgs = db.msgs.filter((m) => m.to !== g.id);
+          delete db.groups[g.id];
+          gone.forEach((m) => dropFile(m.file));
+        }
+      } else return fail(res, 400, 'op');
+      changed(); json(res, 200, { ok: true });
+    },
+    story(me, d, res) {
+      if (d.op === 'view') {
+        const s = db.stories.find((x) => x.id === d.id);
+        if (s && s.from !== me && s.views.indexOf(me) < 0) { s.views.push(me); db.rev++; save(); wake([s.from]); }
+      } else if (d.op === 'delete') {
+        const s = db.stories.find((x) => x.id === d.id && x.from === me);
+        if (s) { db.stories.splice(db.stories.indexOf(s), 1); dropFile(s.file); changed(); }
+      } else {
+        const text = clean(d.text, 700);
+        if (!text) return fail(res, 400, 'empty');
+        const bg = /^#[0-9a-f]{6}$/i.test(d.bg) ? d.bg : '#1f7aec';
+        addStory(me, { type: 'text', text, bg });
+      }
+      json(res, 200, { ok: true });
+    },
+    logout(me, d, res, req) {
+      const t = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const u = user(me);
+      u.tokens = u.tokens.filter((x) => x !== sha(t));
+      lastPoll.delete(me); u.seen = Date.now();
+      changed(); json(res, 200, { ok: true });
+    }
+  };
+
+  function handle(req, res) {
+    const u = new URL(req.url, 'http://x');
+    if (!u.pathname.startsWith('/tel/')) return false;
+    const op = u.pathname.slice(5);
+    if (req.method === 'GET' && op === 'ping') { json(res, 200, { tel: 1, maxFile: opt.maxFile }); return true; }
+    if (req.method === 'POST' && op === 'login') { readJson(req, res, (d) => login(req, res, d)); return true; }
+    const me = auth(req);
+    if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
+
+    if (req.method === 'GET' && op === 'sync') {
+      const since = +u.searchParams.get('since') || 0;
+      const sigAfter = +u.searchParams.get('sig') || 0;
+      const dev = clean(u.searchParams.get('dev'), 40);
+      const first = !lastPoll.has(me) || Date.now() - lastPoll.get(me) > 35000;
+      lastPoll.set(me, Date.now()); db.users[me].seen = Date.now(); save();
+      if (first) { db.rev++; wake(Object.keys(db.users).filter((n) => n !== me)); }
+      const stale = u.searchParams.get('epoch') !== db.epoch;
+      const send = () => json(res, 200, snapshot(me, stale ? 0 : since, sigAfter, dev));
+      const pendingSig = (signals.get(me) || []).some((s) => s.seq > sigAfter && Date.now() - s.ts < 60000 && (!s.toDev || s.toDev === dev));
+      const wait = u.searchParams.get('wait') === '1' && !stale && since === db.rev && !pendingSig;
+      if (!wait) { send(); return true; }
+      const w = { num: me };
+      w.done = () => { if (!waiters.delete(w)) return; clearTimeout(w.timer); lastPoll.set(me, Date.now()); send(); };
+      w.timer = setTimeout(w.done, 15000);
+      waiters.add(w);
+      res.on('close', () => { waiters.delete(w); clearTimeout(w.timer); });
+      return true;
+    }
+    if (req.method === 'POST' && op === 'upload') { upload(req, res, me, u.searchParams); return true; }
+    if (req.method === 'POST' && has(actions, op)) { readJson(req, res, (d) => actions[op](me, d, res, req)); return true; }
+    fail(res, 404, 'not found');
+    return true;
+  }
+
+  const nameOfFile = (stored) => {
+    const m = db.msgs.find((x) => x.file && x.file.stored === stored);
+    return m ? m.file.name : '';
+  };
+
+  return { handle, nameOfFile };
+};

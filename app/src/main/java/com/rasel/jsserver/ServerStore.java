@@ -58,29 +58,9 @@ final class ServerStore {
     /** Copies the bundled chat server on first launch. */
     static void ensureBundled(Context c) throws IOException {
         File dir = dirOf(c, "chat");
-        File js = new File(dir, "server.js");
         dir.mkdirs();
         // refresh the bundled server on every app update (data files are untouched)
-        byte[] fresh;
-        try (InputStream in = c.getAssets().open("chat/server.js")) {
-            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-            fresh = bo.toByteArray();
-        }
-        boolean same = false;
-        if (js.exists() && js.length() == fresh.length) {
-            byte[] cur = new byte[fresh.length];
-            try (FileInputStream fi = new FileInputStream(js)) {
-                int off = 0, r;
-                while (off < cur.length && (r = fi.read(cur, off, cur.length - off)) > 0) off += r;
-                same = off == cur.length && Arrays.equals(cur, fresh);
-            }
-        }
-        if (!same) {
-            try (java.io.FileOutputStream fo = new java.io.FileOutputStream(js)) { fo.write(fresh); }
-        }
+        for (String f : new String[]{"server.js", "tel.js", "ui.html"}) refresh(c, "chat/" + f, new File(dir, f));
         // optional Google Drive config baked in at build time
         File dj = new File(dir, "drive.json");
         boolean hasToken = false;
@@ -97,6 +77,29 @@ final class ServerStore {
             try (InputStream in = c.getAssets().open("chat/drive.json")) {
                 copy(in, dj);
             } catch (IOException ignore) { }
+        }
+    }
+
+    private static void refresh(Context c, String asset, File out) throws IOException {
+        byte[] fresh;
+        try (InputStream in = c.getAssets().open(asset)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            fresh = bo.toByteArray();
+        }
+        boolean same = false;
+        if (out.exists() && out.length() == fresh.length) {
+            byte[] cur = new byte[fresh.length];
+            try (FileInputStream fi = new FileInputStream(out)) {
+                int off = 0, r;
+                while (off < cur.length && (r = fi.read(cur, off, cur.length - off)) > 0) off += r;
+                same = off == cur.length && Arrays.equals(cur, fresh);
+            }
+        }
+        if (!same) {
+            try (FileOutputStream fo = new FileOutputStream(out)) { fo.write(fresh); }
         }
     }
 
