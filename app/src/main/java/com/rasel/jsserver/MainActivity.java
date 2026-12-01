@@ -73,6 +73,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        if (!ChatActivity.unlocked && !getIntent().getBooleanExtra("update", false)) {
+            startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            finish();
+            return;
+        }
         prefs = getSharedPreferences("js", MODE_PRIVATE);
         try {
             ServerStore.ensureBundled(this);
@@ -198,7 +203,7 @@ public class MainActivity extends Activity {
         root.addView(r4, lp());
 
         LinearLayout r4b = hbox();
-        r4b.addView(btn("Telephone চ্যাট অ্যাপেই খুলুন (সব ফিচার)", ACCENT, BG, v -> openChatInApp()), weight());
+        r4b.addView(btn("← Telephone চ্যাটে ফিরুন", CARD, FG, v -> startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP))), weight());
         root.addView(r4b, lp());
 
         LinearLayout r5 = hbox();
@@ -333,14 +338,6 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
         else startService(ri);
         toast("চালু হচ্ছে… লিংক তৈরি হলে পেজে চলে যাবে।");
-    }
-
-    // Telephone chat (chat, calls, status, files) inside this app: starts the server if needed.
-    private void openChatInApp() {
-        boolean running = "chat".equals(prefs.getString("running", ""));
-        int p = running ? prefs.getInt("runningPort", port()) : port();
-        if (!running) startTelephone();
-        startActivity(new Intent(this, ChatActivity.class).putExtra(ChatActivity.EXTRA_PORT, p));
     }
 
     // One-time Google login for Drive storage. Needs the "chat" server running; the login page is served by it.

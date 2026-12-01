@@ -2,53 +2,63 @@ package com.rasel.jsserver;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.view.Gravity;
+import android.text.InputType;
 import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.FrameLayout;
-import android.widget.TextView;
+import android.widget.EditText;
+import android.widget.Toast;
 
-import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The Telephone chat screen inside the app (same ui.html the website uses),
- * loaded from the local chat server, so chat, calls, status, files all work without a browser.
+ * Home screen of the app: the Telephone chat (same screen as the website, no server needed on this phone).
+ * The menu has a "Server" entry; it asks for the password and then opens the server home page (MainActivity).
  */
 public class ChatActivity extends Activity {
-    static final String EXTRA_PORT = "port";
     private static final int REQ_FILE = 21, REQ_PERM = 22;
+    private static final String PAGE_HOST = "raseledutools.github.io";
+    private static final String PAGE_URL = "https://" + PAGE_HOST + "/telephone/";
+    private static final String SERVER_PASSWORD = "1111";
 
-    private final Handler h = new Handler(Looper.getMainLooper());
+    /** true while this chat screen is alive and the server password was entered correctly. */
+    static volatile boolean unlocked = false;
+
     private WebView web;
-    private TextView status;
-    private int port = 3000;
-    private volatile boolean alive = true;
     private ValueCallback<Uri[]> filePicker;
     private PermissionRequest pendingPerm;
-    private List<String> pendingAndroidPerms;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        port = getIntent().getIntExtra(EXTRA_PORT, 3000);
+        unlocked = false;
 
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(0xFF12292B);
+        // a phone that hosts the server keeps listening for "start" requests from the web page
+        SharedPreferences prefs = getSharedPreferences("js", MODE_PRIVATE);
+        if (prefs.getBoolean("remote", false)) {
+            try {
+                Intent ri = new Intent(this, RemoteService.class);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
+                else startService(ri);
+            } catch (Exception ignored) {
+            }
+        }
 
         web = new WebView(this);
         WebSettings ws = web.getSettings();
@@ -57,7 +67,39 @@ public class ChatActivity extends Activity {
         ws.setMediaPlaybackRequiresUserGesture(false);
         ws.setAllowFileAccess(false);
         ws.setAllowContentAccess(false);
-        web.setWebViewClient(new WebViewClient());
+        web.addJavascriptInterface(new Bridge(), "JSApp");
+        web.setWebViewClient(new WebViewClient() {
+            // the chat screen comes from the app itself, under the website's address, so the
+            // chat server accepts it exactly like the website
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                Uri u = r.getUrl();
+                if ("GET".equals(r.getMethod()) && "https".equals(u.getScheme()) && PAGE_HOST.equals(u.getHost())) {
+                    String p = u.getPath() == null ? "" : u.getPath();
+                    if (p.equals("/telephone") || p.equals("/telephone/") || p.equals("/telephone/index.html")) {
+                        try {
+                            InputStream in = getAssets().open("chat/ui.html");
+                            return new WebResourceResponse("text/html", "UTF-8", in);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                return null;
+            }
+
+            // links inside chat messages open in the browser, never inside this screen
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                Uri u = r.getUrl();
+                String p = u.getPath() == null ? "" : u.getPath();
+                if (PAGE_HOST.equals(u.getHost()) && p.startsWith("/telephone")) return false;
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, u));
+                } catch (Exception ignored) {
+                }
+                return true;
+            }
+        });
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
@@ -77,46 +119,36 @@ public class ChatActivity extends Activity {
                 runOnUiThread(() -> askMedia(r));
             }
         });
-        web.setVisibility(android.view.View.INVISIBLE);
-        root.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        status = new TextView(this);
-        status.setTextColor(Color.WHITE);
-        status.setTextSize(15);
-        status.setGravity(Gravity.CENTER);
-        status.setText("Telephone সার্ভার চালু হচ্ছে…");
-        root.addView(status, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        setContentView(root);
-        waitForServer();
+        setContentView(web, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        web.loadUrl(PAGE_URL);
     }
 
-    // the server may still be starting: try the port until it answers, then show the chat
-    private void waitForServer() {
-        new Thread(() -> {
-            long end = System.currentTimeMillis() + 90000;
-            while (alive && System.currentTimeMillis() < end) {
-                try (Socket s = new Socket()) {
-                    s.connect(new InetSocketAddress("127.0.0.1", port), 800);
-                    h.post(() -> {
-                        if (!alive) return;
-                        status.setVisibility(android.view.View.GONE);
-                        web.setVisibility(android.view.View.VISIBLE);
-                        web.loadUrl("http://127.0.0.1:" + port + "/");
-                    });
-                    return;
-                } catch (Exception e) {
-                    try {
-                        Thread.sleep(1200);
-                    } catch (InterruptedException ie) {
-                        return;
+    /** Called from the menu of the chat screen. */
+    private final class Bridge {
+        @JavascriptInterface
+        public void openServer() {
+            runOnUiThread(ChatActivity.this::askServerPassword);
+        }
+    }
+
+    private void askServerPassword() {
+        final EditText e = new EditText(this);
+        e.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        e.setHint("Password");
+        new AlertDialog.Builder(this)
+                .setTitle("Server")
+                .setMessage("Server এ ঢুকতে password দিন")
+                .setView(e)
+                .setPositiveButton("ঢুকুন", (d, w) -> {
+                    if (SERVER_PASSWORD.equals(e.getText().toString().trim())) {
+                        unlocked = true;
+                        startActivity(new Intent(this, MainActivity.class));
+                    } else {
+                        Toast.makeText(this, "ভুল password", Toast.LENGTH_SHORT).show();
                     }
-                }
-            }
-            h.post(() -> {
-                if (alive) status.setText("সার্ভার চালু হয়নি। মূল স্ক্রিনে ফিরে লগ দেখুন।");
-            });
-        }, "chat-wait").start();
+                })
+                .setNegativeButton("বাতিল", null)
+                .show();
     }
 
     private void askMedia(PermissionRequest r) {
@@ -135,7 +167,6 @@ public class ChatActivity extends Activity {
         }
         if (pendingPerm != null) pendingPerm.deny();
         pendingPerm = r;
-        pendingAndroidPerms = need;
         requestPermissions(need.toArray(new String[0]), REQ_PERM);
     }
 
@@ -160,15 +191,16 @@ public class ChatActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (web != null && web.getVisibility() == android.view.View.VISIBLE && web.canGoBack()) web.goBack();
+        if (web != null && web.canGoBack()) web.goBack();
         else super.onBackPressed();
     }
 
     @Override
     protected void onDestroy() {
-        alive = false;
+        unlocked = false;
         if (web != null) {
-            ((ViewGroup) web.getParent()).removeView(web);
+            ViewGroup p = (ViewGroup) web.getParent();
+            if (p != null) p.removeView(web);
             web.destroy();
         }
         super.onDestroy();

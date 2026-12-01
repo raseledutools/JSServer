@@ -727,6 +727,7 @@ function homeMenu() {
     });
   });
   if (window.Notification && Notification.permission === 'default') d.btn('🔔  Allow notifications', 'ghost', function () { Notification.requestPermission(); });
+  if (window.JSApp) d.btn('🖥  Server', 'ghost', function () { JSApp.openServer(); });
   d.btn('🚪  Log out', 'red', logout);
   d.btn('Close', 'outline', function () {});
 }
