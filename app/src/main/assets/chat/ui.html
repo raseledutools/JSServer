@@ -941,7 +941,7 @@ function bubble(m) {
   var f = m.file;
   if (m.del) b.appendChild(h('div', { class: 'gone', text: '🚫 This message was deleted' }));
   else if (m.type === 'call') b.appendChild(callRow(m, mine));
-  else if (f && f.driveId) {                                   // already on Drive: play / download from Drive
+  else if (f && f.driveId && !f.stored) {                      // on Drive: play / download from there
     if (m.type === 'video' || m.type === 'audio') b.appendChild(h('iframe', { src: driveUrl(f) + '/preview', allow: 'autoplay; fullscreen', allowfullscreen: true, style: 'height:' + (m.type === 'audio' ? 90 : 150) + 'px' }));
     b.appendChild(fileCard(driveUrl(f) + '/view', f));
   } else if (f) {

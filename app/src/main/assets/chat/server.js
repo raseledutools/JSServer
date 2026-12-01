@@ -9,8 +9,9 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 3000;
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 // ---- Google Drive storage (optional) -------------------------------------
-// If drive.json sits next to this file, non-image uploads go to Google Drive
-// and users watch / download them from Drive. Without it everything stays local.
+// If drive.json sits next to this file, every uploaded file goes to Google Drive and leaves the phone.
+// Videos, audio and documents are opened straight from Drive (anyone with the link). Photos and status
+// media stay private on Drive and are passed through this server. Without drive.json everything stays local.
 // drive.json: { "client_id": "...", "client_secret": "...", "refresh_token": "...", "folder_name": "RasVideos" }
 const https = require('https');
 let DRIVE_CFG = null;
@@ -29,7 +30,8 @@ function gReq(opts, body) {
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: d }));
     });
     r.on('error', reject);
-    if (body && typeof body.pipe === 'function') body.pipe(r); else r.end(body);
+    r.setTimeout(120000, () => r.destroy(new Error('drive timeout')));
+    if (body && typeof body.pipe === 'function') { body.on('error', (e) => r.destroy(e)); body.pipe(r); } else r.end(body);
   });
 }
 function gJson(r) { try { return JSON.parse(r.body); } catch (e) { return {}; } }
@@ -54,6 +56,7 @@ async function driveFolder(tok) {
   const q = "name='" + name + "' and mimeType='application/vnd.google-apps.folder' and trashed=false";
   let r = await gReq({ method: 'GET', hostname: 'www.googleapis.com',
     path: '/drive/v3/files?fields=files(id)&q=' + encodeURIComponent(q), headers: { Authorization: 'Bearer ' + tok } });
+  if (r.status !== 200) { if (r.status === 401) gTok = null; throw new Error('drive folder search: ' + r.status); }
   const f = (gJson(r).files || [])[0];
   if (f) return (gFolder = f.id);
   const body = JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder' });
@@ -64,7 +67,12 @@ async function driveFolder(tok) {
   return (gFolder = id);
 }
 // resumable upload, streamed from disk. Resolves with the Drive file id.
-async function uploadToDrive(filePath, name, size) {
+// isPublic: let anyone with the link open it (needed when the chat plays it straight from Drive).
+async function uploadToDrive(filePath, name, size, isPublic) {
+  try { return await uploadOnce(filePath, name, size, isPublic); }
+  catch (e) { gFolder = null; gTok = null; throw e; }          // folder removed / login expired: look again next time
+}
+async function uploadOnce(filePath, name, size, isPublic) {
   const tok = await driveToken();
   const folder = await driveFolder(tok);
   const meta = JSON.stringify({ name, parents: [folder] });
@@ -79,10 +87,47 @@ async function uploadToDrive(filePath, name, size) {
     headers: { 'Content-Length': size, 'Content-Type': 'application/octet-stream' } }, fs.createReadStream(filePath));
   const id = gJson(up).id;
   if (!id) throw new Error('drive upload: ' + up.status + ' ' + up.body.slice(0, 200));
+  if (!isPublic) return id;
   const perm = JSON.stringify({ role: 'reader', type: 'anyone' });
-  await gReq({ method: 'POST', hostname: 'www.googleapis.com', path: '/drive/v3/files/' + id + '/permissions',
-    headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(perm) } }, perm);
+  let shared = null;
+  try {
+    shared = await gReq({ method: 'POST', hostname: 'www.googleapis.com', path: '/drive/v3/files/' + id + '/permissions',
+      headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(perm) } }, perm);
+  } catch (e) {}
+  if (!shared || shared.status < 200 || shared.status > 299) {   // nobody could open it: keep the phone copy and retry
+    await removeFromDrive(id).catch(() => {});
+    throw new Error('drive share: ' + (shared ? shared.status : 'no answer'));
+  }
   return id;
+}
+async function removeFromDrive(id) {
+  const tok = await driveToken();
+  const r = await gReq({ method: 'DELETE', hostname: 'www.googleapis.com', path: '/drive/v3/files/' + encodeURIComponent(id),
+    headers: { Authorization: 'Bearer ' + tok } });
+  if (r.status === 401) gTok = null;
+  if ([200, 204, 404].indexOf(r.status) < 0) throw new Error('drive delete: ' + r.status);
+}
+// pass a private Drive file (photo / status) through to the viewer, byte ranges included
+async function streamFromDrive(req, res, driveId, headers) {
+  const tok = await driveToken();
+  const h = { Authorization: 'Bearer ' + tok };
+  if (req.headers.range) h.Range = req.headers.range;
+  const r = https.request({ method: 'GET', hostname: 'www.googleapis.com',
+    path: '/drive/v3/files/' + encodeURIComponent(driveId) + '?alt=media', headers: h }, (d) => {
+    if (d.statusCode !== 200 && d.statusCode !== 206) {
+      if (d.statusCode === 401) gTok = null;
+      d.resume(); res.writeHead(d.statusCode === 404 ? 404 : 502); return res.end();
+    }
+    ['content-length', 'content-range'].forEach((k) => { if (d.headers[k]) headers[k] = d.headers[k]; });
+    res.writeHead(d.statusCode, headers);
+    if (req.method === 'HEAD') { d.destroy(); return res.end(); }
+    d.on('error', () => res.destroy());
+    d.pipe(res);
+    res.on('close', () => d.destroy());
+  });
+  r.setTimeout(60000, () => r.destroy(new Error('drive timeout')));
+  r.on('error', () => { if (!res.headersSent) { res.writeHead(502); res.end(); } else res.destroy(); });
+  r.end();
 }
 if (DRIVE) console.log('Google Drive storage ON');
 
@@ -174,6 +219,21 @@ function saveIndex() {
   clearTimeout(indexTimer);
   indexTimer = setTimeout(() => { fs.writeFile(INDEX_FILE, JSON.stringify(mediaIndex), () => {}); }, 500);
 }
+// after an upload to Drive the record must point there, not at the file that left the phone
+function reindex(msgs) {
+  const byId = new Map(msgs.filter((m) => m.file && m.file.driveId).map((m) => [m.id, m.file.driveId]));
+  let changed = false;
+  mediaIndex.forEach((r) => {
+    const driveId = byId.get(r.id);
+    if (driveId && (r.driveId !== driveId || r.stored)) { r.driveId = driveId; delete r.stored; changed = true; }
+  });
+  if (changed) saveIndex();
+}
+function unindex(id) {                       // "delete for everyone" removes the record too
+  const n = mediaIndex.length;
+  mediaIndex = mediaIndex.filter((r) => r.id !== id);
+  if (mediaIndex.length !== n) saveIndex();
+}
 function indexMessage(m) {
   const rec = { id: m.id, type: m.type, sender: m.from, to: m.to, text: m.text || '', time: m.ts };
   if (m.file) {
@@ -237,8 +297,9 @@ try { const t = JSON.parse(fs.readFileSync(path.join(__dirname, 'turn.json'), 'u
 
 const tel = require('./tel')({
   dir: __dirname, uploadDir: UPLOAD_DIR, maxFile: MAX_FILE,
-  clientIp, receive, removeFile, kindOf, index: indexMessage,
-  drive: DRIVE ? uploadToDrive : null,
+  clientIp, receive, removeFile, kindOf, index: indexMessage, reindex, unindex,
+  hasFile: (stored) => fs.existsSync(path.join(UPLOAD_DIR, stored)),
+  drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive } : null,
   ice: () => ICE
 });
 
@@ -247,7 +308,9 @@ function serveFile(req, res, id) {
   if (!/^[a-f0-9]{16}\.[a-z0-9]{1,8}$/.test(id)) { res.writeHead(404); return res.end(); }
   const fp = path.join(UPLOAD_DIR, id);
   fs.stat(fp, (err, st) => {
-    if (err || !st.isFile()) { res.writeHead(404); return res.end('Not found'); }
+    const onDisk = !err && st.isFile();
+    const driveId = onDisk || !DRIVE ? '' : tel.driveIdOf(id);
+    if (!onDisk && !driveId) { res.writeHead(404); return res.end('Not found'); }
     const ext = path.extname(id).slice(1);
     const media = EXT_KIND.audio.indexOf(ext) >= 0 || EXT_KIND.video.indexOf(ext) >= 0;
     const orig = tel.nameOfFile(id) || id;
@@ -261,6 +324,10 @@ function serveFile(req, res, id) {
     else if (media) headers['Content-Type'] = EXT_MIME[ext] || 'application/octet-stream';
     else headers['Content-Type'] = 'application/octet-stream';
     if (!IMG_TYPES[ext] && (!media || /[?&]dl=1/.test(req.url))) headers['Content-Disposition'] = "attachment; filename*=UTF-8''" + encodeURIComponent(orig);
+
+    if (!onDisk) {
+      return streamFromDrive(req, res, driveId, headers).catch(() => { if (!res.headersSent) { res.writeHead(502); res.end(); } });
+    }
 
     let start = 0, end = st.size - 1, code = 200;
     const r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');

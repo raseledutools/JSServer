@@ -111,13 +111,75 @@ module.exports = function createTelephone(opt) {
   function fileInUse(stored) {
     return db.msgs.some((m) => m.file && m.file.stored === stored) || db.stories.some((s) => s.file && s.file.stored === stored);
   }
-  function dropFile(file) { if (file && file.stored && !fileInUse(file.stored)) opt.removeFile(file.stored); }
+  const withFile = () => db.msgs.concat(db.stories).filter((x) => x.file);
+  // A message / status lost its file. keepDrive: old messages trimmed from the list keep their Drive copy.
+  function dropFile(file, keepDrive) {
+    if (!file) return;
+    if (file.stored && !fileInUse(file.stored)) opt.removeFile(file.stored);
+    if (file.driveId && !keepDrive && !withFile().some((x) => x.file.driveId === file.driveId)) queueDriveDelete(file.driveId);
+  }
+
+  // ---- Drive queue: uploads and deletes are retried until they work, also after a restart --------
+  function queueDriveDelete(id) {
+    db.driveDel = db.driveDel || [];
+    if (db.driveDel.indexOf(id) < 0) db.driveDel.push(id);
+    save(); setImmediate(pump);
+  }
+  const tries = new Map();          // job -> { n, at }
+  let pumping = false;
+  function nextJob() {
+    const ready = (k) => !tries.has(k) || tries.get(k).at <= Date.now();
+    const del = (db.driveDel || []).find((id) => ready('d' + id));
+    if (del) return { key: 'd' + del, del };
+    const x = withFile().find((y) => y.file.stored && !y.file.driveId && ready('u' + y.file.stored) && opt.hasFile(y.file.stored));
+    return x ? { key: 'u' + x.file.stored, file: x.file } : null;
+  }
+  // photos and status media stay private (served through the phone); the rest is opened straight from Drive
+  const keepsName = (x) => !x.to || x.type === 'image';
+  async function moveToDrive(file) {
+    const stored = file.stored;
+    const isPublic = !withFile().filter((x) => x.file.stored === stored).every(keepsName);
+    const driveId = await opt.drive.upload(stored, file.name, file.size, isPublic);
+    const refs = withFile().filter((x) => x.file.stored === stored);
+    if (!refs.length) { opt.removeFile(stored); return queueDriveDelete(driveId); }      // deleted while uploading
+    refs.forEach((x) => {
+      const f = { driveId, name: x.file.name, size: x.file.size };
+      if (!isPublic) f.stored = stored;                    // keeps its /files/ address
+      x.file = f;
+      if (x.to) touch(x);
+    });
+    changed();
+    opt.reindex(refs);
+    setTimeout(() => opt.removeFile(stored), 5000);        // after the database is safely written
+  }
+  async function pump() {
+    if (!opt.drive || pumping) return;
+    pumping = true;
+    let job;
+    try {
+      while ((job = nextJob())) {
+        if (job.del) {
+          await opt.drive.remove(job.del);
+          db.driveDel = db.driveDel.filter((id) => id !== job.del); save();
+        } else await moveToDrive(job.file);
+        tries.delete(job.key);
+      }
+    } catch (e) {                                           // try again later: 30s, 1m, 2m ... at most 30m
+      const n = ((tries.get(job.key) || {}).n || 0) + 1;
+      tries.set(job.key, { n, at: Date.now() + Math.min(30000 * Math.pow(2, n - 1), 1800000) });
+      console.log('Drive failed, will retry (' + n + '): ' + e.message);
+    } finally { pumping = false; }
+  }
+  const driveIdOf = (stored) => {
+    const x = withFile().find((y) => y.file.stored === stored && y.file.driveId);
+    return x ? x.file.driveId : '';
+  };
 
   function addMsg(m) {
     Object.assign(m, { id: newId(), ts: Date.now(), dl: [], read: [], reacts: {} });
     db.msgs.push(m);
     if (opt.index) opt.index(m);
-    if (db.msgs.length > MAX_KEEP) db.msgs.splice(0, db.msgs.length - MAX_KEEP).forEach((x) => dropFile(x.file));
+    if (db.msgs.length > MAX_KEEP) db.msgs.splice(0, db.msgs.length - MAX_KEEP).forEach((x) => dropFile(x.file, true));
     typing.delete(m.to + '|' + m.from);
     touch(m);
     return m;
@@ -242,6 +304,7 @@ module.exports = function createTelephone(opt) {
       if (story) {
         if (type !== 'image' && type !== 'video') { opt.removeFile(file.stored); return fail(res, 400, 'photo or video only'); }
         addStory(me, { type, file, text: clean(q.get('caption'), 300) });
+        setImmediate(pump);
         return json(res, 200, { ok: true });
       }
       const m = { from: me, to, type, text: clean(q.get('caption'), 1000), file };
@@ -250,15 +313,7 @@ module.exports = function createTelephone(opt) {
       reply(m, { rt: q.get('rt'), rn: q.get('rn') });
       addMsg(m);
       json(res, 200, { ok: true, id: m.id });
-      if (opt.drive && type !== 'image') {          // keep serving from the phone until it is safely on Drive
-        const stored = file.stored, fp = path.join(UPLOAD_DIR, stored);
-        opt.drive(fp, file.name, file.size).then((driveId) => {
-          db.msgs.forEach((x) => {
-            if (x.file && x.file.stored === stored) { x.file = { driveId, name: x.file.name, size: x.file.size }; touch(x); }
-          });
-          if (!fileInUse(stored)) opt.removeFile(stored);
-        }).catch((e) => console.log('Drive upload failed, keeping file on the phone: ' + e.message));
-      }
+      setImmediate(pump);
     });
   }
 
@@ -329,6 +384,7 @@ module.exports = function createTelephone(opt) {
       Object.assign(m, { del: true, text: '', reacts: {} });
       delete m.file; delete m.rt; delete m.rn;
       dropFile(f);
+      opt.unindex(m.id);
       touch(m); json(res, 200, { ok: true });
     },
     call(me, d, res) {                              // 1 accepted, 2 declined (receiver), 3 no answer (caller)
@@ -388,7 +444,7 @@ module.exports = function createTelephone(opt) {
           const gone = db.msgs.filter((m) => m.to === g.id);
           db.msgs = db.msgs.filter((m) => m.to !== g.id);
           delete db.groups[g.id];
-          gone.forEach((m) => dropFile(m.file));
+          gone.forEach((m) => { dropFile(m.file); opt.unindex(m.id); });
         }
       } else return fail(res, 400, 'op');
       changed(); json(res, 200, { ok: true });
@@ -456,5 +512,10 @@ module.exports = function createTelephone(opt) {
     return m ? m.file.name : '';
   };
 
-  return { handle, nameOfFile };
+  // repair records left behind by an earlier version, then finish whatever is still waiting
+  opt.reindex(db.msgs);
+  setInterval(pump, 10000).unref();
+  setImmediate(pump);
+
+  return { handle, nameOfFile, driveIdOf };
 };

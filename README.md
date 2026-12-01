@@ -8,6 +8,7 @@ main-এ push করলে Actions সাইন করা APK বানিয়
 ## Telephone (chat server)
 `app/src/main/assets/chat/`: `server.js` (ফাইল, Drive), `tel.js` (Telephone API), `ui.html` (screen)। `ui.html` আর `raseledutools.github.io/telephone/index.html` হুবহু একই ফাইল, একটা বদলালে অন্যটাতেও কপি করুন।
 - লগইন: ফোন নম্বর + PIN (প্রথমবারের PIN-ই থাকে)।
+- Drive যুক্ত থাকলে সব upload (ছবি ও status সহ) Drive-এ যায়, তারপর ফোন থেকে মোছে। ব্যর্থ হলে আবার চেষ্টা হয়। "Delete for everyone", status মোছা বা ২৪ ঘণ্টা পার হলে Drive থেকেও মোছে। ছবি ও status Drive-এ private থাকে, ফোনের server দিয়ে দেখায়; video/audio/file link দিয়ে সরাসরি Drive থেকে খোলে।
 - ডাটা: `telephone.json` ও `uploads/`। কেউ PIN ভুলে গেলে ওই ফাইলের `users` থেকে তার নম্বর মুছতে হবে (সার্ভার বন্ধ রেখে)।
 - মোবাইল ডাটায় call না লাগলে `server.js`-এর পাশে `turn.json` দিন: `[{"urls":["turn:..."],"username":"...","credential":"..."}]`
 - APK আপডেটের পর সার্ভার একবার বন্ধ করে আবার চালু করুন।
