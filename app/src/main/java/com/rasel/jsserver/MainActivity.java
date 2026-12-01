@@ -27,6 +27,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import org.json.JSONObject;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -210,6 +214,10 @@ public class MainActivity extends Activity {
         r5.addView(btn("Google Drive যুক্ত করুন", CARD, FG, v -> driveConnect()), weight());
         root.addView(r5, lp());
 
+        LinearLayout r6 = hbox();
+        r6.addView(btn("☁ Backup (JSON + সব ফাইল Drive এ)", ACCENT, BG, v -> backupNow()), weight());
+        root.addView(r6, lp());
+
         TextView t = text("আপনার সার্ভারগুলো", 14, MUTED, true);
         LinearLayout.LayoutParams tp = lp();
         tp.topMargin = dp(20);
@@ -368,6 +376,73 @@ public class MainActivity extends Activity {
         if (cfg.contains("refresh_token")) toast("Drive আগেই যুক্ত আছে। আবার লগইন করা হচ্ছে।");
         int p = prefs.getInt("runningPort", port());
         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:" + p + "/drive-setup")));
+    }
+
+    // "Backup": every file still on this phone goes to Drive, then the chat data (JSON) is saved there too.
+    // The chat keeps working: it shows the media from Drive, so the phone is empty but the users notice nothing.
+    private String localCall(String method, int p, String path) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + path).openConnection();
+        c.setRequestMethod(method);
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(15000);
+        try (InputStream in = c.getInputStream()) {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[2048];
+            int n;
+            while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+            return bo.toString("UTF-8");
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private void backupNow() {
+        if (!"chat".equals(prefs.getString("running", ""))) {
+            toast("আগে chat সার্ভার চালু করুন।");
+            return;
+        }
+        final int p = prefs.getInt("runningPort", port());
+        final TextView tv = new TextView(this);
+        tv.setPadding(dp(20), dp(16), dp(20), dp(8));
+        tv.setTextSize(15);
+        tv.setText("শুরু হচ্ছে…");
+        final AlertDialog d = new AlertDialog.Builder(this).setTitle("☁ Backup").setView(tv)
+                .setPositiveButton("বন্ধ করুন (পেছনে চলবে)", null).create();
+        final boolean[] alive = {true};
+        d.setOnDismissListener(x -> alive[0] = false);
+        d.show();
+        new Thread(() -> {
+            try {
+                long at0 = new JSONObject(localCall("POST", p, "/backup-now")).optLong("at", 0);
+                while (alive[0]) {
+                    Thread.sleep(1000);
+                    final JSONObject o = new JSONObject(localCall("GET", p, "/backup-status"));
+                    final boolean running = o.optBoolean("running");
+                    final boolean finished = !running && o.optLong("at", 0) != at0;
+                    final String step = o.optString("step");
+                    final int total = o.optInt("total"), left = o.optInt("left"), local = o.optInt("local");
+                    final String msg;
+                    if (finished) {
+                        msg = o.optBoolean("ok")
+                                ? "✅ সব Drive এ গেছে।\nচ্যাট ডাটা (JSON) ও ফাইল Drive এ সেভ হয়েছে। ফোনে এখন মিডিয়া ফাইল: " + local + "টি।\nইউজাররা আগের মতোই সব দেখতে পারবে, Drive থেকে আসবে।"
+                                : "❌ " + o.optString("msg", "হয়নি");
+                    } else if ("json".equals(step)) {
+                        msg = "চ্যাট ডাটা (JSON) Drive এ যাচ্ছে…";
+                    } else if ("clean".equals(step)) {
+                        msg = "ফোন পরিষ্কার হচ্ছে…";
+                    } else {
+                        msg = total == 0 ? "ফাইল দেখা হচ্ছে…" : "ফাইল Drive এ যাচ্ছে: " + (total - left) + " / " + total + "\n(বড় ভিডিও হলে সময় লাগবে)";
+                    }
+                    runOnUiThread(() -> {
+                        tv.setText(msg);
+                        if (finished) d.getButton(AlertDialog.BUTTON_POSITIVE).setText("ঠিক আছে");
+                    });
+                    if (finished) break;
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> tv.setText("❌ সার্ভারের সাথে যোগাযোগ হয়নি। chat সার্ভার চালু আছে কি দেখুন।"));
+            }
+        }).start();
     }
 
     private void openBrowser() {

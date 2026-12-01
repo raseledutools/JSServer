@@ -171,6 +171,21 @@ module.exports = function createTelephone(opt) {
       console.log('Drive failed, will retry (' + n + '): ' + e.message);
     } finally { pumping = false; }
   }
+  // files still waiting on this phone (or Drive deletions still to do)
+  const driveLeft = () => withFile().filter((y) => y.file.stored && !y.file.driveId && opt.hasFile(y.file.stored)).length + (db.driveDel || []).length;
+  // "Backup" button: send everything that is still on the phone to Drive now (retrying), resolves with how many are left
+  async function flushToDrive() {
+    if (!opt.drive) throw new Error('no drive');
+    for (let i = 0; i < 4; i++) {
+      const t0 = Date.now();
+      while (pumping && Date.now() - t0 < 600000) await new Promise((r) => setTimeout(r, 500));
+      tries.clear();
+      await pump();
+      if (!driveLeft()) break;
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+    return driveLeft();
+  }
   const driveIdOf = (stored) => {
     const x = withFile().find((y) => y.file.stored === stored && y.file.driveId);
     return x ? x.file.driveId : '';
@@ -642,5 +657,5 @@ module.exports = function createTelephone(opt) {
   setInterval(pump, 10000).unref();
   setImmediate(pump);
 
-  return { handle, nameOfFile, driveIdOf };
+  return { handle, nameOfFile, driveIdOf, driveLeft, flushToDrive };
 };

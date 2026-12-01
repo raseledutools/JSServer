@@ -171,10 +171,10 @@ if (DRIVE) console.log('Google Drive storage ON');
 // One copy per day, named backup-YYYY-MM-DD-<file>; the newest 14 days are kept, older ones are removed. Private (not shared).
 const BACKUP_FILES = ['telephone.json', 'media.json'], BACKUP_DAYS = 14;
 const BACKUP_STATE = path.join(__dirname, 'backup-state.json');
-async function backupToDrive() {
+async function backupToDrive(force) {
   const day = new Date().toISOString().slice(0, 10);
   let last = ''; try { last = JSON.parse(fs.readFileSync(BACKUP_STATE, 'utf8')).day; } catch (e) {}
-  if (last === day) return;
+  if (!force && last === day) return 0;
   let sent = 0;
   for (const f of BACKUP_FILES) {
     const p = path.join(__dirname, f);
@@ -182,10 +182,13 @@ async function backupToDrive() {
     if (!st.isFile() || st.size === 0) continue;
     const snap = p + '.backup-tmp';
     fs.copyFileSync(p, snap);                       // a frozen copy: the chat keeps writing while this uploads
-    try { await uploadToDrive(snap, 'backup-' + day + '-' + f, st.size, false); sent++; }
+    try {
+      const nid = await uploadToDrive(snap, 'backup-' + day + '-' + f, st.size, false); sent++;
+      if (force) await dropOlderSameName('backup-' + day + '-' + f, nid).catch(() => {});     // today's earlier copy is replaced
+    }
     finally { fs.unlink(snap, () => {}); }
   }
-  if (!sent) return;
+  if (!sent) return 0;
   fs.writeFileSync(BACKUP_STATE, JSON.stringify({ day, at: Date.now() }));
   console.log('Backup to Drive done: ' + day);
   // remove old backups
@@ -193,9 +196,18 @@ async function backupToDrive() {
   const q = "name contains 'backup-' and '" + folder + "' in parents and trashed=false";
   const r = await gReq({ method: 'GET', hostname: 'www.googleapis.com',
     path: '/drive/v3/files?pageSize=200&orderBy=createdTime%20desc&fields=files(id,name)&q=' + encodeURIComponent(q), headers: { Authorization: 'Bearer ' + tok } });
-  if (r.status !== 200) return;
+  if (r.status !== 200) return sent;
   const old = (gJson(r).files || []).filter((x) => /^backup-\d{4}-\d{2}-\d{2}-/.test(x.name)).slice(BACKUP_DAYS * BACKUP_FILES.length);
   for (const x of old) await removeFromDrive(x.id).catch(() => {});
+  return sent;
+}
+async function dropOlderSameName(name, keepId) {
+  const tok = await driveToken(), folder = await driveFolder(tok);
+  const q = "name='" + name + "' and '" + folder + "' in parents and trashed=false";
+  const r = await gReq({ method: 'GET', hostname: 'www.googleapis.com',
+    path: '/drive/v3/files?fields=files(id)&q=' + encodeURIComponent(q), headers: { Authorization: 'Bearer ' + tok } });
+  if (r.status !== 200) return;
+  for (const x of gJson(r).files || []) if (x.id !== keepId) await removeFromDrive(x.id).catch(() => {});
 }
 if (DRIVE) {
   const tryBackup = () => backupToDrive().catch((e) => console.log('Backup failed, will retry: ' + e.message));
@@ -445,6 +457,50 @@ function serveFile(req, res, id) {
   });
 }
 
+// ---- "Backup" button of the server panel: every file still on the phone goes to Drive, then the chat data (JSON) is saved there too.
+// After it the phone holds no media: the chat shows everything from Drive.
+const backupJob = { running: false, step: '', total: 0, left: 0, ok: null, msg: '', at: 0 };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function runBackup() {
+  if (backupJob.running) return;
+  Object.assign(backupJob, { running: true, step: 'files', total: 0, left: 0, ok: null, msg: '' });
+  let timer = null;
+  try {
+    if (!DRIVE) throw new Error('Drive যুক্ত নেই');
+    backupJob.total = backupJob.left = tel.driveLeft();
+    timer = setInterval(() => { backupJob.left = tel.driveLeft(); }, 1000);
+    const left = await tel.flushToDrive();
+    clearInterval(timer); timer = null;
+    backupJob.left = left;
+    backupJob.step = 'json';
+    await sleep(1500);                                   // the database now knows the Drive addresses: save that state
+    const sent = await backupToDrive(true);
+    if (!sent) throw new Error('ব্যাকআপ করার মতো চ্যাট ডাটা নেই');
+    backupJob.step = 'clean';
+    await sleep(6500);                                   // local copies are removed a few seconds after they reached Drive
+    try {
+      fs.readdirSync(UPLOAD_DIR).forEach((f) => {         // dead half-uploads older than 1 hour
+        if (!/\.(part|chunks)$/.test(f)) return;
+        const p = path.join(UPLOAD_DIR, f);
+        try { if (Date.now() - fs.statSync(p).mtimeMs > 3600000) fs.unlinkSync(p); } catch (e) {}
+      });
+    } catch (e) {}
+    backupJob.left = tel.driveLeft();
+    backupJob.ok = backupJob.left === 0;
+    backupJob.msg = backupJob.ok ? '' : backupJob.left + 'টি ফাইল Drive এ যায়নি (নেট/Drive সমস্যা), আবার চাপুন';
+  } catch (e) {
+    backupJob.ok = false; backupJob.msg = String(e && e.message || e);
+    console.log('Backup button failed: ' + backupJob.msg);
+  } finally {
+    if (timer) clearInterval(timer);
+    backupJob.running = false; backupJob.step = 'done'; backupJob.at = Date.now();
+  }
+}
+const isLocalReq = (req) => {
+  const ip0 = req.socket.remoteAddress || '';
+  return (ip0 === '127.0.0.1' || ip0 === '::1' || ip0 === '::ffff:127.0.0.1') && !req.headers['x-forwarded-for'] && !req.headers['cf-connecting-ip'];
+};
+
 // The same screen (ui.html) runs here and on the fixed web page; the page calls this API with CORS.
 const ALLOWED_ORIGINS = ['https://raseledutools.github.io'];
 const server = http.createServer((req, res) => {
@@ -478,6 +534,14 @@ const server = http.createServer((req, res) => {
     if (!DRIVE_CFG) { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('drive.json নেই। GitHub secret DRIVE_JSON দিয়ে APK আবার build করুন।'); }
     res.writeHead(302, { Location: startDriveSetup() });
     return res.end();
+  }
+
+  if (pathname === '/backup-now' || pathname === '/backup-status') {
+    if (!isLocalReq(req)) { res.writeHead(403); return res.end('only on the phone itself'); }
+    if (pathname === '/backup-now' && req.method === 'POST') setImmediate(runBackup);
+    let local = 0; try { local = fs.readdirSync(UPLOAD_DIR).length; } catch (e) {}
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify(Object.assign({ drive: DRIVE, local }, backupJob)));
   }
 
   res.writeHead(404); res.end('Not found');
