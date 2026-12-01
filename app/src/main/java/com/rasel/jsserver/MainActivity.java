@@ -114,6 +114,45 @@ public class MainActivity extends Activity {
         tcp.topMargin = dp(4);
         root.addView(tunnelCb, tcp);
 
+        final CheckBox remoteCb = new CheckBox(this);
+        remoteCb.setText("ওয়েব পেজ থেকে দূর থেকে চালু (Firebase)");
+        remoteCb.setTextColor(FG);
+        remoteCb.setTextSize(14);
+        remoteCb.setChecked(prefs.getBoolean("remote", false));
+        LinearLayout.LayoutParams rcp = lp();
+        rcp.topMargin = dp(4);
+        root.addView(remoteCb, rcp);
+
+        final EditText pinEdit = new EditText(this);
+        pinEdit.setHint("PIN (পেজেও একই দিতে হবে)");
+        pinEdit.setHintTextColor(MUTED);
+        pinEdit.setTextColor(FG);
+        pinEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pinEdit.setText(prefs.getString("remote_pin", ""));
+        root.addView(pinEdit, lp());
+
+        remoteCb.setOnCheckedChangeListener((cb, on) -> {
+            String pin = pinEdit.getText().toString().trim();
+            if (on && pin.length() < 4) {
+                toast("কমপক্ষে ৪ অক্ষরের PIN দিন");
+                remoteCb.setChecked(false);
+                return;
+            }
+            prefs.edit().putBoolean("remote", on).putString("remote_pin", pin).apply();
+            Intent ri = new Intent(this, RemoteService.class);
+            if (on) {
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
+                else startService(ri);
+            } else {
+                startService(ri.setAction(RemoteService.ACTION_STOP));
+            }
+        });
+        if (prefs.getBoolean("remote", false)) {
+            Intent ri = new Intent(this, RemoteService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
+            else startService(ri);
+        }
+
         LinearLayout r1 = hbox();
         r1.addView(btn("＋ .js / .zip যোগ করুন", ACCENT, BG, v -> pick()), weight());
         r1.addView(btn("বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), weight());

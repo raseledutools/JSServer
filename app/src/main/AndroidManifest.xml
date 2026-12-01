@@ -34,5 +34,15 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="local_http_server" />
         </service>
+
+        <!-- listens to Firebase so the fixed web page can start the server -->
+        <service
+            android:name=".RemoteService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="remote_start_listener" />
+        </service>
     </application>
 </manifest>
