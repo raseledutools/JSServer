@@ -1,3 +1,5 @@
+process.on('uncaughtException', (e) => { try { console.log('uncaught: ' + (e && e.stack || e)); } catch (x) {} });
+process.on('unhandledRejection', (e) => { try { console.log('unhandled: ' + (e && e.stack || e)); } catch (x) {} });
 // Telephone chat server - zero dependency, Node.js only.
 // Run: node server.js   ->   http://localhost:3000
 // API: tel.js   |   screen: ui.html (the same file as the web Telephone page)
@@ -254,10 +256,10 @@ function receive(req, res, origName, done) {
   const id = crypto.randomBytes(8).toString('hex');
   const tmp = path.join(UPLOAD_DIR, id + '.part');
   const out = fs.createWriteStream(tmp);
-  let size = 0, head = Buffer.alloc(0), failed = false;
+  let size = 0, head = Buffer.alloc(0), failed = false, finished = false;
 
   const fail = (code) => {
-    if (failed) return; failed = true;
+    if (failed || finished) return; failed = true;
     out.destroy(); fs.unlink(tmp, () => {});
     if (!res.headersSent) { res.writeHead(code, { Connection: 'close' }); res.end(); }
   };
@@ -271,10 +273,12 @@ function receive(req, res, origName, done) {
   });
   req.on('aborted', () => fail(400));
   req.on('error', () => fail(400));
+  res.on('error', () => {});
   out.on('error', () => fail(500));
   req.on('end', () => {
     if (failed) return;
     if (size === 0) return fail(400);
+    finished = true;
     out.end(() => {
       let ext = sniffImage(head);
       const isImage = !!ext;
@@ -285,7 +289,11 @@ function receive(req, res, origName, done) {
       const stored = id + '.' + ext;
       fs.rename(tmp, path.join(UPLOAD_DIR, stored), (err) => {
         if (err) { fs.unlink(tmp, () => {}); res.writeHead(500); return res.end(); }
-        done({ stored, name: origName, size, image: isImage });
+        try { done({ stored, name: origName, size, image: isImage }); }
+        catch (e) {
+          console.log('upload callback: ' + (e && e.stack || e));
+          if (!res.headersSent) { try { res.writeHead(500, { Connection: 'close' }); res.end(); } catch (x) {} }
+        }
       });
     });
   });
@@ -340,7 +348,10 @@ function serveFile(req, res, id) {
     headers['Content-Length'] = end - start + 1;
     res.writeHead(code, headers);
     if (req.method === 'HEAD' || st.size === 0) return res.end();
-    fs.createReadStream(fp, { start, end }).on('error', () => res.destroy()).pipe(res);
+    const rs = fs.createReadStream(fp, { start, end });
+    rs.on('error', () => res.destroy());
+    res.on('close', () => rs.destroy());
+    rs.pipe(res);
   });
 }
 
@@ -382,4 +393,8 @@ const server = http.createServer((req, res) => {
   res.writeHead(404); res.end('Not found');
 });
 
+server.requestTimeout = 0;
+server.headersTimeout = 60000;
+server.timeout = 0;
+server.on('clientError', (e, sock) => { try { sock.destroy(); } catch (x) {} });
 server.listen(PORT, '0.0.0.0', () => console.log('Telephone chat running on port ' + PORT));

@@ -197,6 +197,10 @@ public class MainActivity extends Activity {
         r4.addView(btn("Telephone সার্ভার চালু (পেজে লিংক যাবে)", ACCENT, BG, v -> startTelephone()), weight());
         root.addView(r4, lp());
 
+        LinearLayout r4b = hbox();
+        r4b.addView(btn("Telephone চ্যাট অ্যাপেই খুলুন (সব ফিচার)", ACCENT, BG, v -> openChatInApp()), weight());
+        root.addView(r4b, lp());
+
         LinearLayout r5 = hbox();
         r5.addView(btn("Google Drive যুক্ত করুন", CARD, FG, v -> driveConnect()), weight());
         root.addView(r5, lp());
@@ -329,6 +333,14 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
         else startService(ri);
         toast("চালু হচ্ছে… লিংক তৈরি হলে পেজে চলে যাবে।");
+    }
+
+    // Telephone chat (chat, calls, status, files) inside this app: starts the server if needed.
+    private void openChatInApp() {
+        boolean running = "chat".equals(prefs.getString("running", ""));
+        int p = running ? prefs.getInt("runningPort", port()) : port();
+        if (!running) startTelephone();
+        startActivity(new Intent(this, ChatActivity.class).putExtra(ChatActivity.EXTRA_PORT, p));
     }
 
     // One-time Google login for Drive storage. Needs the "chat" server running; the login page is served by it.

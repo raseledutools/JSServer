@@ -165,8 +165,9 @@ module.exports = function createTelephone(opt) {
         tries.delete(job.key);
       }
     } catch (e) {                                           // try again later: 30s, 1m, 2m ... at most 30m
-      const n = ((tries.get(job.key) || {}).n || 0) + 1;
-      tries.set(job.key, { n, at: Date.now() + Math.min(30000 * Math.pow(2, n - 1), 1800000) });
+      const jk = job ? job.key : 'x';
+      const n = ((tries.get(jk) || {}).n || 0) + 1;
+      tries.set(jk, { n, at: Date.now() + Math.min(30000 * Math.pow(2, n - 1), 1800000) });
       console.log('Drive failed, will retry (' + n + '): ' + e.message);
     } finally { pumping = false; }
   }
