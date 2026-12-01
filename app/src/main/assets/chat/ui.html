@@ -759,7 +759,8 @@ function chatRows(list, fill) {
       sub.appendChild(icon(wasDelivered(last) ? 'check2' : 'check', wasRead(last) ? 'read' : ''));
     var text = ty ? (isGroup(p) ? nameOf(ty.from) + ' typing…' : 'typing…') : !last ? 'No messages yet'
       : (isGroup(p) && last.from !== me ? nameOf(last.from) + ': ' : '') + preview(last);
-    add(sub, [h('span', { class: 'grow ell', text: text }), inSet(L.pins, p) ? icon('pin') : null, un ? h('span', { class: 'badge', text: un }) : null]);
+    var lw = !ty && last && !last.del && last.file && !last.waiting ? whereTag(last.file, false) : null;   // where the last file lives: 📱 / ☁ / ⏳
+    add(sub, [lw, h('span', { class: 'grow ell', text: text }), inSet(L.pins, p) ? icon('pin') : null, un ? h('span', { class: 'badge', text: un }) : null]);
     var row = h('div', { class: 'row' }, avatar(p), h('div', { class: 'grow' },
       h('div', { class: 'l1' }, h('span', { class: 'nm grow ell', text: nameOf(p) }), last ? h('span', { class: 'tm' + (un ? ' new' : ''), text: listTime(last.ts) }) : null), sub));
     longPress(row, function () { openChat(p); }, function () { chatMenu(p); });
@@ -1417,7 +1418,7 @@ function runOutbox() {
   if (!it) return updStrip();
   running = it; it.prog = 0; sendNow(it); updStrip();
 }
-var CHUNK = 2 * 1024 * 1024;     // each piece is its own small request: a stall or a lost link repeats only that piece
+var CHUNK = 6 * 1024 * 1024;     // each piece is its own small request: a stall or a lost link repeats only that piece
 function sendNow(it) {
   var rec = it.rec, done = false;
   function end(code, d) { if (done) return; done = true; finish(it, code, d); }
@@ -1476,7 +1477,7 @@ function sendNow(it) {
   /* Videos and files go from this device straight to Google Drive (the phone only hands out the upload link and
      records the message). If Drive can't be reached this way, the old path through the phone is used. */
   function direct() {
-    var D = 4 * 1024 * 1024, goff = 0, fails = 0, url = '', fresh = false, ok1 = false;   // pieces are a multiple of 256 KB, as Drive wants
+    var D = 8 * 1024 * 1024, DMIN = 2 * 1024 * 1024, DMAX = 32 * 1024 * 1024, goff = 0, fails = 0, url = '', fresh = false, ok1 = false;   // pieces are a multiple of 256 KB, as Drive wants; the size adapts to the connection speed (fewer round trips = faster)
     function initBody(f) {
       return { cid: it.cid, fname: p.fname, size: total, to: p.to, kind: p.kind, dur: p.dur, rt: p.rt, rn: p.rn,
         caption: p.caption, origin: location.origin, fresh: !!f };
@@ -1518,7 +1519,7 @@ function sendNow(it) {
     }
     function put() {
       if (done) return;
-      var stop = Math.min(goff + D, total), x = new XMLHttpRequest(), last = Date.now(), dog;
+      var stop = Math.min(goff + D, total), x = new XMLHttpRequest(), last = Date.now(), dog, t0 = Date.now();
       x.open('PUT', url);
       x.setRequestHeader('Content-Range', 'bytes ' + goff + '-' + (stop - 1) + '/' + total);
       x.upload.onprogress = function (e) { last = Date.now(); shown(goff + e.loaded); };
@@ -1526,6 +1527,7 @@ function sendNow(it) {
         clearInterval(dog);
         if (x.status === 308) {
           ok1 = true; fails = 0;
+          var dt = Date.now() - t0; if (dt < 6000 && D < DMAX) D = Math.min(D * 2, DMAX); else if (dt > 20000 && D > DMIN) D = Math.max(D >> 1, DMIN);   // quick piece: bigger next time
           var n = rangeEnd(x, stop); if (n >= total) return fail();
           goff = n; shown(goff); return put();
         }
@@ -1533,7 +1535,7 @@ function sendNow(it) {
         if (x.status === 404 || x.status === 410) { url = ''; fresh = true; return init(); }
         fail();
       };
-      x.onerror = x.onabort = function () { clearInterval(dog); fail(); };
+      x.onerror = x.onabort = function () { clearInterval(dog); if (D > DMIN) D = Math.max(D >> 1, DMIN); fail(); };
       dog = setInterval(function () { if (Date.now() - last > 45000) { try { x.abort(); } catch (e) {} } }, 5000);
       try { x.send(blob.slice(goff, stop)); } catch (e) { clearInterval(dog); fail(); }
     }
