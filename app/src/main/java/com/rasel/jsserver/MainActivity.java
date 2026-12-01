@@ -194,8 +194,12 @@ public class MainActivity extends Activity {
         root.addView(r3, lp());
 
         LinearLayout r4 = hbox();
-        r4.addView(btn("Google Drive যুক্ত করুন", ACCENT, BG, v -> driveConnect()), weight());
+        r4.addView(btn("Telephone সার্ভার চালু (পেজে লিংক যাবে)", ACCENT, BG, v -> startTelephone()), weight());
         root.addView(r4, lp());
+
+        LinearLayout r5 = hbox();
+        r5.addView(btn("Google Drive যুক্ত করুন", CARD, FG, v -> driveConnect()), weight());
+        root.addView(r5, lp());
 
         TextView t = text("আপনার সার্ভারগুলো", 14, MUTED, true);
         LinearLayout.LayoutParams tp = lp();
@@ -316,6 +320,15 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> toast("ব্যর্থ: " + e.getMessage()));
             }
         });
+    }
+
+    // Start the chat server with a public link and publish that link to the Telephone web page.
+    private void startTelephone() {
+        prefs.edit().putString("port", String.valueOf(port())).apply();
+        Intent ri = new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
+        else startService(ri);
+        toast("চালু হচ্ছে… লিংক তৈরি হলে পেজে চলে যাবে।");
     }
 
     // One-time Google login for Drive storage. Needs the "chat" server running; the login page is served by it.

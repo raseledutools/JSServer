@@ -34,6 +34,7 @@ import java.security.MessageDigest;
  */
 public class RemoteService extends Service {
     public static final String ACTION_STOP = "com.rasel.jsserver.REMOTE_STOP";
+    public static final String ACTION_START = "com.rasel.jsserver.REMOTE_START"; // from the app button
     private static final String CHANNEL = "jsserver_remote";
     private static final String DB = "https://rasfocus-c746d-default-rtdb.firebaseio.com";
     private static final String KEY = "AIzaSyBcsyn2COOfawUn0MVvQsM08_FUdlDd8Mw"; // public web API key
@@ -65,7 +66,11 @@ public class RemoteService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (started) return START_STICKY;
+        final boolean doStart = intent != null && ACTION_START.equals(intent.getAction());
+        if (started) {
+            if (doStart) launchStart();
+            return START_STICKY;
+        }
         started = true;
         prefs = getSharedPreferences("js", MODE_PRIVATE);
 
@@ -88,6 +93,7 @@ public class RemoteService extends Service {
         }, "remote-listener");
         thread.setDaemon(true);
         thread.start();
+        if (doStart) launchStart();
         return START_STICKY;
     }
 
@@ -179,18 +185,55 @@ public class RemoteService extends Service {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                startServer();
+                startServer(false);   // the page only asks when it could not reach the server: always restart
             }
         }, "remote-start").start();
     }
 
     // ---- start the server and publish the new link --------------------------------------
 
-    private void startServer() {
+    private void launchStart() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                startServer(true);
+            }
+        }, "app-start").start();
+    }
+
+    private static boolean portOpen(int port) {
+        try (java.net.Socket s = new java.net.Socket()) {
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 800);
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private void startServer(boolean reuse) {
         long now = System.currentTimeMillis();
         if (now - lastStart < 60000 && lastUrl != null) { // clicked again within a minute: reuse
             putServer("online", lastUrl);
             return;
+        }
+        if (reuse) { // started from the app and already running with a link: just tell the page
+            try {
+                String nm = prefs.getString("remote_name", "chat");
+                int pt = Integer.parseInt(prefs.getString("port", "3000"));
+                File uf = new File(new File(getFilesDir(), "tunnel"), nm + ".url");
+                if (nm.equals(prefs.getString("running", "")) && prefs.getBoolean("runningTunnel", false)
+                        && uf.isFile() && portOpen(pt)) {
+                    String u = readFile(uf).trim();
+                    if (u.startsWith("https://")) {
+                        lastUrl = u;
+                        lastStart = System.currentTimeMillis();
+                        putServer("online", u);
+                        notifyText(u);
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
         lastStart = now;
         lastUrl = null;
