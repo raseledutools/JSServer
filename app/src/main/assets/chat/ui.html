@@ -1433,8 +1433,7 @@ function sendNow(it) {
     function fail() {
       if (done) return;
       fails++;
-      if (!ok1 && fails >= 3) { it.noDirect = true; return ask(0); }        // never worked (blocked?): old way
-      if (fails > 10) return end(0);                                         // the outbox tries again later and continues
+      if ((goff === 0 && fails >= 3) || fails > 6) { it.noDirect = true; return ask(0); }   // direct way not working: old way through the phone, never stuck
       setTimeout(url ? status : init, Math.min(700 * fails, 8000));
     }
     function init() {
@@ -1501,7 +1500,7 @@ function sendNow(it) {
           return api('drive-init', initBody(true)).then(function () { commit(id, true); }).catch(function () { setTimeout(function () { commit(id, false); }, 2000); });
         }
         if (++fails > 10) return end(0);
-        setTimeout(function () { commit(id, retried); }, Math.min(1000 * fails, 8000));
+        setTimeout(function () { commit(id, retried); }, Math.min(1000 * fails, 8000));   // the file is already on Drive: only the message is retried
       });
     }
     init();
@@ -1522,6 +1521,7 @@ function finish(it, code, d) {
   }
   if (code === 401) { updStrip(); return; }                  // logged out: the item stays saved for the next login
   it.tries = (it.tries || 0) + 1;
+  if (isFile) { var oi = outbox.indexOf(it); if (oi >= 0 && oi < outbox.length - 1) { outbox.splice(oi, 1); outbox.push(it); } }
   var hard = code === 400 || code === 403 || code === 404 || code === 413 || (code >= 500 && it.tries >= 6);
   if (hard) {
     dropOutbox(it);
