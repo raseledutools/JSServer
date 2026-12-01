@@ -30,6 +30,11 @@ import java.io.File;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONObject;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import org.json.JSONObject;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -212,6 +217,7 @@ public class MainActivity extends Activity {
 
         LinearLayout r5 = hbox();
         r5.addView(btn("Google Drive যুক্ত করুন", CARD, FG, v -> driveConnect()), weight());
+        r5.addView(btn("☁ Backup (সব Drive এ)", ACCENT, BG, v -> backupNow()), weight());
         root.addView(r5, lp());
 
         LinearLayout r6 = hbox();
@@ -441,6 +447,76 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception e) {
                 runOnUiThread(() -> tv.setText("❌ সার্ভারের সাথে যোগাযোগ হয়নি। chat সার্ভার চালু আছে কি দেখুন।"));
+            }
+        }).start();
+    }
+
+    // "Backup": every file still on this phone goes to Drive, then the chat data (JSON) is saved there. The phone is left without media.
+    private String localCall(String method, int port, String path) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        c.setRequestMethod(method);
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(20000);
+        if ("POST".equals(method)) {
+            c.setDoOutput(true);
+            c.getOutputStream().close();
+        }
+        try (InputStream in = c.getInputStream()) {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[4096];
+            int n;
+            while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+            return bo.toString("UTF-8");
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private void backupNow() {
+        if (!"chat".equals(prefs.getString("running", ""))) {
+            toast("আগে chat সার্ভার চালু করুন।");
+            return;
+        }
+        final int p = prefs.getInt("runningPort", port());
+        final TextView msg = text("শুরু হচ্ছে…", 15, FG, false);
+        msg.setPadding(dp(22), dp(14), dp(22), dp(6));
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        AlertDialog dlg = new AlertDialog.Builder(this).setTitle("☁ Backup").setView(msg)
+                .setPositiveButton("বন্ধ করুন", null).create();
+        dlg.setOnDismissListener(d -> closed.set(true));
+        dlg.show();
+        new Thread(() -> {
+            try {
+                JSONObject st = new JSONObject(localCall("POST", p, "/backup-now"));
+                if (!st.optBoolean("drive", false)) {
+                    final String m = "❌ Drive যুক্ত নেই। আগে \"Google Drive যুক্ত করুন\" চাপুন।";
+                    runOnUiThread(() -> msg.setText(m));
+                    return;
+                }
+                while (!closed.get()) {
+                    Thread.sleep(1000);
+                    st = new JSONObject(localCall("GET", p, "/backup-status"));
+                    String step = st.optString("step", "");
+                    String text;
+                    boolean done = "done".equals(step) && !st.optBoolean("running", false);
+                    if (done) {
+                        text = st.optBoolean("ok", false)
+                                ? "✅ হয়ে গেছে।\nচ্যাটের JSON ও সব ফাইল Drive এ আছে।\nফোনে মিডিয়া বাকি: " + st.optInt("local", 0) + "টি ফাইল"
+                                : "❌ সম্পূর্ণ হয়নি।\n" + st.optString("msg", "");
+                    } else if ("json".equals(step)) {
+                        text = "চ্যাটের JSON Drive এ সেভ হচ্ছে…";
+                    } else if ("clean".equals(step)) {
+                        text = "ফোন পরিষ্কার হচ্ছে…";
+                    } else {
+                        text = "ফাইল Drive এ যাচ্ছে…\nবাকি: " + st.optInt("left", 0) + " / মোট: " + st.optInt("total", 0);
+                    }
+                    final String shown = text;
+                    runOnUiThread(() -> msg.setText(shown));
+                    if (done) return;
+                }
+            } catch (Exception e) {
+                final String m = "❌ সার্ভারের সাথে যোগাযোগ হয়নি। chat সার্ভার চালু আছে কি দেখুন।";
+                runOnUiThread(() -> msg.setText(m));
             }
         }).start();
     }

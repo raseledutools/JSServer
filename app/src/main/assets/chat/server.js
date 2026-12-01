@@ -538,7 +538,7 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/backup-now' || pathname === '/backup-status') {
     if (!isLocalReq(req)) { res.writeHead(403); return res.end('only on the phone itself'); }
-    if (pathname === '/backup-now' && req.method === 'POST') setImmediate(runBackup);
+    if (pathname === '/backup-now' && req.method === 'POST' && !backupJob.running) { Object.assign(backupJob, { step: 'starting', ok: null, msg: '' }); setImmediate(runBackup); }
     let local = 0; try { local = fs.readdirSync(UPLOAD_DIR).length; } catch (e) {}
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify(Object.assign({ drive: DRIVE, local }, backupJob)));
