@@ -298,6 +298,7 @@ function kindOf(file) {
 }
 let mediaIndex = [];
 try { mediaIndex = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8')); } catch (e) {}
+function mediaIndexLoad() { try { const x = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8')); if (Array.isArray(x)) mediaIndex = x; } catch (e) {} }
 let indexTimer = null;
 function saveIndex() {
   clearTimeout(indexTimer);
@@ -404,14 +405,60 @@ function finishStored(tmp, origName, size, done) {
 const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
 try { const t = JSON.parse(fs.readFileSync(path.join(__dirname, 'turn.json'), 'utf8')); if (Array.isArray(t)) ICE.push(...t); } catch (e) {}
 
-const tel = require('./tel')({
+
+// ---- restore of the chat data from the Drive backups (backup-YYYY-MM-DD-telephone.json / media.json) ----
+// Runs by itself at start when this phone has no users yet, and on demand: http://localhost:PORT/restore-now?confirm=1 (on the phone itself).
+// The newest backup that really holds users is used. What was on the phone before is kept as <file>.before-restore-<time>.
+function driveDownload(tok, id) {
+  return gReq({ method: 'GET', hostname: 'www.googleapis.com', path: '/drive/v3/files/' + encodeURIComponent(id) + '?alt=media', headers: { Authorization: 'Bearer ' + tok } });
+}
+async function restoreFromDrive() {
+  if (!DRIVE) throw new Error('Drive যুক্ত নেই');
+  const tok = await driveToken(), folder = await driveFolder(tok);
+  const q = "name contains 'backup-' and '" + folder + "' in parents and trashed=false";
+  const r = await gReq({ method: 'GET', hostname: 'www.googleapis.com',
+    path: '/drive/v3/files?pageSize=200&fields=files(id,name,size)&q=' + encodeURIComponent(q), headers: { Authorization: 'Bearer ' + tok } });
+  if (r.status !== 200) throw new Error('backup list: ' + r.status);
+  const files = (gJson(r).files || []).filter((x) => /^backup-\d{4}-\d{2}-\d{2}-(telephone|media)\.json$/.test(x.name));
+  const days = Array.from(new Set(files.map((x) => x.name.slice(7, 17)))).sort().reverse();
+  for (const day of days) {
+    const cands = files.filter((x) => x.name === 'backup-' + day + '-telephone.json').sort((a, b) => (+b.size || 0) - (+a.size || 0));
+    for (const c of cands) {
+      const d = await driveDownload(tok, c.id);
+      let j = null; try { j = JSON.parse(d.body); } catch (e) {}
+      if (d.status !== 200 || !j || !j.users || Object.keys(j.users).length === 0 || !Array.isArray(j.msgs)) continue;
+      const stamp = Date.now();
+      const put = (name, body) => {
+        const p = path.join(__dirname, name);
+        if (fs.existsSync(p)) { try { fs.copyFileSync(p, p + '.before-restore-' + stamp); } catch (e) {} }
+        fs.writeFileSync(p + '.restore-tmp', body); fs.renameSync(p + '.restore-tmp', p);
+      };
+      put('telephone.json', d.body);
+      const m = files.filter((x) => x.name === 'backup-' + day + '-media.json').sort((a, b) => (+b.size || 0) - (+a.size || 0))[0];
+      if (m) { const md = await driveDownload(tok, m.id); try { JSON.parse(md.body); if (md.status === 200) put('media.json', md.body); } catch (e) {} }
+      console.log('Restored chat data from Drive backup of ' + day);
+      return { day, users: Object.keys(j.users).length, msgs: j.msgs.length };
+    }
+  }
+  throw new Error('Drive এ কোনো কাজের backup পাওয়া যায়নি');
+}
+function localDbEmpty() {
+  try { const j = JSON.parse(fs.readFileSync(path.join(__dirname, 'telephone.json'), 'utf8')); return !j.users || Object.keys(j.users).length === 0; }
+  catch (e) { return true; }
+}
+
+let tel = null;
+function initTel() {
+  mediaIndexLoad();
+  tel = require('./tel')({
   dir: __dirname, uploadDir: UPLOAD_DIR, maxFile: MAX_FILE, maxLocal: MAX_LOCAL,
   clientIp, receive, finish: finishStored, removeFile, kindOf, index: indexMessage, reindex, unindex,
   hasFile: (stored) => fs.existsSync(path.join(UPLOAD_DIR, stored)),
   drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive,
     session: driveSession, finalize: driveFinalize } : null,
   ice: () => ICE
-});
+  });
+}
 
 // audio / video play inside the chat, so they need their real type and byte ranges
 function serveFile(req, res, id) {
@@ -536,6 +583,18 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
+  if (pathname === '/restore-now') {
+    if (!isLocalReq(req)) { res.writeHead(403); return res.end('only on the phone itself'); }
+    const hdr = { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' };
+    if (!/(^|[?&])confirm=1(&|$)/.test(req.url.split('?')[1] || '')) {
+      res.writeHead(200, hdr);
+      return res.end('এই ফোনের বর্তমান chat data Drive এর সবচেয়ে নতুন backup দিয়ে বদলে যাবে (পুরনোটা .before-restore ফাইলে থাকবে)।\nচালাতে খুলুন: /restore-now?confirm=1');
+    }
+    return restoreFromDrive().then((r) => { tel.reloadDb(); mediaIndexLoad(); res.writeHead(200, hdr);
+      res.end('✅ Restore হয়েছে: backup ' + r.day + ', ' + r.users + ' জন user, ' + r.msgs + 'টি message। অ্যাপে আবার login করুন।'); })
+      .catch((e) => { res.writeHead(500, hdr); res.end('❌ ' + (e && e.message || e)); });
+  }
+
   if (pathname === '/backup-now' || pathname === '/backup-status') {
     if (!isLocalReq(req)) { res.writeHead(403); return res.end('only on the phone itself'); }
     if (pathname === '/backup-now' && req.method === 'POST' && !backupJob.running) { Object.assign(backupJob, { step: 'starting', ok: null, msg: '' }); setImmediate(runBackup); }
@@ -551,4 +610,8 @@ server.requestTimeout = 0;
 server.headersTimeout = 60000;
 server.timeout = 0;
 server.on('clientError', (e, sock) => { try { sock.destroy(); } catch (x) {} });
-server.listen(PORT, '0.0.0.0', () => console.log('Telephone chat running on port ' + PORT));
+(async () => {
+  if (DRIVE && localDbEmpty()) { try { await restoreFromDrive(); } catch (e) { console.log('Auto restore skipped: ' + e.message); } }
+  initTel();
+  server.listen(PORT, '0.0.0.0', () => console.log('Telephone chat running on port ' + PORT));
+})();

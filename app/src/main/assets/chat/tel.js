@@ -657,5 +657,16 @@ module.exports = function createTelephone(opt) {
   setInterval(pump, 10000).unref();
   setImmediate(pump);
 
-  return { handle, nameOfFile, driveIdOf, driveLeft, flushToDrive };
+  // used after a restore from Drive: swap the in-memory database for the file now on disk
+  function reloadDb() {
+    const nd = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    if (!nd || !nd.users || !Array.isArray(nd.msgs)) throw new Error('bad database file');
+    db = nd;
+    if (!db.groups) db.groups = {};
+    if (!db.stories) db.stories = [];
+    opt.reindex(db.msgs);
+    wake();
+  }
+
+  return { handle, nameOfFile, driveIdOf, driveLeft, flushToDrive, reloadDb };
 };
