@@ -205,6 +205,8 @@
   .send { box-shadow:0 2px 6px #0006; transition:transform .12s; } .send:active { transform:scale(.92); }
   .pillin { box-shadow:0 1px 3px #0004; }
   .chip { box-shadow:0 1px 1px #0003; }
+  .loc { display:inline-block; font-size:10.5px; line-height:15px; padding:0 6px; margin-right:5px; border-radius:8px; background:#ffffff14; white-space:nowrap; }
+  .loc.phone { color:var(--ok); } .loc.drive { color:#8ab4ff; } .loc.wait { color:var(--warn); }
 </style>
 </head>
 <body>
@@ -312,7 +314,7 @@ var REMOTE = /\.github\.io$/.test(location.hostname) || /[?&]remote\b/.test(loca
 var base = REMOTE ? null : location.origin;
 var me = lsGet('tel_num') || '', token = lsGet('tel_token') || '';
 var dev = lsGet('tel_dev'); if (!dev) { dev = Math.random().toString(36).slice(2, 12); lsSet('tel_dev', dev); }
-var S = { epoch: '', rev: 0, msgs: {}, users: {}, groups: {}, stories: [], typing: [], ice: [], maxFile: 25 * 1048576, skew: 0 };
+var S = { epoch: '', rev: 0, msgs: {}, users: {}, groups: {}, stories: [], typing: [], ice: [], maxFile: 25 * 1048576, drive: false, skew: 0 };
 var L = { pins: [], favs: [], archived: [], hidden: [], starred: [], storySeen: [], groupSeen: {}, cleared: {}, callsSeen: 0 };
 var screen = 'home', tab = 'chats', curPeer = '', query = '', filter = 0, showArchived = false, replyTo = null;
 var connected = false, sigAfter = 0, handledCalls = {}, drafts = {}, ack = {};
@@ -445,7 +447,7 @@ function apply(d) {
   S.epoch = d.epoch; S.rev = d.rev; S.users = {}; S.groups = {};
   d.users.forEach(function (u) { S.users[u.num] = u; });
   d.groups.forEach(function (g) { S.groups[g.id] = g; });
-  S.stories = d.stories; S.typing = d.typing; S.ice = d.ice; S.maxFile = d.maxFile;
+  S.stories = d.stories; S.typing = d.typing; S.ice = d.ice; S.maxFile = d.maxFile; S.drive = !!d.drive;
   d.signals.forEach(function (s) { if (s.seq > sigAfter) { sigAfter = s.seq; onSignal(s); } });
   if (changed) { if (screen === 'chat' && isGroup(curPeer) && !S.groups[curPeer]) goHome(); else refresh(); saveCache(); }
   if (changed) notifyNew(d);
@@ -565,7 +567,7 @@ function loggedOut() {
 function logout() {
   api('logout').catch(function () {}).then(function () {
     lsSet('tel_cache_' + me, null);
-    S = { epoch: '', rev: 0, msgs: {}, users: {}, groups: {}, stories: [], typing: [], ice: [], maxFile: S.maxFile, skew: 0 };
+    S = { epoch: '', rev: 0, msgs: {}, users: {}, groups: {}, stories: [], typing: [], ice: [], maxFile: S.maxFile, drive: S.drive, skew: 0 };
     loggedOut();
   });
 }
@@ -735,7 +737,7 @@ function renderPicker() {
 }
 function homeMenu() {
   var u = S.users[me] || {};
-  var d = dialog('Telephone', 'Your number: ' + me + (u.name ? '\nName: ' + u.name : ''));
+  var d = dialog('Telephone', 'Your number: ' + me + (u.name ? '\nName: ' + u.name : '') + '\n📱 Server (ফোন) · ☁ Google Drive · ⏳ Drive এ যাচ্ছে');
   d.btn('✉  New chat', 'ghost', openPicker);
   d.btn('👥  New group', 'ghost', newGroup);
   d.btn('⭐  Starred messages', 'ghost', starredMenu);
@@ -976,7 +978,7 @@ function bubble(m) {
     else b.appendChild(fileCard(fileUrl(f) + '?dl=1', f));
   }
   if (m.text && m.type !== 'call' && !m.del) b.appendChild(h('div', { class: 'txt' }, linkify(m.text)));
-  var meta = h('div', { class: 'meta' }, inSet(L.starred, m.id) ? '⭐ ' : null, h('span', { text: timeStr(m.ts) }));
+  var meta = h('div', { class: 'meta' }, inSet(L.starred, m.id) ? '⭐ ' : null, m.del ? null : whereTag(m.file, !!m.file), h('span', { text: timeStr(m.ts) }));
   if (mine) add(meta, m.waiting ? ' 🕓' : icon(wasDelivered(m) ? 'check2' : 'check', wasRead(m) ? 'read' : ''));
   b.appendChild(meta);
   var row = h('div', { class: 'mrow' + (mine ? ' mine' : '') }, b);
@@ -1007,6 +1009,13 @@ function playVideo(url) {
   v.onplaying = function () { err.hidden = true; };
   add(el, [ib('close', 'Close', l.close, 'x'), v, err, h('a', { class: 'dl', href: url + '?dl=1', target: '_blank', rel: 'noopener', text: '⬇ Save' })]);
   v.play().catch(function () { v.muted = true; v.play().catch(function () {}); });
+}
+/* where a piece of data lives: on the phone's server, on Google Drive, or on its way to Drive */
+var WHERE = { phone: ['📱', 'Server', 'ফোনের server এ আছে'], drive: ['☁', 'Drive', 'Google Drive এ আছে'], wait: ['⏳', 'Drive এ যাচ্ছে', 'এখন server এ আছে, Drive এ পাঠানো হচ্ছে'] };
+function whereOf(file) { return file && file.driveId ? 'drive' : file && file.stored && S.drive ? 'wait' : 'phone'; }
+function whereTag(file, withWord) {
+  var k = whereOf(file), w = WHERE[k];
+  return h('span', { class: 'loc ' + k, title: w[2], 'aria-label': w[2], text: w[0] + (withWord ? ' ' + w[1] : '') });
 }
 function fileCard(url, f) {
   return h('a', { class: 'fcard', href: url, target: '_blank', rel: 'noopener' }, h('span', { class: 'ic', text: '📄' }),
@@ -1190,7 +1199,7 @@ function viewStories(who) {
   function show() {
     var s = items[i]; clearInterval(timer);
     if (!inSet(L.storySeen, s.id)) { L.storySeen.push(s.id); L.storySeen = L.storySeen.slice(-500); saveLocal(); if (who !== me) api('story', { op: 'view', id: s.id }).catch(function () {}); }
-    whenEl.textContent = listTime(s.ts) + ', ' + timeStr(s.ts);
+    whenEl.textContent = listTime(s.ts) + ', ' + timeStr(s.ts) + ' · '; whenEl.appendChild(whereTag(s.file, true));
     el.style.background = s.type === 'text' ? s.bg : '#000';
     body.textContent = ''; cap.textContent = s.type === 'text' ? '' : s.text || '';
     var dur = 5000, vid = null;
@@ -1440,7 +1449,7 @@ function probe(url) {                                  // true only if the phone
   return fetch(u + '/tel/ping', { cache: 'no-store', signal: ctl.signal }).then(function (r) {
     clearTimeout(to);
     if (r.status === 404) return 'old';
-    return r.ok ? r.json().then(function (d) { if (d.maxFile) S.maxFile = d.maxFile; return !!d.tel; }) : false;
+    return r.ok ? r.json().then(function (d) { if (d.maxFile) S.maxFile = d.maxFile; S.drive = !!d.drive; return !!d.tel; }) : false;
   }).catch(function () { clearTimeout(to); return false; });
 }
 function check() {
