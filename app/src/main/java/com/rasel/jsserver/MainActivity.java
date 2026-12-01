@@ -172,7 +172,7 @@ public class MainActivity extends Activity {
         autoCb.setTextColor(FG);
         autoCb.setTextSize(14);
         autoCb.setChecked(prefs.getBoolean("autoUpdate", true));
-        autoCb.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean("autoUpdate", on).apply());
+        autoCb.setOnCheckedChangeListener((btn, on) -> prefs.edit().putBoolean("autoUpdate", on).apply());
         root.addView(autoCb, lp());
 
         LinearLayout r1 = hbox();
