@@ -871,7 +871,7 @@ function groupInfo(id) {
 }
 
 /* ============================== chat ============================== */
-var pending = null, pendingUrl = null, outbox = [], running = null, runT = null, nodes = {};
+var pending = [], pendingUrl = null, outbox = [], running = null, runT = null, nodes = {};
 function renderChat() {
   var p = curPeer, headName = h('div', { class: 't ell' }), headSub = h('div', { class: 's ell' }), headAv = h('div', { style: 'display:contents' });
   var head = h('div', { class: 'chead' }, ib('back', 'Back', back), headAv,
@@ -884,7 +884,7 @@ function renderChat() {
   var rText = h('span', { class: 'grow' }), rbar = h('div', { class: 'strip', hidden: true }, rText, ib('close', 'Cancel reply', function () { setReply(null); }));
   var pend = h('div', { class: 'strip', hidden: true });
   var input = h('textarea', { rows: 1, placeholder: 'Message', maxlength: 4000, 'aria-label': 'Message' });
-  var file = h('input', { type: 'file', hidden: true });
+  var file = h('input', { type: 'file', hidden: true, multiple: true });
   var send = h('button', { type: 'button', class: 'send' });
   var bar = h('div', { class: 'bar' }, h('div', { class: 'pillin' },
     ib('smile', 'Emoji', function () { input.focus(); }), input, ib('clip', 'Attach', attachMenu)), file, send);
@@ -897,7 +897,7 @@ function renderChat() {
   input.value = drafts[p] || '';
   function grow() { input.style.height = '44px'; input.style.height = Math.min(input.scrollHeight, 120) + 'px'; }
   function sendIcon() {
-    var has = !!(input.value.trim() || pending);
+    var has = !!(input.value.trim() || pending.length);
     send.textContent = ''; send.appendChild(icon(has ? 'send' : 'mic')); send.setAttribute('aria-label', has ? 'Send' : 'Record voice message');
   }
   input.oninput = function () {
@@ -907,26 +907,39 @@ function renderChat() {
   var touch = matchMedia('(pointer:coarse)').matches;      // phones: Enter makes a new line, like the app
   input.onkeydown = function (e) { if (e.key === 'Enter' && !e.shiftKey && !touch && !e.isComposing) { e.preventDefault(); doSend(); } };
   send.onmousedown = function (e) { e.preventDefault(); };
-  send.onclick = function () { if (input.value.trim() || pending) doSend(); else startRecording(); };
+  send.onclick = function () { if (input.value.trim() || pending.length) doSend(); else startRecording(); };
   function clearPending() {
-    pending = null; if (pendingUrl) URL.revokeObjectURL(pendingUrl); pendingUrl = null;
+    pending = []; if (pendingUrl) URL.revokeObjectURL(pendingUrl); pendingUrl = null;
     pend.hidden = true; pend.textContent = ''; file.value = ''; sendIcon();
   }
-  function setPending(f) {
-    if (!f) return;
-    if (f.size > S.maxFile) return toast('ফাইল খুব বড়। সর্বোচ্চ ' + Math.round(S.maxFile / 1048576) + ' MB।');
-    if (!f.size) return toast('ফাইলটি খালি।');
-    clearPending(); pending = f;
-    if (f.type.indexOf('image/') === 0) { pendingUrl = URL.createObjectURL(f); pend.appendChild(h('img', { src: pendingUrl, alt: '' })); }
-    else pend.appendChild(h('span', { text: '📄' }));
-    add(pend, [h('span', { class: 'grow ell', text: (f.name || 'file') + ' (' + fmtSize(f.size) + ')' }), ib('close', 'Remove file', clearPending)]);
+  function addPending(list) {                       // one or many files at once
+    var arr = Array.prototype.slice.call(list || []), big = 0;
+    arr.forEach(function (f) {
+      if (!f.size) return toast('ফাইলটি খালি: ' + (f.name || ''));
+      if (f.size > S.maxFile) { big++; return; }
+      if (pending.length >= 20) return;
+      pending.push(f);
+    });
+    if (big) toast(big + 'টি ফাইল খুব বড়, বাদ দেওয়া হয়েছে। সর্বোচ্চ ' + Math.round(S.maxFile / 1048576) + ' MB।');
+    if (arr.length + pending.length > 20 && pending.length >= 20) toast('একবারে সর্বোচ্চ ২০টি ফাইল।');
+    showPending();
+  }
+  function showPending() {
+    if (pendingUrl) URL.revokeObjectURL(pendingUrl); pendingUrl = null;
+    pend.textContent = '';
+    if (!pending.length) { pend.hidden = true; return sendIcon(); }
+    var one = pending.length === 1 ? pending[0] : null, sum = 0;
+    pending.forEach(function (f) { sum += f.size; });
+    if (one && one.type.indexOf('image/') === 0) { pendingUrl = URL.createObjectURL(one); pend.appendChild(h('img', { src: pendingUrl, alt: '' })); }
+    else pend.appendChild(h('span', { text: one ? '📄' : '🗂' }));
+    add(pend, [h('span', { class: 'grow ell', text: one ? (one.name || 'file') + ' (' + fmtSize(one.size) + ')' : pending.length + 'টি ফাইল (' + fmtSize(sum) + ')' }), ib('close', 'Remove files', clearPending)]);
     pend.hidden = false; sendIcon();
   }
   clearPending();
-  file.onchange = function () { setPending(file.files[0]); };
-  input.onpaste = function (e) { var f = e.clipboardData && e.clipboardData.files; if (f && f.length) { e.preventDefault(); setPending(f[0]); } };
+  file.onchange = function () { addPending(file.files); };
+  input.onpaste = function (e) { var f = e.clipboardData && e.clipboardData.files; if (f && f.length) { e.preventDefault(); addPending(f); } };
   msgs.ondragover = function (e) { e.preventDefault(); };
-  msgs.ondrop = function (e) { e.preventDefault(); setPending(e.dataTransfer.files[0]); };
+  msgs.ondrop = function (e) { e.preventDefault(); addPending(e.dataTransfer.files); };
   function attachMenu() {
     var d = dialog('Share', 'Photos, videos, audio or any file (up to ' + Math.round(S.maxFile / 1048576) + ' MB).');
     [['🖼  Photo', 'image/*'], ['🎬  Video', 'video/*'], ['🎵  Audio', 'audio/*'], ['📎  Document', '']].forEach(function (x) {
@@ -937,9 +950,9 @@ function renderChat() {
   function doSend() {
     if (!me || !token) return;
     var text = input.value.trim(), r = replyFields();
-    if (pending) {
-      var f = pending; queueFile(f, { to: p, caption: text, fname: f.name || 'file', rt: r.rt, rn: r.rn });
-      clearPending();
+    if (pending.length) {
+      var list = pending.slice(); clearPending();
+      list.forEach(function (f, i) { queueFile(f, { to: p, caption: i ? '' : text, fname: f.name || 'file', rt: i ? '' : r.rt, rn: i ? '' : r.rn }); });
     } else {
       if (!text) return;
       queueText({ to: p, text: text, rt: r.rt, rn: r.rn });
@@ -1325,6 +1338,7 @@ function runOutbox() {
   if (!it) return updStrip();
   running = it; it.prog = 0; sendNow(it); updStrip();
 }
+var CHUNK = 2 * 1024 * 1024;     // each piece is its own small request: a stall or a lost link repeats only that piece
 function sendNow(it) {
   var rec = it.rec, done = false;
   function end(code, d) { if (done) return; done = true; finish(it, code, d); }
@@ -1334,18 +1348,52 @@ function sendNow(it) {
   }
   var p = rec.params;
   var q = Object.keys(p).filter(function (k) { return p[k] != null && p[k] !== ''; }).map(function (k) { return k + '=' + encodeURIComponent(p[k]); }).concat('cid=' + encodeURIComponent(it.cid)).join('&');
-  var x = new XMLHttpRequest(), last = Date.now(), dog;
-  x.open('POST', base + '/tel/upload?' + q);
-  x.setRequestHeader('Content-Type', 'application/octet-stream');
-  x.setRequestHeader('Authorization', 'Bearer ' + token);
-  x.upload.onprogress = function (e) {
-    last = Date.now();
-    if (e.lengthComputable) { it.prog = Math.min(99, Math.round(e.loaded / e.total * 100)) || 0; if (it.pel) it.pel.textContent = progText(it) + ' '; if (it.vel) it.vel.textContent = it.prog + '%'; updStrip(); }
-  };
-  x.onload = function () { clearInterval(dog); end(x.status); };
-  x.onerror = x.onabort = function () { clearInterval(dog); end(0); };
-  dog = setInterval(function () { if (Date.now() - last > 60000) { try { x.abort(); } catch (e) {} } }, 5000);   // stalled link: try again
-  try { x.send(rec.blob); } catch (e) { clearInterval(dog); end(0); }
+  var blob = rec.blob, total = blob.size, off = 0, bad = 0;
+  function auth(x) { x.setRequestHeader('Authorization', 'Bearer ' + token); }
+  function shown(n) { it.prog = Math.min(99, Math.round(n / total * 100)) || 0; if (it.pel) it.pel.textContent = progText(it) + ' '; updStrip(); }
+  function ask(wait) {                     // how far did the phone get? continue from there (also after a reload)
+    setTimeout(function () {
+      if (done) return;
+      var x = new XMLHttpRequest();
+      x.open('GET', base + '/tel/upload-status?cid=' + encodeURIComponent(it.cid)); auth(x); x.timeout = 15000;
+      x.onload = function () {
+        if (x.status === 401) return end(401);
+        var d = null; try { d = JSON.parse(x.responseText); } catch (e) {}
+        if (x.status !== 200 || !d) return again();
+        if (d.done) return end(200, d);
+        off = Math.min(+d.size || 0, total); shown(off); next();
+      };
+      x.onerror = x.ontimeout = function () { again(); };
+      x.send();
+    }, wait);
+  }
+  function again() {
+    if (done) return;
+    if (++bad > 8) return end(0);          // not now: the outbox tries again later and resumes from the saved offset
+    ask(Math.min(500 * bad, 6000));
+  }
+  function next() {
+    if (done) return;
+    var stop = Math.min(off + CHUNK, total), x = new XMLHttpRequest(), last = Date.now(), dog;
+    x.open('POST', base + '/tel/upload?' + q + '&off=' + off + '&total=' + total);
+    x.setRequestHeader('Content-Type', 'application/octet-stream'); auth(x);
+    x.upload.onprogress = function (e) { last = Date.now(); shown(off + e.loaded); };
+    x.onload = function () {
+      clearInterval(dog);
+      var d = {}; try { d = JSON.parse(x.responseText) || {}; } catch (e) {}
+      if (x.status === 200) {
+        if (stop >= total || d.id || d.done) return end(200, d);
+        bad = 0; off = +d.size || stop; shown(off); return next();
+      }
+      if (x.status === 409) { bad = 0; off = Math.min(+d.size || 0, total); return next(); }   // the phone is at another point: go on from there
+      if (x.status === 429 || x.status >= 500) return again();
+      end(x.status);                       // 400 / 401 / 403 / 404 / 413: finish() decides
+    };
+    x.onerror = x.onabort = function () { clearInterval(dog); again(); };
+    dog = setInterval(function () { if (Date.now() - last > 45000) { try { x.abort(); } catch (e) {} } }, 5000);   // a stalled piece is repeated, never the whole file
+    try { x.send(blob.slice(off, stop)); } catch (e) { clearInterval(dog); again(); }
+  }
+  ask(0);
 }
 function finish(it, code, d) {
   var isFile = it.rec.q === 'file';
@@ -1355,7 +1403,7 @@ function finish(it, code, d) {
     it.q = null; idbDel(it.cid);
     if (it.rec.params && it.rec.params.story) { dropOutbox(it); toast('Status posted'); }
     kick(); refresh(); updStrip();
-    runT = setTimeout(runOutbox, isFile ? 900 : 0);      // the server accepts one upload per ~0.8 s
+    runT = setTimeout(runOutbox, isFile ? 150 : 0);
     return;
   }
   if (code === 401) { updStrip(); return; }                  // logged out: the item stays saved for the next login
@@ -1729,6 +1777,7 @@ function probe(url) {                                  // true only if the phone
 }
 function check() {
   if (probing || waitingAfter !== null) return;
+  if (running && base) return;                         // an upload is using the line: it proves the phone is there
   if (!srv.url) return goOffline();
   probing = true;
   var url = srv.url;

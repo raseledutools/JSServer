@@ -297,14 +297,17 @@ module.exports = function createTelephone(opt) {
       const old = db.msgs.find((x) => x.cid === cid && x.from === me);
       if (old) { req.resume(); return json(res, 200, { ok: true, id: old.id }); }
     }
+    const chunked = q.get('total') != null;          // new clients send the file in small resumable pieces
     const now = Date.now();
-    if (now - (lastUpload.get(me) || 0) < 800) { res.writeHead(429, { Connection: 'close' }); return res.end(); }
-    lastUpload.set(me, now);
+    if (!chunked) {
+      if (now - (lastUpload.get(me) || 0) < 800) { res.writeHead(429, { Connection: 'close' }); return res.end(); }
+      lastUpload.set(me, now);
+    }
     const story = q.get('story') === '1';
     const to = story ? '' : target(me, q.get('to'));
     if (!story && !to) { res.writeHead(400, { Connection: 'close' }); return res.end(); }
     const fname = String(q.get('fname') || 'file').replace(/[\\/\x00-\x1f]/g, '_').trim().slice(0, 100) || 'file';
-    opt.receive(req, res, fname, (file) => {
+    const onFile = (file) => {
       let type = file.image ? 'image' : opt.kindOf(file);
       if (q.get('kind') === 'audio' && !file.image) type = 'audio';      // voice notes are .webm / .mp4
       delete file.image;
@@ -322,8 +325,74 @@ module.exports = function createTelephone(opt) {
       addMsg(m);
       json(res, 200, { ok: true, id: m.id });
       setImmediate(pump);
+    };
+    if (chunked) return chunk(req, res, me, q, cid, fname, onFile);
+    opt.receive(req, res, fname, onFile);
+  }
+
+  // ---- resumable upload: the file arrives in pieces (POST ...&off=N&total=T), each piece is a small request,
+  // so a stalled or dropped connection only repeats one piece. GET /tel/upload-status?cid= tells where to continue.
+  const CHUNK_MAX = 8 * 1024 * 1024;
+  const finished = new Map();                      // me:cid -> time; a lost final answer can be repeated
+  const partPath = (me, cid) => path.join(UPLOAD_DIR, 'up_' + sha(me + ':' + cid).slice(0, 24) + '.chunks');
+  const partSize = (p) => { try { return fs.statSync(p).size; } catch (e) { return 0; } };
+  const countParts = () => { try { return fs.readdirSync(UPLOAD_DIR).filter((f) => /^up_[a-f0-9]{24}\.chunks$/.test(f)).length; } catch (e) { return 0; } };
+
+  function uploadStatus(res, me, cid) {
+    const key = me + ':' + cid;
+    if (finished.has(key) || db.msgs.some((x) => x.cid === cid && x.from === me)) return json(res, 200, { done: true });
+    json(res, 200, { size: partSize(partPath(me, cid)) });
+  }
+
+  function chunk(req, res, me, q, cid, fname, onFile) {
+    const bad = (code, msg) => { req.resume(); fail(res, code, msg); };
+    if (!/^[A-Za-z0-9_-]{6,40}$/.test(cid || '')) return bad(400, 'cid');
+    const total = parseInt(q.get('total'), 10), off = parseInt(q.get('off'), 10);
+    if (!(total > 0) || total > opt.maxFile || !(off >= 0) || off > total) return bad(400, 'range');
+    const key = me + ':' + cid;
+    if (finished.has(key)) { req.resume(); return json(res, 200, { ok: true, done: true }); }
+    const part = partPath(me, cid), cur = partSize(part);
+    if (off !== cur) { req.resume(); return json(res, 409, { size: cur }); }      // not where the server is: continue from there
+    if (!cur && countParts() >= 30) return bad(429, 'busy');
+
+    const pieces = []; let got = 0, dead = false;
+    req.on('data', (c) => {
+      if (dead) return;
+      got += c.length;
+      if (got > CHUNK_MAX || off + got > total) { dead = true; fail(res, 413, 'piece'); req.destroy(); return; }
+      pieces.push(c);
+    });
+    req.on('aborted', () => { dead = true; });
+    req.on('error', () => { dead = true; });
+    req.on('end', () => {
+      if (dead) return;
+      if (!got) return fail(res, 400, 'empty');
+      fs.appendFile(part, Buffer.concat(pieces), (err) => {
+        if (err) { try { fs.truncateSync(part, cur); } catch (e) {} return fail(res, 500, 'disk'); }
+        const size = cur + got;
+        if (size < total) return json(res, 200, { size });
+        finished.set(key, Date.now());
+        res.on('finish', () => { if (res.statusCode !== 200) finished.delete(key); });
+        opt.finish(part, fname, total, (file) => {
+          if (!file) { finished.delete(key); return fail(res, 500, 'store'); }
+          try { onFile(file); }
+          catch (e) { console.log('upload callback: ' + (e && e.stack || e)); finished.delete(key); fail(res, 500, 'store'); }
+        });
+      });
     });
   }
+
+  // forget stale half-finished uploads (24 h) and old "finished" marks (15 min)
+  setInterval(() => {
+    const now = Date.now();
+    for (const [k, t] of finished) if (now - t > 900000) finished.delete(k);
+    try {
+      fs.readdirSync(UPLOAD_DIR).filter((f) => /^up_[a-f0-9]{24}\.chunks$/.test(f)).forEach((f) => {
+        const p = path.join(UPLOAD_DIR, f);
+        try { if (now - fs.statSync(p).mtimeMs > 86400000) fs.unlinkSync(p); } catch (e) {}
+      });
+    } catch (e) {}
+  }, 600000).unref();
 
   function reply(m, d) {
     const rt = clean(d.rt, 120);
@@ -509,6 +578,7 @@ module.exports = function createTelephone(opt) {
       res.on('close', () => { waiters.delete(w); clearTimeout(w.timer); });
       return true;
     }
+    if (req.method === 'GET' && op === 'upload-status') { uploadStatus(res, me, clean(u.searchParams.get('cid'), 40)); return true; }
     if (req.method === 'POST' && op === 'upload') { upload(req, res, me, u.searchParams); return true; }
     if (req.method === 'POST' && has(actions, op)) { readJson(req, res, (d) => actions[op](me, d, res, req)); return true; }
     fail(res, 404, 'not found');

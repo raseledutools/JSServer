@@ -299,13 +299,32 @@ function receive(req, res, origName, done) {
   });
 }
 
+// A file that was assembled on disk from chunks: sniff, rename, hand { stored, name, size, image } to done(null | file).
+function finishStored(tmp, origName, size, done) {
+  let head = Buffer.alloc(16), n = 0;
+  try { const fd = fs.openSync(tmp, 'r'); n = fs.readSync(fd, head, 0, 16, 0); fs.closeSync(fd); }
+  catch (e) { done(null); return; }
+  head = head.slice(0, n);
+  let ext = sniffImage(head);
+  const isImage = !!ext;
+  if (!ext) {
+    ext = (path.extname(origName).slice(1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)) || 'bin';
+    if (IMG_TYPES[ext]) ext = 'bin';
+  }
+  const stored = crypto.randomBytes(8).toString('hex') + '.' + ext;
+  fs.rename(tmp, path.join(UPLOAD_DIR, stored), (err) => {
+    if (err) return done(null);
+    done({ stored, name: origName, size, image: isImage });
+  });
+}
+
 // optional TURN relay for calls: turn.json = [{ "urls": [...], "username": "...", "credential": "..." }]
 const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
 try { const t = JSON.parse(fs.readFileSync(path.join(__dirname, 'turn.json'), 'utf8')); if (Array.isArray(t)) ICE.push(...t); } catch (e) {}
 
 const tel = require('./tel')({
   dir: __dirname, uploadDir: UPLOAD_DIR, maxFile: MAX_FILE,
-  clientIp, receive, removeFile, kindOf, index: indexMessage, reindex, unindex,
+  clientIp, receive, finish: finishStored, removeFile, kindOf, index: indexMessage, reindex, unindex,
   hasFile: (stored) => fs.existsSync(path.join(UPLOAD_DIR, stored)),
   drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive } : null,
   ice: () => ICE
