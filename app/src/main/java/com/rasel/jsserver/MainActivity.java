@@ -49,6 +49,12 @@ public class MainActivity extends Activity {
     private TextView status;
     private EditText portEdit;
     private CheckBox tunnelCb;
+    private CheckBox autoCb;
+    private Button updBtn;
+    private Updater.Release latest;
+    private boolean latestNewer = false;
+    private boolean pendingUpdateTap = false;
+    private long lastUpdateCheck = 0;
     private LinearLayout listBox;
     private final Handler h = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -59,6 +65,7 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             refresh();
+            updateBtnText();
             h.postDelayed(this, 2000);
         }
     };
@@ -81,6 +88,7 @@ public class MainActivity extends Activity {
 
         root.addView(text("JS Server", 26, FG, true));
         root.addView(text("ফোনেই .js সার্ভার চালান, Termux ছাড়া", 13, MUTED, false));
+        root.addView(text("সংস্করণ " + Updater.installedName(this), 12, MUTED, false));
 
         status = text("", 15, FG, false);
         status.setPadding(dp(14), dp(14), dp(14), dp(14));
@@ -89,6 +97,12 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams sp = lp();
         sp.topMargin = dp(16);
         root.addView(status, sp);
+
+        updBtn = btn("", ACCENT, BG, v -> startUpdate());
+        updBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams ubp = lp();
+        ubp.topMargin = dp(8);
+        root.addView(updBtn, ubp);
 
         LinearLayout portRow = hbox();
         portRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -153,6 +167,14 @@ public class MainActivity extends Activity {
             else startService(ri);
         }
 
+        autoCb = new CheckBox(this);
+        autoCb.setText("Wi-Fi তে অটো আপডেট");
+        autoCb.setTextColor(FG);
+        autoCb.setTextSize(14);
+        autoCb.setChecked(prefs.getBoolean("autoUpdate", true));
+        autoCb.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean("autoUpdate", on).apply());
+        root.addView(autoCb, lp());
+
         LinearLayout r1 = hbox();
         r1.addView(btn("＋ .js / .zip যোগ করুন", ACCENT, BG, v -> pick()), weight());
         r1.addView(btn("বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), weight());
@@ -168,6 +190,7 @@ public class MainActivity extends Activity {
 
         LinearLayout r3 = hbox();
         r3.addView(btn("লিংক শেয়ার করুন", CARD, FG, v -> shareLink()), weight());
+        r3.addView(btn("আপডেট খুঁজুন", CARD, FG, v -> checkUpdate(true)), weight());
         root.addView(r3, lp());
 
         TextView t = text("আপনার সার্ভারগুলো", 14, MUTED, true);
@@ -180,8 +203,26 @@ public class MainActivity extends Activity {
 
         setContentView(sv);
 
+        UpdateReceiver.schedule(this); // keep the background update check alive
+        handleIntent(getIntent());
+
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
+    private void handleIntent(Intent in) {
+        if (in != null && in.getBooleanExtra("update", false)) {
+            in.removeExtra("update");
+            pendingUpdateTap = true;
+            checkUpdate(false);
         }
     }
 
@@ -189,6 +230,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         h.post(poll);
+        if (System.currentTimeMillis() - lastUpdateCheck > 120000) checkUpdate(false);
     }
 
     @Override
@@ -339,6 +381,54 @@ public class MainActivity extends Activity {
         i.setType("text/plain");
         i.putExtra(Intent.EXTRA_TEXT, link);
         startActivity(Intent.createChooser(i, "লিংক শেয়ার করুন"));
+    }
+
+    // ------------------------------------------------------------ update
+
+    private void checkUpdate(final boolean manual) {
+        lastUpdateCheck = System.currentTimeMillis();
+        Updater.check(this, (r, newer, err) -> {
+            if (err != null) {
+                if (manual) toast("আপডেট চেক ব্যর্থ: " + err);
+                return;
+            }
+            latest = r;
+            latestNewer = newer;
+            updateBtnText();
+            if (!newer && manual) toast("সর্বশেষ সংস্করণ চলছে (" + Updater.installedName(this) + ")");
+            if (newer && pendingUpdateTap) {
+                pendingUpdateTap = false;
+                startUpdate();
+            }
+        });
+    }
+
+    private void updateBtnText() {
+        if (updBtn == null) return;
+        if (latest == null || !latestNewer) {
+            updBtn.setVisibility(View.GONE);
+            return;
+        }
+        int pct = Updater.downloadPercent(this);
+        updBtn.setText(pct >= 0
+                ? "ডাউনলোড হচ্ছে " + pct + "%…"
+                : "⬆ নতুন সংস্করণ " + latest.name() + " — আপডেট করুন");
+        updBtn.setVisibility(View.VISIBLE);
+    }
+
+    private void startUpdate() {
+        if (latest == null || !latestNewer) return;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+            } catch (Exception ignored) {
+            }
+            toast("এই অ্যাপকে অনুমতি দিয়ে ফিরে এসে আবার \"আপডেট করুন\" চাপুন");
+            return;
+        }
+        Updater.startDownload(this, latest, true);
+        toast("আপডেট ডাউনলোড শুরু হয়েছে");
+        updateBtnText();
     }
 
     // ------------------------------------------------------------ state

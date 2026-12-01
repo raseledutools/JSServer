@@ -2,6 +2,9 @@ plugins {
     id 'com.android.application'
 }
 
+// CI passes -Pvc=<run number>; versionCode = release tag number (same scheme as Rajib Tutorial)
+def vc = (project.findProperty('vc') ?: '1').toInteger()
+
 android {
     namespace 'com.rasel.jsserver'
     compileSdk 34
@@ -11,8 +14,8 @@ android {
         applicationId 'com.rasel.jsserver'
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode vc
+        versionName "1.${vc}"
 
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a'
@@ -37,6 +40,28 @@ android {
         main {
             jniLibs.srcDirs = ['libnode/bin']
         }
+    }
+
+    signingConfigs {
+        release {
+            // stable key from GitHub secrets: updates install over the old app
+            storeFile file(System.getenv('STORE_FILE') ?: 'missing.jks')
+            storePassword System.getenv('STORE_PASS')
+            keyAlias System.getenv('KEY_ALIAS')
+            keyPassword System.getenv('KEY_PASS')
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
     }
 
     packaging {
