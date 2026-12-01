@@ -1477,7 +1477,7 @@ function sendNow(it) {
   /* Videos and files go from this device straight to Google Drive (the phone only hands out the upload link and
      records the message). If Drive can't be reached this way, the old path through the phone is used. */
   function direct() {
-    var D = 8 * 1024 * 1024, DMIN = 2 * 1024 * 1024, DMAX = 32 * 1024 * 1024, goff = 0, fails = 0, url = '', fresh = false, ok1 = false;   // pieces are a multiple of 256 KB, as Drive wants; the size adapts to the connection speed (fewer round trips = faster)
+    var D = 8 * 1024 * 1024, DMIN = 2 * 1024 * 1024, DMAX = 64 * 1024 * 1024, goff = 0, fails = 0, url = '', fresh = false, ok1 = false;   // pieces are a multiple of 256 KB, as Drive wants; the size adapts to the connection speed (fewer round trips = faster)
     function initBody(f) {
       return { cid: it.cid, fname: p.fname, size: total, to: p.to, kind: p.kind, dur: p.dur, rt: p.rt, rn: p.rn,
         caption: p.caption, origin: location.origin, fresh: !!f };
@@ -1494,7 +1494,7 @@ function sendNow(it) {
       api('drive-init', initBody(fresh)).then(function (d) {
         if (d.done) return end(200, d);
         if (!d.url) throw new Error('no url');
-        url = d.url; fresh = false; goff = 0; status();
+        url = d.url; fresh = false; goff = 0; if (d.isNew) put(); else status();   // new session starts at 0: one round trip less
       }).catch(function (e) {
         var st = e && e.status;
         if (st === 401) return end(401);
@@ -1527,7 +1527,7 @@ function sendNow(it) {
         clearInterval(dog);
         if (x.status === 308) {
           ok1 = true; fails = 0;
-          var dt = Date.now() - t0; if (dt < 6000 && D < DMAX) D = Math.min(D * 2, DMAX); else if (dt > 20000 && D > DMIN) D = Math.max(D >> 1, DMIN);   // quick piece: bigger next time
+          var dt = Date.now() - t0; if (dt < 6000 && D < DMAX) D = Math.min(D * 2, DMAX); else if (dt > 25000 && D > DMIN) D = Math.max(D >> 1, DMIN);   // quick piece: bigger next time
           var n = rangeEnd(x, stop); if (n >= total) return fail();
           goff = n; shown(goff); return put();
         }

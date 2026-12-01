@@ -113,7 +113,7 @@ final class LocalMedia {
         });
     }
 
-    private HttpURLConnection open(String url) throws IOException {
+    private HttpURLConnection conn(String url) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(20000); c.setReadTimeout(30000); c.setInstanceFollowRedirects(true);
         c.setRequestProperty("User-Agent", UA);
@@ -124,7 +124,7 @@ final class LocalMedia {
     private long probe(String url) {
         HttpURLConnection c = null;
         try {
-            c = open(url); c.setRequestProperty("Range", "bytes=0-0");
+            c = conn(url); c.setRequestProperty("Range", "bytes=0-0");
             if (c.getResponseCode() != 206) return -1;
             String ct = c.getContentType();
             if (ct != null && ct.toLowerCase(Locale.ROOT).startsWith("text/html")) return -1;
@@ -143,7 +143,7 @@ final class LocalMedia {
         while (pos <= to) {
             HttpURLConnection c = null;
             try {
-                c = open(url); c.setRequestProperty("Range", "bytes=" + pos + "-" + to);
+                c = conn(url); c.setRequestProperty("Range", "bytes=" + pos + "-" + to);
                 if (c.getResponseCode() != 206) throw new IOException("range " + c.getResponseCode());
                 try (InputStream in = c.getInputStream()) {
                     int n;
@@ -174,7 +174,7 @@ final class LocalMedia {
                 total = probe(url);
                 if (total < 2 * PIECE) return false;                 // no ranges / small file: the one-stream way
             } else {
-                c = open(url);
+                c = conn(url);
                 if (c.getResponseCode() != 200) throw new IOException("http " + c.getResponseCode());
                 String ct = c.getContentType();
                 if (ct != null && ct.toLowerCase(Locale.ROOT).startsWith("text/html")) throw new IOException("drive page");

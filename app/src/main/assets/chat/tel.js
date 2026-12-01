@@ -417,7 +417,7 @@ module.exports = function createTelephone(opt) {
     opt.drive.session(fname, size, origin).then((url) => {
       directs.set(key, { to, fname, size, kind: clean(d.kind, 10), dur: parseInt(d.dur, 10) || 0, rt: d.rt, rn: d.rn,
         caption: clean(d.caption, 1000), url, ts: Date.now() });
-      json(res, 200, { url });
+      json(res, 200, { url, isNew: true });       // brand-new session: the client can start sending at once (no status question)
     }).catch((e) => { console.log('drive-init: ' + e.message); fail(res, 502, 'drive'); });
   }
   function driveDone(req, res, me, d) {
