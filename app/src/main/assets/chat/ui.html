@@ -181,6 +181,30 @@
   .callui video.local { position:absolute; right:12px; top:calc(env(safe-area-inset-top) + 12px); width:100px; height:140px; object-fit:cover; border-radius:14px; background:#222; z-index:2; }
   .callui.video .k, .callui.video h2, .callui.video .st { position:relative; z-index:1; text-shadow:0 1px 4px #000; align-self:flex-start; }
   .callui.video h2 { font-size:20px; } .callui.video .av { visibility:hidden; }
+  /* ---- polish: bubbles, photos, video card, full-screen player ---- */
+  #msgs { overscroll-behavior:contain; scrollbar-width:thin; padding:10px 10px 6px; }
+  .mrow { padding:1.5px 0; }
+  .msg { max-width:84%; padding:7px 10px 5px; border-radius:4px 14px 14px 14px; box-shadow:0 1px 1.5px #0005; line-height:1.38; }
+  .mine .msg { border-radius:14px 4px 14px 14px; }
+  .msg img.pic { width:260px; aspect-ratio:4/3; border-radius:10px; transition:filter .15s; }
+  .msg img.pic:active { filter:brightness(.85); }
+  .vcard { position:relative; display:block; width:260px; max-width:100%; aspect-ratio:16/10; margin:2px 0; border-radius:10px; overflow:hidden; background:#000; cursor:pointer; }
+  .msg .vcard video { display:block; width:100%; height:100%; margin:0; border-radius:0; object-fit:cover; pointer-events:none; }
+  .vcard .pl { position:absolute; left:50%; top:50%; width:56px; height:56px; margin:-28px 0 0 -28px; border-radius:50%; background:#000b; border:2px solid #fff9; color:#fff; font-size:22px; padding-left:4px; display:flex; align-items:center; justify-content:center; transition:transform .15s; }
+  .vcard:active .pl { transform:scale(.9); }
+  .vcard .dur { position:absolute; left:8px; bottom:7px; font-size:11.5px; line-height:1; padding:4px 8px; border-radius:11px; background:#000b; color:#fff; }
+  .vcard:after { content:""; position:absolute; inset:auto 0 0 0; height:44%; background:linear-gradient(transparent,#0007); pointer-events:none; }
+  .vcard .dur, .vcard .pl { z-index:1; }
+  .msg iframe { width:260px; border-radius:10px; }
+  .vfull { background:#000; }
+  .vfull .vbig { margin:auto; width:100%; max-height:100%; background:#000; outline:0; }
+  .vfull .dl { top:calc(env(safe-area-inset-top) + 8px); left:8px; right:auto; bottom:auto; }
+  .vfull .verr { position:absolute; left:16px; right:16px; top:50%; transform:translateY(-50%); text-align:center; color:#fff; background:#000b; padding:14px; border-radius:12px; font-size:14px; pointer-events:none; }
+  .audio .ln { width:140px; height:4px; }
+  .audio button { background:#ffffff14; }
+  .send { box-shadow:0 2px 6px #0006; transition:transform .12s; } .send:active { transform:scale(.92); }
+  .pillin { box-shadow:0 1px 3px #0004; }
+  .chip { box-shadow:0 1px 1px #0003; }
 </style>
 </head>
 <body>
@@ -943,12 +967,12 @@ function bubble(m) {
   if (m.del) b.appendChild(h('div', { class: 'gone', text: '🚫 This message was deleted' }));
   else if (m.type === 'call') b.appendChild(callRow(m, mine));
   else if (f && f.driveId && !f.stored) {                      // on Drive: play / download from there
-    if (m.type === 'video' || m.type === 'audio') b.appendChild(h('iframe', { src: driveUrl(f) + '/preview', allow: 'autoplay; fullscreen', allowfullscreen: true, style: 'height:' + (m.type === 'audio' ? 90 : 150) + 'px' }));
+    if (m.type === 'video' || m.type === 'audio') b.appendChild(h('iframe', { src: driveUrl(f) + '/preview', allow: 'autoplay; fullscreen', allowfullscreen: true, style: 'height:' + (m.type === 'audio' ? 90 : 162) + 'px' }));
     b.appendChild(fileCard(driveUrl(f) + '/view', f));
   } else if (f) {
     if (m.type === 'image') b.appendChild(h('img', { class: 'pic', loading: 'lazy', alt: f.name, src: fileUrl(f), onclick: function () { showImage(fileUrl(f)); } }));
     else if (m.type === 'audio') b.appendChild(audioRow(m));
-    else if (m.type === 'video') b.appendChild(h('video', { src: fileUrl(f), controls: true, preload: 'metadata', playsinline: true }));
+    else if (m.type === 'video') b.appendChild(videoCard(fileUrl(f), f));
     else b.appendChild(fileCard(fileUrl(f) + '?dl=1', f));
   }
   if (m.text && m.type !== 'call' && !m.del) b.appendChild(h('div', { class: 'txt' }, linkify(m.text)));
@@ -964,6 +988,25 @@ function bubble(m) {
   longPress(b, null, function () { msgMenu(m); });
   b.addEventListener('dblclick', function () { msgMenu(m); });
   return row;
+}
+function videoCard(url, f) {
+  var v = h('video', { src: url + '#t=0.1', preload: 'metadata', muted: true, playsinline: true });
+  var dur = h('span', { class: 'dur', text: fmtSize(f.size) });
+  v.addEventListener('loadedmetadata', function () { if (isFinite(v.duration) && v.duration > 0) dur.textContent = '▶ ' + mmss(v.duration) + ' · ' + fmtSize(f.size); });
+  var open = function () { playVideo(url); };
+  return h('div', { class: 'vcard', role: 'button', tabindex: 0, 'aria-label': 'Play video', onclick: open,
+    onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } } },
+    v, h('div', { class: 'pl', text: '▶' }), dur);
+}
+/* full-screen player: starts by itself, shows a clear message if the phone cannot play the file */
+function playVideo(url) {
+  var el = h('div', { class: 'full vfull' }), l = layer(el);
+  var v = h('video', { class: 'vbig', src: url, controls: true, autoplay: true, playsinline: true });
+  var err = h('div', { class: 'verr', hidden: true, text: 'ভিডিওটি এখানে চালানো যাচ্ছে না। উপরের ⬇ Save দিয়ে নামিয়ে দেখুন।' });
+  v.onerror = function () { err.hidden = false; };
+  v.onplaying = function () { err.hidden = true; };
+  add(el, [ib('close', 'Close', l.close, 'x'), v, err, h('a', { class: 'dl', href: url + '?dl=1', target: '_blank', rel: 'noopener', text: '⬇ Save' })]);
+  v.play().catch(function () { v.muted = true; v.play().catch(function () {}); });
 }
 function fileCard(url, f) {
   return h('a', { class: 'fcard', href: url, target: '_blank', rel: 'noopener' }, h('span', { class: 'ic', text: '📄' }),
