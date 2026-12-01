@@ -17,9 +17,9 @@ const https = require('https');
 let DRIVE_CFG = null;
 try {
   const c = JSON.parse(fs.readFileSync(path.join(__dirname, 'drive.json'), 'utf8'));
-  if (c.client_id && c.client_secret && c.refresh_token) DRIVE_CFG = c;
+  if (c.client_id && c.client_secret) DRIVE_CFG = c;
 } catch (e) {}
-const DRIVE = !!DRIVE_CFG;
+const DRIVE = !!(DRIVE_CFG && DRIVE_CFG.refresh_token);
 const MAX_FILE = (DRIVE ? 300 : 25) * 1024 * 1024; // per file
 
 function gReq(opts, body) {
@@ -86,6 +86,41 @@ async function uploadToDrive(filePath, name, size) {
   return id;
 }
 if (DRIVE) console.log('Google Drive storage ON');
+
+// One-time Google login, done on the phone itself: open http://localhost:PORT/drive-setup
+// in the phone's browser. Google redirects back to http://localhost:5050 which only the
+// phone can reach, so nobody else can finish (or hijack) the login.
+let setupSrv = null, setupState = '';
+function startDriveSetup() {
+  if (setupSrv) { try { setupSrv.close(); } catch (e) {} }
+  setupState = crypto.randomBytes(12).toString('hex');
+  const redirect = 'http://localhost:5050';
+  setupSrv = http.createServer((rq, rs) => {
+    const u = new URL(rq.url, 'http://localhost:5050');
+    const done = (msg) => { rs.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); rs.end('<meta name="viewport" content="width=device-width"><body style="font-family:sans-serif;padding:24px"><h3>' + msg + '</h3>'); };
+    if (u.searchParams.get('state') !== setupState || !u.searchParams.get('code')) return done('❌ লগইন সম্পূর্ণ হয়নি। আবার চেষ্টা করুন।');
+    const form = 'code=' + encodeURIComponent(u.searchParams.get('code')) +
+      '&client_id=' + encodeURIComponent(DRIVE_CFG.client_id) +
+      '&client_secret=' + encodeURIComponent(DRIVE_CFG.client_secret) +
+      '&redirect_uri=' + encodeURIComponent(redirect) + '&grant_type=authorization_code';
+    gReq({ method: 'POST', hostname: 'oauth2.googleapis.com', path: '/token',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(form) } }, form)
+      .then((r) => {
+        const j = gJson(r);
+        if (!j.refresh_token) return done('❌ Google: ' + String(j.error_description || j.error || r.status));
+        DRIVE_CFG.refresh_token = j.refresh_token;
+        fs.writeFileSync(path.join(__dirname, 'drive.json'), JSON.stringify(DRIVE_CFG));
+        done('✅ Google Drive যুক্ত হয়েছে। অ্যাপে সার্ভার একবার বন্ধ করে আবার চালু করুন।');
+        setTimeout(() => { try { setupSrv.close(); } catch (e) {} setupSrv = null; }, 1500);
+      }).catch((e) => done('❌ ' + e.message));
+  });
+  setupSrv.on('error', () => {});
+  setupSrv.listen(5050, '127.0.0.1');
+  setTimeout(() => { try { setupSrv && setupSrv.close(); } catch (e) {} setupSrv = null; }, 5 * 60 * 1000);
+  return 'https://accounts.google.com/o/oauth2/v2/auth?client_id=' + encodeURIComponent(DRIVE_CFG.client_id) +
+    '&redirect_uri=' + encodeURIComponent(redirect) + '&response_type=code&access_type=offline&prompt=consent' +
+    '&scope=' + encodeURIComponent('https://www.googleapis.com/auth/drive.file') + '&state=' + setupState;
+}
 // ---------------------------------------------------------------------------
 try { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); } catch (e) {}
 // leftover partial uploads from a crash
@@ -461,6 +496,16 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, headers);
       fs.createReadStream(fp).pipe(res);
     });
+  }
+
+  if (req.method === 'GET' && req.url.split('?')[0] === '/drive-setup') {
+    const ip0 = req.socket.remoteAddress || '';
+    const local = (ip0 === '127.0.0.1' || ip0 === '::1' || ip0 === '::ffff:127.0.0.1') &&
+      !req.headers['x-forwarded-for'] && !req.headers['cf-connecting-ip'];
+    if (!local) { res.writeHead(403); return res.end('only on the phone itself'); }
+    if (!DRIVE_CFG) { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('drive.json নেই। GitHub secret DRIVE_JSON দিয়ে APK আবার build করুন।'); }
+    res.writeHead(302, { Location: startDriveSetup() });
+    return res.end();
   }
 
   if (req.method === 'POST' && req.url.startsWith('/upload')) {

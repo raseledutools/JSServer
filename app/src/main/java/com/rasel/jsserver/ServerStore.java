@@ -82,9 +82,22 @@ final class ServerStore {
             try (java.io.FileOutputStream fo = new java.io.FileOutputStream(js)) { fo.write(fresh); }
         }
         // optional Google Drive config baked in at build time
-        try (InputStream in = c.getAssets().open("chat/drive.json")) {
-            copy(in, new File(dir, "drive.json"));
-        } catch (IOException ignore) { }
+        File dj = new File(dir, "drive.json");
+        boolean hasToken = false;
+        if (dj.exists()) {
+            try (FileInputStream fi = new FileInputStream(dj)) {
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] b = new byte[4096];
+                int n;
+                while ((n = fi.read(b)) > 0) bo.write(b, 0, n);
+                hasToken = bo.toString("UTF-8").contains("refresh_token");
+            } catch (IOException ignore) { }
+        }
+        if (!hasToken) {
+            try (InputStream in = c.getAssets().open("chat/drive.json")) {
+                copy(in, dj);
+            } catch (IOException ignore) { }
+        }
     }
 
     /** Imports a .js or .zip picked by the user. Returns the server name. */
