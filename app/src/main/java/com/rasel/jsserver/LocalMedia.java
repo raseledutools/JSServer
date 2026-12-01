@@ -18,12 +18,19 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -86,46 +93,164 @@ final class LocalMedia {
     }
 
     // ---- download -------------------------------------------------------------------------------------------
+    private static final String UA = "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36";
+    private static final int PARTS = 4;                      // parallel connections (a single stream rarely fills the link)
+    private static final long PIECE = 4L * 1024 * 1024;      // each connection takes the next 4 MB piece: fast links take more
+
     void download(final String id, final String url, final String name, final String kind, final long size, final Progress cb) {
         if (!validId(id) || running.containsKey(id)) return;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         running.put(id, cancelled);
         pool.execute(() -> {
-            Uri item = null; File outFile = null; boolean ok = false;
+            boolean ok = false;
+            try {
+                ok = fetch(id, url, name, kind, size, cb, cancelled, true);               // fast way: parallel byte ranges
+                if (!ok && !cancelled.get()) ok = fetch(id, url, name, kind, size, cb, cancelled, false);   // old way: one stream
+            } finally {
+                running.remove(id);
+                cb.on(id, ok ? 100 : 0, ok ? "ok" : "err");
+            }
+        });
+    }
+
+    private HttpURLConnection open(String url) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(20000); c.setReadTimeout(30000); c.setInstanceFollowRedirects(true);
+        c.setRequestProperty("User-Agent", UA);
+        return c;
+    }
+
+    /** total size if the server answers byte ranges (206), else -1 */
+    private long probe(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = open(url); c.setRequestProperty("Range", "bytes=0-0");
+            if (c.getResponseCode() != 206) return -1;
+            String ct = c.getContentType();
+            if (ct != null && ct.toLowerCase(Locale.ROOT).startsWith("text/html")) return -1;
+            String cr = c.getHeaderField("Content-Range");            // bytes 0-0/12345
+            int sl = cr == null ? -1 : cr.lastIndexOf('/');
+            if (sl < 0) return -1;
+            return Long.parseLong(cr.substring(sl + 1).trim());
+        } catch (Exception e) { return -1; }
+        finally { if (c != null) c.disconnect(); }
+    }
+
+    /** bytes [from, to] into the file at the same position; a broken connection continues where it stopped */
+    private void getRange(String url, FileChannel ch, long from, long to, AtomicLong done, AtomicBoolean cancelled) throws IOException {
+        long pos = from; int tries = 0;
+        byte[] buf = new byte[256 * 1024];
+        while (pos <= to) {
             HttpURLConnection c = null;
             try {
-                c = (HttpURLConnection) new URL(url).openConnection();
-                c.setConnectTimeout(20000); c.setReadTimeout(30000); c.setInstanceFollowRedirects(true);
-                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+                c = open(url); c.setRequestProperty("Range", "bytes=" + pos + "-" + to);
+                if (c.getResponseCode() != 206) throw new IOException("range " + c.getResponseCode());
+                try (InputStream in = c.getInputStream()) {
+                    int n;
+                    while (pos <= to && (n = in.read(buf)) > 0) {
+                        if (cancelled.get()) throw new IOException("cancelled");
+                        int w = (int) Math.min(n, to - pos + 1);
+                        ByteBuffer bb = ByteBuffer.wrap(buf, 0, w);
+                        while (bb.hasRemaining()) { int k = ch.write(bb, pos); pos += k; }
+                        done.addAndGet(w);
+                    }
+                }
+            } catch (IOException e) {
+                if (cancelled.get() || ++tries > 4) throw e;
+                try { Thread.sleep(500L * tries); } catch (InterruptedException ie) { throw new IOException("interrupted"); }
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+    }
+
+    private boolean fetch(final String id, final String url, final String name, final String kind, final long size,
+                          final Progress cb, final AtomicBoolean cancelled, final boolean parallel) {
+        Uri item = null; File outFile = null; boolean ok = false;
+        HttpURLConnection c = null;
+        try {
+            long total;
+            if (parallel) {
+                total = probe(url);
+                if (total < 2 * PIECE) return false;                 // no ranges / small file: the one-stream way
+            } else {
+                c = open(url);
                 if (c.getResponseCode() != 200) throw new IOException("http " + c.getResponseCode());
                 String ct = c.getContentType();
                 if (ct != null && ct.toLowerCase(Locale.ROOT).startsWith("text/html")) throw new IOException("drive page");
-                long total = c.getContentLengthLong() > 0 ? c.getContentLengthLong() : size;
+                total = c.getContentLengthLong() > 0 ? c.getContentLengthLong() : size;
+            }
 
-                String safe = safeName(name);
-                String mime = guessMime(safe, kind);
-                OutputStream out;
-                if (Build.VERSION.SDK_INT >= 29) {
-                    ContentResolver r = ctx.getContentResolver();
-                    ContentValues v = new ContentValues();
-                    v.put(MediaStore.MediaColumns.DISPLAY_NAME, safe);
-                    v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-                    v.put(MediaStore.MediaColumns.RELATIVE_PATH, folderFor(mime) + "/JSChat");
-                    v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-                    item = r.insert(collectionFor(mime), v);
-                    if (item == null) throw new IOException("no folder");
-                    out = r.openOutputStream(item);
-                } else {
-                    File dir = ctx.getExternalFilesDir("JSChat");
-                    if (dir == null) dir = new File(ctx.getFilesDir(), "JSChat");
-                    dir.mkdirs();
-                    outFile = uniqueFile(dir, safe);
-                    out = new FileOutputStream(outFile);
+            String safe = safeName(name);
+            String mime = guessMime(safe, kind);
+            OutputStream out = null; FileChannel ch = null; java.io.Closeable closeMe = null;
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentResolver r = ctx.getContentResolver();
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, safe);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, folderFor(mime) + "/JSChat");
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                item = r.insert(collectionFor(mime), v);
+                if (item == null) throw new IOException("no folder");
+                if (parallel) {
+                    ParcelFileDescriptor pfd = r.openFileDescriptor(item, "rw");
+                    if (pfd == null) throw new IOException("no stream");
+                    FileOutputStream fos = new FileOutputStream(pfd.getFileDescriptor());
+                    ch = fos.getChannel();
+                    final ParcelFileDescriptor keep = pfd;
+                    closeMe = () -> { try { fos.close(); } finally { keep.close(); } };
+                } else out = r.openOutputStream(item);
+            } else {
+                File dir = ctx.getExternalFilesDir("JSChat");
+                if (dir == null) dir = new File(ctx.getFilesDir(), "JSChat");
+                dir.mkdirs();
+                outFile = uniqueFile(dir, safe);
+                if (parallel) {
+                    RandomAccessFile raf = new RandomAccessFile(outFile, "rw");
+                    ch = raf.getChannel(); closeMe = raf;
+                } else out = new FileOutputStream(outFile);
+            }
+
+            long done = 0;
+            if (parallel) {
+                final AtomicLong got = new AtomicLong(0);
+                final AtomicLong next = new AtomicLong(0);
+                final long tot = total, pieces = (total + PIECE - 1) / PIECE;
+                final FileChannel fch = ch; final String u = url;
+                ExecutorService ex = Executors.newFixedThreadPool(PARTS);
+                java.util.List<Future<Void>> fs = new java.util.ArrayList<>();
+                try {
+                    for (int t = 0; t < PARTS; t++) fs.add(ex.submit((Callable<Void>) () -> {
+                        long k;
+                        while ((k = next.getAndIncrement()) < pieces) {
+                            long a = k * PIECE, b = Math.min(a + PIECE, tot) - 1;
+                            getRange(u, fch, a, b, got, cancelled);
+                        }
+                        return null;
+                    }));
+                    ex.shutdown();
+                    long lastT = 0; int lastPct = -1;
+                    while (!ex.awaitTermination(300, TimeUnit.MILLISECONDS)) {
+                        if (cancelled.get()) throw new IOException("cancelled");
+                        int pct = (int) Math.min(99, got.get() * 100 / tot);
+                        long now = System.currentTimeMillis();
+                        if (pct != lastPct && now - lastT > 300) { lastPct = pct; lastT = now; cb.on(id, pct, "p"); }
+                    }
+                    for (Future<Void> f : fs) f.get();                   // a failed piece fails the whole download
+                    done = got.get();
+                    if (done < tot) throw new IOException("short");
+                    ch.force(false);
+                } catch (Exception e) {
+                    ex.shutdownNow();
+                    throw e instanceof IOException ? (IOException) e : new IOException(e);
+                } finally {
+                    try { closeMe.close(); } catch (Exception ignored) { }
                 }
+            } else {
                 if (out == null) throw new IOException("no stream");
-
-                byte[] buf = new byte[64 * 1024];
-                long done = 0, lastT = 0; int lastPct = -1, n;
+                byte[] buf = new byte[256 * 1024];
+                long lastT = 0; int lastPct = -1, n;
                 try (InputStream in = c.getInputStream(); OutputStream o = out) {
                     while ((n = in.read(buf)) > 0) {
                         if (cancelled.get()) throw new IOException("cancelled");
@@ -136,29 +261,28 @@ final class LocalMedia {
                         if (pct != lastPct && now - lastT > 300) { lastPct = pct; lastT = now; cb.on(id, pct, "p"); }
                     }
                 }
-                if (done == 0) throw new IOException("empty");
-                String stored;
-                if (item != null) {
-                    ContentValues v2 = new ContentValues();
-                    v2.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                    ctx.getContentResolver().update(item, v2, null, null);
-                    stored = item.toString();
-                } else stored = outFile.getAbsolutePath();
-                sp.edit().putString("u_" + id, stored).putString("m_" + id, mime).apply();
-                ok = true;
-            } catch (Exception e) {
-                ok = false;
-            } finally {
-                if (c != null) c.disconnect();
-                if (!ok) {
-                    try { if (item != null) ctx.getContentResolver().delete(item, null, null); } catch (Exception ignored) { }
-                    if (outFile != null) //noinspection ResultOfMethodCallIgnored
-                        outFile.delete();
-                }
-                running.remove(id);
-                cb.on(id, ok ? 100 : 0, ok ? "ok" : "err");
             }
-        });
+            if (done == 0) throw new IOException("empty");
+            String stored;
+            if (item != null) {
+                ContentValues v2 = new ContentValues();
+                v2.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                ctx.getContentResolver().update(item, v2, null, null);
+                stored = item.toString();
+            } else stored = outFile.getAbsolutePath();
+            sp.edit().putString("u_" + id, stored).putString("m_" + id, mime).apply();
+            ok = true;
+        } catch (Exception e) {
+            ok = false;
+        } finally {
+            if (c != null) c.disconnect();
+            if (!ok) {
+                try { if (item != null) ctx.getContentResolver().delete(item, null, null); } catch (Exception ignored) { }
+                if (outFile != null) //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+            }
+        }
+        return ok;
     }
 
     // ---- helpers --------------------------------------------------------------------------------------------
