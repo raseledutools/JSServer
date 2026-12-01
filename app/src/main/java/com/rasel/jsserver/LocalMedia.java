@@ -142,6 +142,7 @@ final class LocalMedia {
         byte[] buf = new byte[256 * 1024];
         while (pos <= to) {
             HttpURLConnection c = null;
+            final long before = pos;
             try {
                 c = conn(url); c.setRequestProperty("Range", "bytes=" + pos + "-" + to);
                 if (c.getResponseCode() != 206) throw new IOException("range " + c.getResponseCode());
@@ -155,9 +156,12 @@ final class LocalMedia {
                         done.addAndGet(w);
                     }
                 }
+                if (pos <= to) throw new IOException("early end");        // closed before the piece was complete: counted as a failure, no endless reconnect loop
             } catch (IOException e) {
-                if (cancelled.get() || ++tries > 4) throw e;
-                try { Thread.sleep(500L * tries); } catch (InterruptedException ie) { throw new IOException("interrupted"); }
+                if (cancelled.get()) throw e;
+                if (pos > before) tries = 0;                              // it moved forward: failure count starts again
+                if (++tries > 8) throw e;
+                try { Thread.sleep(Math.min(500L * tries, 4000L)); } catch (InterruptedException ie) { throw new IOException("interrupted"); }
             } finally {
                 if (c != null) c.disconnect();
             }
@@ -218,15 +222,18 @@ final class LocalMedia {
                 final AtomicLong next = new AtomicLong(0);
                 final long tot = total, pieces = (total + PIECE - 1) / PIECE;
                 final FileChannel fch = ch; final String u = url;
-                ExecutorService ex = Executors.newFixedThreadPool(PARTS);
+                final AtomicBoolean failed = new AtomicBoolean(false);
+                final ExecutorService ex = Executors.newFixedThreadPool(PARTS);
                 java.util.List<Future<Void>> fs = new java.util.ArrayList<>();
                 try {
                     for (int t = 0; t < PARTS; t++) fs.add(ex.submit((Callable<Void>) () -> {
                         long k;
-                        while ((k = next.getAndIncrement()) < pieces) {
-                            long a = k * PIECE, b = Math.min(a + PIECE, tot) - 1;
-                            getRange(u, fch, a, b, got, cancelled);
-                        }
+                        try {
+                            while (!failed.get() && (k = next.getAndIncrement()) < pieces) {
+                                long a = k * PIECE, b = Math.min(a + PIECE, tot) - 1;
+                                getRange(u, fch, a, b, got, cancelled);
+                            }
+                        } catch (IOException e) { failed.set(true); ex.shutdownNow(); throw e; }
                         return null;
                     }));
                     ex.shutdown();

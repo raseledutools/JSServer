@@ -1470,14 +1470,14 @@ function sendNow(it) {
       end(x.status);                       // 400 / 401 / 403 / 404 / 413: finish() decides
     };
     x.onerror = x.onabort = function () { clearInterval(dog); again(); };
-    dog = setInterval(function () { if (Date.now() - last > 45000) { try { x.abort(); } catch (e) {} } }, 5000);   // a stalled piece is repeated, never the whole file
+    dog = setInterval(function () { if (Date.now() - last > 20000) { try { x.abort(); } catch (e) {} } }, 5000);   // a stalled piece is repeated, never the whole file
     try { x.send(blob.slice(off, stop)); } catch (e) { clearInterval(dog); again(); }
   }
 
   /* Videos and files go from this device straight to Google Drive (the phone only hands out the upload link and
      records the message). If Drive can't be reached this way, the old path through the phone is used. */
   function direct() {
-    var D = 8 * 1024 * 1024, DMIN = 2 * 1024 * 1024, DMAX = 64 * 1024 * 1024, goff = 0, fails = 0, url = '', fresh = false, ok1 = false;   // pieces are a multiple of 256 KB, as Drive wants; the size adapts to the connection speed (fewer round trips = faster)
+    var D = 8 * 1024 * 1024, DMIN = 2 * 1024 * 1024, DMAX = 16 * 1024 * 1024, goff = 0, fails = 0, url = '', fresh = false, ok1 = false;   // pieces are a multiple of 256 KB, as Drive wants; the size adapts to the connection speed (fewer round trips = faster)
     function initBody(f) {
       return { cid: it.cid, fname: p.fname, size: total, to: p.to, kind: p.kind, dur: p.dur, rt: p.rt, rn: p.rn,
         caption: p.caption, origin: location.origin, fresh: !!f };
@@ -1536,7 +1536,7 @@ function sendNow(it) {
         fail();
       };
       x.onerror = x.onabort = function () { clearInterval(dog); if (D > DMIN) D = Math.max(D >> 1, DMIN); fail(); };
-      dog = setInterval(function () { if (Date.now() - last > 45000) { try { x.abort(); } catch (e) {} } }, 5000);
+      dog = setInterval(function () { if (Date.now() - last > 20000) { try { x.abort(); } catch (e) {} } }, 5000);
       try { x.send(blob.slice(goff, stop)); } catch (e) { clearInterval(dog); fail(); }
     }
     function got(x) {
