@@ -59,7 +59,25 @@ jobs:
           STORE_PASS: ${{ secrets.RELEASE_STORE_PASS }}
           KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.RELEASE_KEY_PASS }}
-        run: gradle assembleRelease --no-daemon --stacktrace -Pvc=${{ github.run_number }}
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace -Pvc=${{ github.run_number }} 2>&1 | tee gradle_output.txt
+          exit ${PIPESTATUS[0]}
+
+      # on failure: put the error log on a separate branch (ci-log) so it can be read without opening Actions
+      - name: Publish error log to ci-log branch
+        if: failure()
+        run: |
+          grep -nE "error:|warning: \[|FAILED|What went wrong|Execution failed|Could not|\* Where|Caused by|rror" gradle_output.txt | head -80 > /tmp/err.txt || true
+          echo "-----" >> /tmp/err.txt
+          tail -n 120 gradle_output.txt >> /tmp/err.txt
+          git config user.email "ci@github.com"
+          git config user.name "GitHub CI"
+          git checkout --orphan ci-log
+          git rm -rf --quiet . || true
+          cp /tmp/err.txt gradle-error.txt
+          git add gradle-error.txt
+          git commit -q -m "gradle error log, run ${{ github.run_number }}"
+          git push -f origin ci-log
 
       - name: Rename APK
         run: cp app/build/outputs/apk/release/app-release.apk JSServer.apk && ls -lh JSServer.apk
