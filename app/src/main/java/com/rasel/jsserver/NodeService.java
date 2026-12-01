@@ -17,6 +17,16 @@ import android.os.Process;
 import java.io.File;
 
 public class NodeService extends Service {
+    // one service class per slot, each declared in its own process in the manifest -> several servers at once
+    public static class S1 extends NodeService { @Override int slot() { return 1; } }
+    public static class S2 extends NodeService { @Override int slot() { return 2; } }
+    public static class S3 extends NodeService { @Override int slot() { return 3; } }
+    public static class S4 extends NodeService { @Override int slot() { return 4; } }
+
+    int slot() {
+        return 0;
+    }
+
     public static final String ACTION_STOP = "com.rasel.jsserver.STOP";
     private static final String CHANNEL = "jsserver";
 
@@ -45,16 +55,16 @@ public class NodeService extends Service {
 
         Notification n = buildNotification(name + " · port " + port);
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            startForeground(1 + slot(), n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
-            startForeground(1, n);
+            startForeground(1 + slot(), n);
         }
 
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jsserver:node").acquire();
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jsserver:node" + slot()).acquire();
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            WifiManager.WifiLock wl = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "jsserver:wifi");
+            WifiManager.WifiLock wl = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "jsserver:wifi" + slot());
             wl.acquire();
         } catch (Exception ignored) {
         }
@@ -118,7 +128,7 @@ public class NodeService extends Service {
     private void notifyText(String text) {
         try {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            nm.notify(1, buildNotification(text));
+            nm.notify(1 + slot(), buildNotification(text));
         } catch (Exception ignored) {
         }
     }
@@ -130,13 +140,13 @@ public class NodeService extends Service {
         }
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        Intent stop = new Intent(this, NodeService.class).setAction(ACTION_STOP);
-        PendingIntent stopPi = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE);
+        Intent stop = new Intent(this, getClass()).setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(this, 1 + slot(), stop, PendingIntent.FLAG_IMMUTABLE);
 
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL)
                 : new Notification.Builder(this);
-        b.setContentTitle("JS Server চলছে")
+        b.setContentTitle(slot() == 0 ? "JS Server চলছে" : "JS Server চলছে (" + (slot() + 1) + ")")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setContentIntent(open)

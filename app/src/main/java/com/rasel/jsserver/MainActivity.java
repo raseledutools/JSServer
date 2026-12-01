@@ -187,7 +187,7 @@ public class MainActivity extends Activity {
 
         LinearLayout r1 = hbox();
         r1.addView(btn("＋ .js / .zip যোগ করুন", ACCENT, BG, v -> pick()), weight());
-        r1.addView(btn("বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), weight());
+        r1.addView(btn("সব বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), weight());
         LinearLayout.LayoutParams r1p = lp();
         r1p.topMargin = dp(8);
         root.addView(r1, r1p);
@@ -276,27 +276,29 @@ public class MainActivity extends Activity {
     }
 
     private void startServer(final String name) {
-        final int port = port();
+        final int want = port();
         final boolean tunnel = tunnelCb.isChecked();
-        prefs.edit().putString("port", String.valueOf(port)).putBoolean("tunnel", tunnel).apply();
         File dir = ServerStore.dirOf(this, name);
         final String entry = ServerStore.findEntry(dir);
         if (entry == null) {
             toast("কোনো .js ফাইল পাওয়া যায়নি");
             return;
         }
-        // always restart in a fresh process (Node can only start once per process)
-        final boolean wasRunning = !prefs.getString("running", "").isEmpty();
-        if (wasRunning) startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
+        if (Slots.slotOf(this, name) < 0 && Slots.allocate(this, name) < 0) {
+            toast("একসাথে সর্বোচ্চ " + Slots.MAX + "টি সার্ভার চলে। আগে একটা বন্ধ করুন।");
+            return;
+        }
+        // several servers can run together, each needs its own port
+        final int port = Slots.freePort(this, name, want);
+        if (port != want) {
+            portEdit.setText(String.valueOf(port));
+            toast("Port " + want + " অন্য সার্ভার ব্যবহার করছে, " + port + " দেওয়া হলো");
+        }
+        prefs.edit().putString("port", String.valueOf(port)).putBoolean("tunnel", tunnel).apply();
+        // only THIS server is restarted (fresh process: Node can only start once per process); the others keep running
+        final boolean wasRunning = Slots.stop(this, name);
         h.postDelayed(() -> {
-            Intent i = new Intent(this, NodeService.class)
-                    .putExtra("name", name)
-                    .putExtra("dir", dir.getAbsolutePath())
-                    .putExtra("entry", entry)
-                    .putExtra("port", port)
-                    .putExtra("tunnel", tunnel);
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
-            else startService(i);
+            Slots.start(this, name, dir, entry, port, tunnel);
             prefs.edit().putString("running", name).putInt("runningPort", port).putBoolean("runningTunnel", tunnel).apply();
             startedAt = System.currentTimeMillis();
             lastSig = "";
@@ -304,10 +306,19 @@ public class MainActivity extends Activity {
         }, wasRunning ? 700 : 0);
     }
 
+    /** Stops every running server. */
     private void stopServer() {
-        startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
+        Slots.stopAll(this);
         prefs.edit().putString("running", "").apply();
         startedAt = 0;
+        lastSig = "";
+        h.postDelayed(this::refresh, 900);
+    }
+
+    /** Stops one server, the others keep running. */
+    private void stopServer(String name) {
+        Slots.stop(this, name);
+        if (name.equals(prefs.getString("running", ""))) prefs.edit().putString("running", "").apply();
         lastSig = "";
         h.postDelayed(this::refresh, 900);
     }
@@ -367,12 +378,12 @@ public class MainActivity extends Activity {
             toast("drive.json নেই। GitHub secret DRIVE_JSON দিয়ে APK আবার build করুন।");
             return;
         }
-        if (!"chat".equals(prefs.getString("running", ""))) {
+        if (Slots.slotOf(this, "chat") < 0) {
             toast("আগে নিচের তালিকা থেকে chat সার্ভার চালু করুন।");
             return;
         }
         if (cfg.contains("refresh_token")) toast("Drive আগেই যুক্ত আছে। আবার লগইন করা হচ্ছে।");
-        int p = prefs.getInt("runningPort", port());
+        int p = Slots.portOf(this, "chat", port());
         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:" + p + "/drive-setup")));
     }
 
@@ -398,11 +409,11 @@ public class MainActivity extends Activity {
     }
 
     private void backupNow() {
-        if (!"chat".equals(prefs.getString("running", ""))) {
+        if (Slots.slotOf(this, "chat") < 0) {
             toast("আগে chat সার্ভার চালু করুন।");
             return;
         }
-        final int p = prefs.getInt("runningPort", port());
+        final int p = Slots.portOf(this, "chat", port());
         final TextView msg = text("শুরু হচ্ছে…", 15, FG, false);
         msg.setPadding(dp(22), dp(14), dp(22), dp(6));
         final AtomicBoolean closed = new AtomicBoolean(false);
@@ -479,8 +490,11 @@ public class MainActivity extends Activity {
 
     /** Public (tunnel) link written by the service, or null. */
     private String publicUrl() {
+        return publicUrl(prefs.getString("running", ""));
+    }
+
+    private String publicUrl(String name) {
         try {
-            String name = prefs.getString("running", "");
             if (name.isEmpty()) return null;
             File f = new File(new File(getFilesDir(), "tunnel"), name + ".url");
             if (!f.exists()) return null;
@@ -566,53 +580,47 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------ state
 
     private void refresh() {
-        final int p = prefs.getInt("runningPort", 3000);
         io.execute(() -> {
-            final boolean up = isUp(p);
-            runOnUiThread(() -> render(up, p));
+            final java.util.LinkedHashMap<String, Boolean> up = new java.util.LinkedHashMap<>();
+            for (String n : Slots.names(this)) up.put(n, Slots.portOpen(Slots.portOf(this, n, 0)));
+            runOnUiThread(() -> render(up));
         });
     }
 
-    private boolean isUp(int p) {
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", p), 400);
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private void render(boolean up, int p) {
-        String running = prefs.getString("running", "");
-        boolean starting = !up && !running.isEmpty() && System.currentTimeMillis() - startedAt < 8000;
+    private void render(java.util.Map<String, Boolean> up) {
+        boolean starting = System.currentTimeMillis() - startedAt < 8000;
         StringBuilder sb = new StringBuilder();
-        if (up) {
-            sb.append("● চলছে");
-            if (!running.isEmpty()) sb.append(" — ").append(running);
-            if (prefs.getBoolean("runningTunnel", false)) {
-                String pub = publicUrl();
-                if (pub != null) sb.append("\n\n🌐 বাইরের লিংক (মোবাইল ডাটাতেও চলবে):\n").append(pub);
-                else sb.append("\n\n🌐 বাইরের লিংক তৈরি হচ্ছে…");
-            }
-            sb.append("\n\nএকই WiFi-তে:");
-            for (String u : urls(p)) sb.append("\n").append(u);
-            sb.append("\n(ট্যাপ করলে লিংক কপি হবে)");
-        } else if (starting) {
-            sb.append("◌ চালু হচ্ছে…");
-        } else if (!running.isEmpty()) {
-            sb.append("○ বন্ধ — সার্ভার থেমে গেছে, \"লগ\" দেখুন");
-        } else {
+        if (up.isEmpty()) {
             sb.append("○ বন্ধ আছে");
         }
+        for (java.util.Map.Entry<String, Boolean> e : up.entrySet()) {
+            String n = e.getKey();
+            int p = Slots.portOf(this, n, 0);
+            if (sb.length() > 0) sb.append("\n\n");
+            if (e.getValue()) {
+                sb.append("● চলছে — ").append(n).append(" (port ").append(p).append(")");
+                if (Slots.tunnelOf(this, n)) {
+                    String pub = publicUrl(n);
+                    if (pub != null) sb.append("\n🌐 ").append(pub);
+                    else sb.append("\n🌐 বাইরের লিংক তৈরি হচ্ছে…");
+                }
+                for (String u : urls(p)) sb.append("\n").append(u);
+            } else if (starting) {
+                sb.append("◌ ").append(n).append(" চালু হচ্ছে…");
+            } else {
+                sb.append("○ ").append(n).append(" থেমে গেছে, \"লগ\" দেখুন");
+            }
+        }
+        if (!up.isEmpty()) sb.append("\n(ট্যাপ করলে লিংক কপি হবে)");
         status.setText(sb.toString());
 
         List<String> names = ServerStore.list(this);
-        String sig = names + "|" + up + "|" + running;
+        String sig = names + "|" + up + "|" + starting;
         if (sig.equals(lastSig)) return;
         lastSig = sig;
         listBox.removeAllViews();
         for (final String n : names) {
-            boolean isRunning = up && n.equals(running);
+            boolean isRunning = Boolean.TRUE.equals(up.get(n));
             LinearLayout row = hbox();
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(14), dp(8), dp(8), dp(8));
@@ -620,6 +628,7 @@ public class MainActivity extends Activity {
             TextView nm = text((isRunning ? "● " : "") + n, 15, isRunning ? ACCENT : FG, false);
             row.addView(nm, new LinearLayout.LayoutParams(0, -2, 1f));
             row.addView(btn(isRunning ? "রিস্টার্ট" : "চালু", ACCENT, BG, v -> startServer(n)), new LinearLayout.LayoutParams(-2, -2));
+            if (isRunning) row.addView(btn("বন্ধ", BG, DANGER, v -> stopServer(n)), new LinearLayout.LayoutParams(-2, -2));
             row.addView(btn("মুছুন", BG, DANGER, v -> confirmDelete(n)), new LinearLayout.LayoutParams(-2, -2));
             LinearLayout.LayoutParams rp = lp();
             rp.topMargin = dp(8);
@@ -633,7 +642,7 @@ public class MainActivity extends Activity {
                 .setTitle("\"" + name + "\" মুছবেন?")
                 .setMessage("এর সব ডাটা (মেসেজ, আপলোড করা ফাইল) চিরতরে মুছে যাবে।")
                 .setPositiveButton("মুছুন", (d, w) -> {
-                    if (name.equals(prefs.getString("running", ""))) stopServer();
+                    if (Slots.slotOf(this, name) >= 0) stopServer(name);
                     ServerStore.deleteTree(ServerStore.dirOf(this, name));
                     lastSig = "";
                     refresh();

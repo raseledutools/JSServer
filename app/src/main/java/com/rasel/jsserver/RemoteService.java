@@ -221,7 +221,8 @@ public class RemoteService extends Service {
                 String nm = prefs.getString("remote_name", "chat");
                 int pt = Integer.parseInt(prefs.getString("port", "3000"));
                 File uf = new File(new File(getFilesDir(), "tunnel"), nm + ".url");
-                if (nm.equals(prefs.getString("running", "")) && prefs.getBoolean("runningTunnel", false)
+                pt = Slots.portOf(this, nm, pt);
+                if (Slots.slotOf(this, nm) >= 0 && Slots.tunnelOf(this, nm)
                         && uf.isFile() && portOpen(pt)) {
                     String u = readFile(uf).trim();
                     if (u.startsWith("https://")) {
@@ -240,7 +241,7 @@ public class RemoteService extends Service {
         putServer("starting", null);
         try {
             final String name = prefs.getString("remote_name", "chat");
-            final int port = Integer.parseInt(prefs.getString("port", "3000"));
+            int wantPort = Integer.parseInt(prefs.getString("port", "3000"));
             ServerStore.ensureBundled(this);
             final File dir = ServerStore.dirOf(this, name);
             final String entry = ServerStore.findEntry(dir);
@@ -251,20 +252,17 @@ public class RemoteService extends Service {
             final File urlFile = new File(new File(getFilesDir(), "tunnel"), name + ".url");
             urlFile.getParentFile().mkdirs();
             urlFile.delete();                       // never publish the link of an earlier run
-            if (portOpen(port) || !prefs.getString("running", "").isEmpty()) {   // only an old server needs to be stopped first
-                startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
+            final int old = Slots.portOf(this, name, wantPort);
+            if (Slots.stop(this, name)) {           // only an older run of THIS server is stopped; other servers keep running
                 long wait = System.currentTimeMillis() + 4000;
-                while (portOpen(port) && System.currentTimeMillis() < wait) Thread.sleep(100);
-                Thread.sleep(150);
+                while (portOpen(old) && System.currentTimeMillis() < wait) Thread.sleep(100);
+                Thread.sleep(700);
             }
-            final Intent i = new Intent(this, NodeService.class)
-                    .putExtra("name", name)
-                    .putExtra("dir", dir.getAbsolutePath())
-                    .putExtra("entry", entry)
-                    .putExtra("port", port)
-                    .putExtra("tunnel", true);
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
-            else startService(i);
+            final int port = Slots.freePort(this, name, wantPort);
+            if (!Slots.start(this, name, dir, entry, port, true)) {
+                putServer("error", null);
+                return;
+            }
             prefs.edit().putString("running", name).putInt("runningPort", port).putBoolean("runningTunnel", true).apply();
 
             long until = System.currentTimeMillis() + 120000;

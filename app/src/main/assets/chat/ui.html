@@ -117,6 +117,15 @@
   .mine .audio .ln { background:#fff6; }
   .audio .ln i { position:absolute; left:0; top:0; bottom:0; background:var(--text); width:0; border-radius:2px; }
   .audio span { font-size:12.5px; color:var(--sub); } .mine .audio span { color:var(--mine-sub); }
+  .pdfv { background:#1a1a1a; }
+  .pdft { display:flex; align-items:center; gap:4px; padding:calc(env(safe-area-inset-top) + 6px) 6px 6px; background:#111; color:#fff; }
+  .pdft .vt { flex:1; min-width:0; font-size:14px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pdft .ib { color:#fff; } .pdft .pgn { font-size:12px; opacity:.7; padding:0 4px; }
+  .pdfbox { flex:1; overflow:auto; -webkit-overflow-scrolling:touch; padding:4px 0 24px; }
+  .pdfp { margin:8px auto; background:#fff; position:relative; box-shadow:0 1px 6px #0008; }
+  .pdfp canvas { display:block; }
+  .pdfc .th { width:44px; height:56px; flex:none; border-radius:4px; background:#fff3; display:flex; align-items:center; justify-content:center; font-size:24px; overflow:hidden; }
+  .pdfc .th img { width:100%; height:100%; object-fit:cover; }
   .fcard { display:flex; align-items:center; gap:10px; width:240px; max-width:100%; padding:8px 10px; margin:2px 0 4px; border-radius:10px; background:#0000002e; color:inherit; text-decoration:none; }
   .fcard .ic { font-size:24px; } .fcard .fn { font-size:14px; font-weight:600; word-break:break-all; } .fcard .fs { font-size:12px; opacity:.65; }
   .call { display:flex; align-items:center; gap:10px; min-width:170px; }
@@ -426,6 +435,7 @@ function driveUrl(f) { return 'https://drive.google.com/file/d/' + encodeURIComp
 /* direct file address on Drive (public link): plays in the chat and downloads at once, no Drive app / viewer */
 /* WhatsApp-style: inside the app a Drive file is downloaded once into the phone's JSChat folder and plays / opens from there, offline.
    Deleted from the folder -> the chat shows the download button again. */
+var AUTO = {};
 var NATIVE = typeof JSApp !== 'undefined' && typeof JSApp.dlHas === 'function', DL = {}, HAS = {};
 function dlHas(id) {
   var c = HAS[id], t = Date.now();
@@ -440,6 +450,7 @@ window.__dl = function (id, pct, state) {
     return;
   }
   delete DL[id]; delete HAS[id];
+  if (state === 'ok' && AUTO[id]) { var an = AUTO[id]; delete AUTO[id]; setTimeout(function () { openPdf('/_dl/' + encodeURIComponent(id), an); }, 250); } else delete AUTO[id];
   if (state === 'err') toast('ডাউনলোড হয়নি। আবার চেষ্টা করুন।');
   refresh();
 };
@@ -450,6 +461,7 @@ function driveBubble(m, f) {
   if (dlHas(id)) {
     if (m.type === 'video') return videoCard(localSrc(f), f);
     if (m.type === 'audio') return audioRow(m);
+    if (isPdf(f)) return pdfCard(localSrc(f), f);
     var oc = h('div', { class: 'fcard', role: 'button', tabindex: 0, onclick: function () {
       var ok = false; try { ok = !!JSApp.dlOpen(id); } catch (e) {}
       if (!ok) { HAS = {}; refresh(); toast('ফাইলটি ফোল্ডারে নেই। আবার ডাউনলোড করুন।'); }
@@ -462,6 +474,7 @@ function driveBubble(m, f) {
   return h('div', { class: 'fcard', role: 'button', tabindex: 0, onclick: function () {
     if (DL[id] || busy) { try { JSApp.dlCancel(id); } catch (e) {} return; }
     DL[id] = { pct: 0 };
+    if (isPdf(f)) AUTO[id] = f.name || 'PDF';
     try { JSApp.dlStart(id, driveDl(f), f.name || 'file', m.type, f.size || 0); } catch (e) { delete DL[id]; toast('ডাউনলোড চালু করা যায়নি।'); }
     refresh();
   } }, h('span', { class: 'ic', text: busy ? '✕' : '⬇' }),
@@ -642,7 +655,7 @@ function renderLogin() {
     api('login', { number: n, pin: pin.value, name: name.value.trim() }).then(function (d) {
       me = d.num; token = d.token; lsSet('tel_num', me); lsSet('tel_token', token);
       if (d.name) lsSet('chatName', d.name);
-      loadLocal(); loadOutbox(); screen = 'home'; tab = 'chats'; render(); startSync();
+      loadLocal(); loadOutbox(); loadSent(); screen = 'home'; tab = 'chats'; render(); startSync();
       try { if (window.Notification && Notification.permission === 'default') Notification.requestPermission(); } catch (x) {}
     }).catch(function (x) {
       btn.disabled = false;
@@ -1061,20 +1074,22 @@ function bubble(m) {
   if (m.fw && !m.del) b.appendChild(h('div', { class: 'fw', text: '↪ Forwarded' }));
   if (m.rt && !m.del) b.appendChild(h('div', { class: 'quote' }, h('b', { text: m.rn === nameOf(me) ? 'You' : m.rn }), h('span', { text: m.rt })));
   var f = m.file;
+  if (m.del && m.cid && SENT[m.cid]) dropSent(m.cid);
   if (m.del) b.appendChild(h('div', { class: 'gone', text: '🚫 This message was deleted' }));
   else if (m.type === 'call') b.appendChild(callRow(m, mine));
+  else if (f && sentOf(m)) b.appendChild(sentMedia(m, f, sentOf(m)));
   else if (f && f.driveId && !f.stored) {                      // on Drive: play / download from there
     if (NATIVE) b.appendChild(driveBubble(m, f));
     else if (m.type === 'video') b.appendChild(videoCard(driveDl(f), f));
     else if (m.type === 'audio') b.appendChild(audioRow(m));
-    else b.appendChild(fileCard(driveDl(f), f));
+    else b.appendChild(fileCardAuto(driveDl(f), f, driveDl(f)));
   } else if (f && f.local) {
     b.appendChild(localMedia(m, f));
   } else if (f) {
     if (m.type === 'image') b.appendChild(h('img', { class: 'pic', loading: 'lazy', alt: f.name, src: fileUrl(f), onclick: function () { showImage(fileUrl(f)); } }));
     else if (m.type === 'audio') b.appendChild(audioRow(m));
     else if (m.type === 'video') b.appendChild(videoCard(fileUrl(f), f));
-    else b.appendChild(fileCard(fileUrl(f) + '?dl=1', f));
+    else b.appendChild(fileCardAuto(fileUrl(f) + '?dl=1', f, fileUrl(f)));
   }
   if (m.text && m.type !== 'call' && !m.del) b.appendChild(h('div', { class: 'txt' }, linkify(m.text)));
   var meta = h('div', { class: 'meta' }, inSet(L.starred, m.id) ? '⭐ ' : null, m.del ? null : m.waiting ? (m.rec && m.rec.q === 'file' ? progSpan(m) : null) : whereTag(m.file, !!m.file), h('span', { text: timeStr(m.ts) }));
@@ -1233,6 +1248,105 @@ function whereTag(file, withWord) {
   var k = whereOf(file), w = WHERE[k];
   return h('span', { class: 'loc ' + k, title: w[2], 'aria-label': w[2], text: w[0] + (withWord ? ' ' + w[1] : '') });
 }
+/* ---------- PDF: opens inside the chat (pdf.js is bundled in the app, so it works offline) ---------- */
+var PDFV = '3.11.174', PDFP = null, THUMB = {};
+function isPdf(f, mime) { return /\.pdf$/i.test((f && f.name) || '') || /pdf/i.test(mime || ''); }
+function loadPdfJs() {
+  if (PDFP) return PDFP;
+  var cdn = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/' + PDFV + '/', srcs = [
+    { js: '/telephone/pdfjs/pdf.min.js', worker: '/telephone/pdfjs/pdf.worker.min.js' },
+    { js: cdn + 'pdf.min.js', worker: cdn + 'pdf.worker.min.js' }];
+  PDFP = new Promise(function (res, rej) {
+    (function go(i) {
+      if (window.pdfjsLib) return res(window.pdfjsLib);
+      if (i >= srcs.length) return rej(new Error('pdfjs'));
+      var sc = document.createElement('script'); sc.src = srcs[i].js;
+      sc.onload = function () {
+        if (!window.pdfjsLib) return go(i + 1);
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = srcs[i].worker; res(window.pdfjsLib);
+      };
+      sc.onerror = function () { sc.remove(); go(i + 1); };
+      document.head.appendChild(sc);
+    })(0);
+  });
+  PDFP.catch(function () { PDFP = null; });
+  return PDFP;
+}
+function openPdf(url, name, onFail) {
+  var doc = null, zoom = 1, ratio = 1.414, io = null, dead = false;
+  var box = h('div', { class: 'pdfbox' }), pg = h('span', { class: 'pgn', text: '' });
+  var el = h('div', { class: 'full pdfv' });
+  var l = layer(el, function () { dead = true; if (io) io.disconnect(); if (doc) try { doc.destroy(); } catch (e) {} });
+  var localId = (/^\/_dl\/([\w-]+)/.exec(url) || [])[1];
+  var open = localId ? ib('dl', 'Open with', function () { try { JSApp.dlOpen(decodeURIComponent(localId)); } catch (x) {} }) : null;
+  function zbtn(t, k) { return h('button', { type: 'button', class: 'ib', 'aria-label': t, text: t, style: 'font-size:22px', onclick: function () { zoom = Math.max(0.6, Math.min(3, zoom * k)); if (doc) build(); } }); }
+  add(el, [h('div', { class: 'pdft' }, ib('back', 'Close', l.close), h('div', { class: 'vt', text: name || 'PDF' }), pg, zbtn('−', 0.8), zbtn('+', 1.25), open), box]);
+  box.addEventListener('scroll', function () {
+    if (!doc) return;
+    var kids = box.children, mid = box.scrollTop + box.clientHeight / 3, n = 1;
+    for (var i = 0; i < kids.length; i++) { if (kids[i].offsetTop + kids[i].offsetHeight > mid) { n = i + 1; break; } }
+    pg.textContent = n + ' / ' + doc.numPages;
+  });
+  function width() { return Math.max(100, box.clientWidth - 16) * zoom; }
+  function draw(d) {
+    if (d.done || dead) return; d.done = true;
+    doc.getPage(d.pn).then(function (p) {
+      var v1 = p.getViewport({ scale: 1 }), sc = width() / v1.width, dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      while (v1.width * sc * dpr * v1.height * sc * dpr > 16e6 && dpr > 1) dpr -= 0.25;
+      var vp = p.getViewport({ scale: sc * dpr }), c = document.createElement('canvas');
+      c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+      c.style.width = Math.floor(vp.width / dpr) + 'px'; c.style.height = Math.floor(vp.height / dpr) + 'px';
+      d.style.width = c.style.width; d.style.height = c.style.height;
+      return p.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise.then(function () { if (!dead) { d.textContent = ''; d.appendChild(c); } });
+    }).catch(function () { d.done = false; });
+  }
+  function build() {
+    if (io) io.disconnect(); box.textContent = '';
+    io = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) draw(e.target); }); }, { root: box, rootMargin: '700px 0px' });
+    var w = width();
+    for (var i = 1; i <= doc.numPages; i++) {
+      var d = h('div', { class: 'pdfp' }); d.pn = i; d.style.width = w + 'px'; d.style.height = Math.round(w * ratio) + 'px';
+      box.appendChild(d); io.observe(d);
+    }
+    pg.textContent = '1 / ' + doc.numPages;
+  }
+  function fail() { if (dead) return; l.close(); if (onFail) onFail(); else toast('PDF দেখানো যায়নি।'); }
+  loadPdfJs().then(function (lib) { return lib.getDocument({ url: url }).promise; }).then(function (d) {
+    if (dead) { try { d.destroy(); } catch (e) {} return; }
+    doc = d;
+    return d.getPage(1).then(function (p) { var v = p.getViewport({ scale: 1 }); ratio = v.height / v.width; build(); });
+  }).catch(fail);
+}
+function pdfCard(src, f, onFail, linkUrl) {
+  var local = src.indexOf('blob:') === 0 || src.indexOf('/_dl/') === 0;
+  var th = h('span', { class: 'th', text: '📄' });
+  if (local) {
+    if (THUMB[src]) { th.textContent = ''; th.appendChild(h('img', { src: THUMB[src], alt: '' })); }
+    else loadPdfJs().then(function (lib) { return lib.getDocument({ url: src }).promise; }).then(function (d) {
+      return d.getPage(1).then(function (p) {
+        var v = p.getViewport({ scale: 1 }), vp = p.getViewport({ scale: 120 / v.width }), c = document.createElement('canvas');
+        c.width = vp.width; c.height = vp.height;
+        return p.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise.then(function () {
+          THUMB[src] = c.toDataURL('image/jpeg', 0.7); th.textContent = ''; th.appendChild(h('img', { src: THUMB[src], alt: '' })); d.destroy();
+        });
+      });
+    }).catch(function () {});
+  }
+  return h('div', { class: 'fcard pdfc', role: 'button', tabindex: 0, onclick: function () {
+    openPdf(src, f.name, linkUrl ? function () { window.open(linkUrl, '_blank'); } : null);
+  } }, th, h('span', null, h('div', { class: 'fn', text: f.name }),
+    h('div', { class: 'fs', text: 'PDF · ' + fmtSize(f.size) + (local ? ' · ফোনে আছে' : ' · দেখতে চাপুন') })));
+}
+function fileCardAuto(url, f, viewUrl) { return isPdf(f) ? pdfCard(viewUrl, f, null, url) : fileCard(url, f); }
+function sentMedia(m, f, s) {
+  var ff = { name: f.name || s.name, size: f.size || s.size, local: s.url };
+  if (m.type === 'image') return h('img', { class: 'pic', alt: ff.name, src: s.url, onclick: function () { showImage(s.url); } });
+  if (m.type === 'video') return videoCard(s.url, ff);
+  if (m.type === 'audio') return audioRow(m);
+  if (isPdf(ff, s.type)) return pdfCard(s.url, ff);
+  return h('a', { class: 'fcard', href: s.url, download: ff.name }, h('span', { class: 'ic', text: '📄' }),
+    h('span', null, h('div', { class: 'fn', text: ff.name }), h('div', { class: 'fs', text: fmtSize(ff.size) + ' · ফোনে আছে' })));
+}
 function fileCard(url, f) {
   return h('a', { class: 'fcard', href: url, target: '_blank', rel: 'noopener' }, h('span', { class: 'ic', text: '📄' }),
     h('span', null, h('div', { class: 'fn', text: f.name }), h('div', { class: 'fs', text: fmtSize(f.size) })));
@@ -1250,7 +1364,7 @@ function audioRow(m) {
   function total() { return au && isFinite(au.duration) && au.duration > 0 ? au.duration : secs; }
   function make() {
     if (au) return;
-    au = new Audio(m.file && m.file.driveId && !m.file.stored ? (NATIVE && dlHas(m.file.driveId) ? localSrc(m.file) : driveDl(m.file)) : fileUrl(m.file));
+    au = new Audio(sentOf(m) ? sentOf(m).url : m.file && m.file.driveId && !m.file.stored ? (NATIVE && dlHas(m.file.driveId) ? localSrc(m.file) : driveDl(m.file)) : fileUrl(m.file));
     au.onplay = function () { btn.textContent = '⏸'; };
     au.onpause = function () { btn.textContent = '▶'; };
     au.onended = function () { fillBar.style.width = '0'; if (total()) label.textContent = mmss(total()); };
@@ -1297,24 +1411,45 @@ function idb() {
   if (idbP) return idbP;
   idbP = new Promise(function (res, rej) {
     try {
-      var r = indexedDB.open('tel_outbox', 1);
-      r.onupgradeneeded = function () { r.result.createObjectStore('q', { keyPath: 'cid' }); };
+      var r = indexedDB.open('tel_outbox', 2);
+      r.onupgradeneeded = function () { var db = r.result; if (!db.objectStoreNames.contains('q')) db.createObjectStore('q', { keyPath: 'cid' }); if (!db.objectStoreNames.contains('sent')) db.createObjectStore('sent', { keyPath: 'cid' }); };
       r.onsuccess = function () { res(r.result); };
       r.onerror = function () { rej(r.error); };
     } catch (e) { rej(e); }
   });
   return idbP;
 }
-function idbDo(mode, fn) {
+function idbDo(mode, fn, store) {
   return idb().then(function (db) {
     return new Promise(function (res, rej) {
-      var t = db.transaction('q', mode), q = fn(t.objectStore('q'));
+      var st = store || 'q', t = db.transaction(st, mode), q = fn(t.objectStore(st));
       t.oncomplete = function () { res(q && q.result); };
       t.onerror = t.onabort = function () { rej(t.error); };
     });
   });
 }
 function idbDel(cid) { idbDo('readwrite', function (s) { return s.delete(cid); }).catch(function () {}); }
+/* WhatsApp-style: a file you sent stays on YOUR phone (opens offline, no download) */
+var SENT = {};
+function keepSent(it) {
+  var rec = it.rec, p = rec.params || {};
+  if (rec.q !== 'file' || p.story || !rec.blob || rec.blob.size > 200 * 1048576 || SENT[it.cid]) return;
+  var e = { cid: it.cid, me: me, name: p.fname || 'file', size: rec.blob.size, type: rec.blob.type || '', blob: rec.blob, ts: now() };
+  SENT[it.cid] = { url: URL.createObjectURL(rec.blob), name: e.name, size: e.size, type: e.type };
+  idbDo('readwrite', function (s) { return s.put(e); }, 'sent').catch(function () {});
+}
+function loadSent() {
+  idbDo('readonly', function (s) { return s.getAll(); }, 'sent').then(function (all) {
+    (all || []).forEach(function (e) { if (e.me === me && !SENT[e.cid]) SENT[e.cid] = { url: URL.createObjectURL(e.blob), name: e.name, size: e.size, type: e.type }; });
+    if (typeof refresh === 'function') refresh();
+  }).catch(function () {});
+}
+function dropSent(cid) {
+  var s = SENT[cid]; if (!s) return; delete SENT[cid];
+  try { URL.revokeObjectURL(s.url); } catch (e) {}
+  idbDo('readwrite', function (st) { return st.delete(cid); }, 'sent').catch(function () {});
+}
+function sentOf(m) { return m.from === me && m.cid && !m.del && SENT[m.cid] ? SENT[m.cid] : null; }
 function newCid() { return dev + Date.now().toString(36) + Math.random().toString(36).slice(2, 5); }
 /* photos are made smaller on the sender's device first (max 1600 px, JPEG): 5-10 MB become ~300-500 KB */
 var qChain = Promise.resolve(), MAXPX = 1600;
@@ -1404,6 +1539,7 @@ function localMedia(m, f) {
     m.vel = h('div', { class: 'pl wait', text: m.prog > 0 ? m.prog + '%' : '🕓' });
     return h('div', { class: 'vcard', role: 'button', tabindex: 0, onclick: function () { playVideo(f.local, f.name); } }, lv, m.vel, h('span', { class: 'dur', text: fmtSize(f.size) }));
   }
+  if (isPdf(f)) return pdfCard(f.local, f);
   return h('div', { class: 'fcard' }, h('span', { class: 'ic', text: m.type === 'video' ? '🎬' : '📄' }),
     h('span', null, h('div', { class: 'fn', text: f.name }), h('div', { class: 'fs', text: fmtSize(f.size) })));
 }
@@ -1567,6 +1703,7 @@ function finish(it, code, d) {
   if (isFile) running = null; else it.busy = false;
   it.prog = 0;
   if (code === 200) {
+    keepSent(it);
     it.q = null; idbDel(it.cid);
     if (it.rec.params && it.rec.params.story) { dropOutbox(it); toast('Status posted'); }
     kick(); refresh(); updStrip();
@@ -1625,7 +1762,7 @@ function stopRecording(cancel) {
 /* ---------- photo viewer ---------- */
 function showImage(url) {
   var el = h('div', { class: 'full' }), l = layer(el);
-  add(el, [ib('close', 'Close', l.close, 'x'), h('img', { class: 'big', src: url, alt: '' }), h('a', { class: 'dl', href: url + '?dl=1', target: '_blank', rel: 'noopener', text: '⬇ Save' })]);
+  add(el, [ib('close', 'Close', l.close, 'x'), h('img', { class: 'big', src: url, alt: '' }), h('a', { class: 'dl', href: url.indexOf('blob:') === 0 ? url : url + '?dl=1', download: url.indexOf('blob:') === 0 ? 'photo' : null, target: '_blank', rel: 'noopener', text: '⬇ Save' })]);
 }
 
 /* ============================== status (24 hours) ============================== */
@@ -2031,7 +2168,7 @@ function askStart() {                                  // sent ONLY when the ser
 }
 
 /* ============================== start ============================== */
-if (me && token) { loadLocal(); loadOutbox(); }
+if (me && token) { loadLocal(); loadOutbox(); loadSent(); }
 render();
 if (REMOTE) {
   $('srv').classList.add('show');

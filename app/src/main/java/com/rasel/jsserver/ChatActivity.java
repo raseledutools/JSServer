@@ -82,6 +82,16 @@ public class ChatActivity extends Activity {
                 if ("GET".equals(r.getMethod()) && "https".equals(u.getScheme()) && PAGE_HOST.equals(u.getHost())) {
                     String p = u.getPath() == null ? "" : u.getPath();
                     if (p.startsWith("/_dl/")) return serveLocal(p.substring(5), r.getRequestHeaders());
+                    // PDF viewer (pdf.js) is bundled in the app, so PDFs open inside the chat even offline
+                    if (p.equals("/telephone/pdfjs/pdf.min.js") || p.equals("/telephone/pdfjs/pdf.worker.min.js")) {
+                        try {
+                            InputStream in = getAssets().open("chat/pdfjs/" + p.substring("/telephone/pdfjs/".length()));
+                            Map<String, String> hh = new HashMap<>();
+                            hh.put("Cache-Control", "max-age=86400");
+                            return new WebResourceResponse("application/javascript", "UTF-8", 200, "OK", hh, in);
+                        } catch (Exception ignored) {
+                        }
+                    }
                     if (p.equals("/telephone") || p.equals("/telephone/") || p.equals("/telephone/index.html")) {
                         try {
                             InputStream in = getAssets().open("chat/ui.html");

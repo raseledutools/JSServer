@@ -63,6 +63,46 @@
                 android:value="local_http_server" />
         </service>
 
+        <service
+            android:name=".NodeService$S1"
+            android:exported="false"
+            android:process=":node1"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="local_http_server" />
+        </service>
+
+        <service
+            android:name=".NodeService$S2"
+            android:exported="false"
+            android:process=":node2"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="local_http_server" />
+        </service>
+
+        <service
+            android:name=".NodeService$S3"
+            android:exported="false"
+            android:process=":node3"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="local_http_server" />
+        </service>
+
+        <service
+            android:name=".NodeService$S4"
+            android:exported="false"
+            android:process=":node4"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="local_http_server" />
+        </service>
+
         <!-- listens to Firebase so the fixed web page can start the server -->
         <service
             android:name=".RemoteService"
