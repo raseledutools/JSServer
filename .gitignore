@@ -4,3 +4,5 @@ app/build/
 app/libnode/
 local.properties
 *.apk
+
+app/src/main/assets/chat/drive.json

@@ -36,6 +36,17 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Add Google Drive config (optional secret DRIVE_JSON)
+        env:
+          DRIVE_JSON: ${{ secrets.DRIVE_JSON }}
+        run: |
+          if [ -n "$DRIVE_JSON" ]; then
+            printf '%s' "$DRIVE_JSON" > app/src/main/assets/chat/drive.json
+            echo "drive.json added"
+          else
+            echo "no DRIVE_JSON secret, Drive disabled"
+          fi
+
       - name: Build
         run: gradle assembleDebug --no-daemon --stacktrace
 

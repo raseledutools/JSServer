@@ -9,7 +9,84 @@ const PORT = process.env.PORT || 3000;
 const FILE = path.join(__dirname, 'messages.json');
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 const MAX_KEEP = 200;
-const MAX_FILE = 25 * 1024 * 1024; // 25 MB per file
+// ---- Google Drive storage (optional) -------------------------------------
+// If drive.json sits next to this file, non-image uploads go to Google Drive
+// and users watch / download them from Drive. Without it everything stays local.
+// drive.json: { "client_id": "...", "client_secret": "...", "refresh_token": "...", "folder_name": "RasVideos" }
+const https = require('https');
+let DRIVE_CFG = null;
+try {
+  const c = JSON.parse(fs.readFileSync(path.join(__dirname, 'drive.json'), 'utf8'));
+  if (c.client_id && c.client_secret && c.refresh_token) DRIVE_CFG = c;
+} catch (e) {}
+const DRIVE = !!DRIVE_CFG;
+const MAX_FILE = (DRIVE ? 300 : 25) * 1024 * 1024; // per file
+
+function gReq(opts, body) {
+  return new Promise((resolve, reject) => {
+    const r = https.request(opts, (res) => {
+      let d = '';
+      res.on('data', (c) => { d += c; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: d }));
+    });
+    r.on('error', reject);
+    if (body && typeof body.pipe === 'function') body.pipe(r); else r.end(body);
+  });
+}
+function gJson(r) { try { return JSON.parse(r.body); } catch (e) { return {}; } }
+
+let gTok = null, gTokExp = 0, gFolder = null;
+async function driveToken() {
+  if (gTok && Date.now() < gTokExp - 60000) return gTok;
+  const form = 'client_id=' + encodeURIComponent(DRIVE_CFG.client_id) +
+    '&client_secret=' + encodeURIComponent(DRIVE_CFG.client_secret) +
+    '&refresh_token=' + encodeURIComponent(DRIVE_CFG.refresh_token) +
+    '&grant_type=refresh_token';
+  const r = await gReq({ method: 'POST', hostname: 'oauth2.googleapis.com', path: '/token',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(form) } }, form);
+  const j = gJson(r);
+  if (!j.access_token) throw new Error('drive token: ' + r.status + ' ' + r.body.slice(0, 200));
+  gTok = j.access_token; gTokExp = Date.now() + (j.expires_in || 3000) * 1000;
+  return gTok;
+}
+async function driveFolder(tok) {
+  if (gFolder) return gFolder;
+  const name = String(DRIVE_CFG.folder_name || 'RasVideos').replace(/'/g, '');
+  const q = "name='" + name + "' and mimeType='application/vnd.google-apps.folder' and trashed=false";
+  let r = await gReq({ method: 'GET', hostname: 'www.googleapis.com',
+    path: '/drive/v3/files?fields=files(id)&q=' + encodeURIComponent(q), headers: { Authorization: 'Bearer ' + tok } });
+  const f = (gJson(r).files || [])[0];
+  if (f) return (gFolder = f.id);
+  const body = JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder' });
+  r = await gReq({ method: 'POST', hostname: 'www.googleapis.com', path: '/drive/v3/files?fields=id',
+    headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, body);
+  const id = gJson(r).id;
+  if (!id) throw new Error('drive folder: ' + r.status + ' ' + r.body.slice(0, 200));
+  return (gFolder = id);
+}
+// resumable upload, streamed from disk. Resolves with the Drive file id.
+async function uploadToDrive(filePath, name, size) {
+  const tok = await driveToken();
+  const folder = await driveFolder(tok);
+  const meta = JSON.stringify({ name, parents: [folder] });
+  const init = await gReq({ method: 'POST', hostname: 'www.googleapis.com',
+    path: '/upload/drive/v3/files?uploadType=resumable&fields=id',
+    headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json; charset=UTF-8',
+      'Content-Length': Buffer.byteLength(meta), 'X-Upload-Content-Length': size } }, meta);
+  const loc = init.headers.location;
+  if (!loc) throw new Error('drive init: ' + init.status + ' ' + init.body.slice(0, 200));
+  const u = new URL(loc);
+  const up = await gReq({ method: 'PUT', hostname: u.hostname, path: u.pathname + u.search,
+    headers: { 'Content-Length': size, 'Content-Type': 'application/octet-stream' } }, fs.createReadStream(filePath));
+  const id = gJson(up).id;
+  if (!id) throw new Error('drive upload: ' + up.status + ' ' + up.body.slice(0, 200));
+  const perm = JSON.stringify({ role: 'reader', type: 'anyone' });
+  await gReq({ method: 'POST', hostname: 'www.googleapis.com', path: '/drive/v3/files/' + id + '/permissions',
+    headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(perm) } }, perm);
+  return id;
+}
+if (DRIVE) console.log('Google Drive storage ON');
+// ---------------------------------------------------------------------------
 try { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); } catch (e) {}
 // leftover partial uploads from a crash
 try { fs.readdirSync(UPLOAD_DIR).forEach((f) => { if (f.endsWith('.part')) fs.unlink(path.join(UPLOAD_DIR, f), () => {}); }); } catch (e) {}
@@ -197,6 +274,17 @@ function render(m) {
     } else {
       var c = document.createElement('a');
       c.className = 'fcard'; c.href = url; c.download = m.file.name;
+      if (m.file.driveId) {
+        var dv = 'https://drive.google.com/file/d/' + m.file.driveId;
+        var vext = String(m.file.name).split('.').pop().toLowerCase();
+        if (['mp4', 'webm', 'mov', 'm4v', 'mkv'].indexOf(vext) >= 0) {
+          var fr = document.createElement('iframe');
+          fr.src = dv + '/preview'; fr.allow = 'autoplay; fullscreen'; fr.setAttribute('allowfullscreen', '');
+          fr.style.cssText = 'width:100%;max-width:320px;height:200px;border:0;border-radius:10px;display:block;margin-bottom:6px';
+          d.appendChild(fr);
+        }
+        c.href = dv + '/view'; c.target = '_blank'; c.rel = 'noopener'; c.removeAttribute('download');
+      }
       var ic = document.createElement('span'); ic.className = 'ic'; ic.textContent = '📄';
       var bx = document.createElement('span');
       var fn = document.createElement('div'); fn.className = 'fn'; fn.textContent = m.file.name;
@@ -233,7 +321,7 @@ function poll() {
 poll();
 setInterval(poll, 1200);
 
-var MAX_FILE = 25 * 1024 * 1024;
+var MAX_FILE = ${MAX_FILE};
 var pending = null, pendingUrl = null, busy = false;
 var pend = document.getElementById('pend');
 var fileInput = document.getElementById('file');
@@ -248,7 +336,7 @@ function clearPending() {
 
 function setPending(file) {
   if (!file) return;
-  if (file.size > MAX_FILE) { alert('ফাইল খুব বড়। সর্বোচ্চ ২৫ MB।'); return; }
+  if (file.size > MAX_FILE) { alert('ফাইল খুব বড়। সর্বোচ্চ ' + Math.round(MAX_FILE / 1048576) + ' MB।'); return; }
   if (file.size === 0) { alert('ফাইলটি খালি।'); return; }
   clearPending();
   pending = file;
@@ -424,10 +512,22 @@ const server = http.createServer((req, res) => {
         const stored = id + '.' + ext;
         fs.rename(tmp, path.join(UPLOAD_DIR, stored), (err) => {
           if (err) { fs.unlink(tmp, () => {}); res.writeHead(500); return res.end(); }
-          const message = {
-            id: nextId++, name, text, time: Date.now(),
-            file: { stored, name: origName, size, image: isImage }
-          };
+          const file = { stored, name: origName, size, image: isImage };
+          if (DRIVE && !isImage) {
+            // answer now, post the message once the file is safely on Drive
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, drive: true }));
+            const fp = path.join(UPLOAD_DIR, stored);
+            uploadToDrive(fp, origName, size).then((driveId) => {
+              fs.unlink(fp, () => {});
+              pushMessage({ id: nextId++, name, text, time: Date.now(), file: { driveId, name: origName, size, image: false } });
+            }).catch((e) => {
+              console.log('Drive upload failed, keeping file locally: ' + e.message);
+              pushMessage({ id: nextId++, name, text, time: Date.now(), file });
+            });
+            return;
+          }
+          const message = { id: nextId++, name, text, time: Date.now(), file };
           pushMessage(message);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, id: message.id }));

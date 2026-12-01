@@ -59,11 +59,32 @@ final class ServerStore {
     static void ensureBundled(Context c) throws IOException {
         File dir = dirOf(c, "chat");
         File js = new File(dir, "server.js");
-        if (js.exists()) return;
         dir.mkdirs();
+        // refresh the bundled server on every app update (data files are untouched)
+        byte[] fresh;
         try (InputStream in = c.getAssets().open("chat/server.js")) {
-            copy(in, js);
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            fresh = bo.toByteArray();
         }
+        boolean same = false;
+        if (js.exists() && js.length() == fresh.length) {
+            byte[] cur = new byte[fresh.length];
+            try (FileInputStream fi = new FileInputStream(js)) {
+                int off = 0, r;
+                while (off < cur.length && (r = fi.read(cur, off, cur.length - off)) > 0) off += r;
+                same = off == cur.length && Arrays.equals(cur, fresh);
+            }
+        }
+        if (!same) {
+            try (java.io.FileOutputStream fo = new java.io.FileOutputStream(js)) { fo.write(fresh); }
+        }
+        // optional Google Drive config baked in at build time
+        try (InputStream in = c.getAssets().open("chat/drive.json")) {
+            copy(in, new File(dir, "drive.json"));
+        } catch (IOException ignore) { }
     }
 
     /** Imports a .js or .zip picked by the user. Returns the server name. */
