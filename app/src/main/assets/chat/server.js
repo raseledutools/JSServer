@@ -166,6 +166,42 @@ async function streamFromDrive(req, res, driveId, headers) {
 }
 if (DRIVE) console.log('Google Drive storage ON');
 
+// ---- daily backup of the chat data (telephone.json = messages / users / groups, media.json) to the Drive folder ----
+// One copy per day, named backup-YYYY-MM-DD-<file>; the newest 14 days are kept, older ones are removed. Private (not shared).
+const BACKUP_FILES = ['telephone.json', 'media.json'], BACKUP_DAYS = 14;
+const BACKUP_STATE = path.join(__dirname, 'backup-state.json');
+async function backupToDrive() {
+  const day = new Date().toISOString().slice(0, 10);
+  let last = ''; try { last = JSON.parse(fs.readFileSync(BACKUP_STATE, 'utf8')).day; } catch (e) {}
+  if (last === day) return;
+  let sent = 0;
+  for (const f of BACKUP_FILES) {
+    const p = path.join(__dirname, f);
+    let st; try { st = fs.statSync(p); } catch (e) { continue; }
+    if (!st.isFile() || st.size === 0) continue;
+    const snap = p + '.backup-tmp';
+    fs.copyFileSync(p, snap);                       // a frozen copy: the chat keeps writing while this uploads
+    try { await uploadToDrive(snap, 'backup-' + day + '-' + f, st.size, false); sent++; }
+    finally { fs.unlink(snap, () => {}); }
+  }
+  if (!sent) return;
+  fs.writeFileSync(BACKUP_STATE, JSON.stringify({ day, at: Date.now() }));
+  console.log('Backup to Drive done: ' + day);
+  // remove old backups
+  const tok = await driveToken(), folder = await driveFolder(tok);
+  const q = "name contains 'backup-' and '" + folder + "' in parents and trashed=false";
+  const r = await gReq({ method: 'GET', hostname: 'www.googleapis.com',
+    path: '/drive/v3/files?pageSize=200&orderBy=createdTime%20desc&fields=files(id,name)&q=' + encodeURIComponent(q), headers: { Authorization: 'Bearer ' + tok } });
+  if (r.status !== 200) return;
+  const old = (gJson(r).files || []).filter((x) => /^backup-\d{4}-\d{2}-\d{2}-/.test(x.name)).slice(BACKUP_DAYS * BACKUP_FILES.length);
+  for (const x of old) await removeFromDrive(x.id).catch(() => {});
+}
+if (DRIVE) {
+  const tryBackup = () => backupToDrive().catch((e) => console.log('Backup failed, will retry: ' + e.message));
+  setTimeout(tryBackup, 120000).unref();            // 2 min after start, then every hour: it only sends once per day
+  setInterval(tryBackup, 3600000).unref();
+}
+
 // One-time Google login, done on the phone itself: open http://localhost:PORT/drive-setup
 // in the phone's browser. Google redirects back to http://localhost:5050 which only the
 // phone can reach, so nobody else can finish (or hijack) the login.
