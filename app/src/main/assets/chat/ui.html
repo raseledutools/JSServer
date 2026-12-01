@@ -423,6 +423,8 @@ function preview(m) {
 function typingIn(chat) { return S.typing.filter(function (t) { return t.chat === chat; })[0]; }
 function fileUrl(f) { return (base || '') + '/files/' + encodeURIComponent(f.stored || ''); }
 function driveUrl(f) { return 'https://drive.google.com/file/d/' + encodeURIComponent(f.driveId); }
+/* direct file address on Drive (public link): plays in the chat and downloads at once, no Drive app / viewer */
+function driveDl(f) { return 'https://drive.usercontent.google.com/download?id=' + encodeURIComponent(f.driveId) + '&export=download&confirm=t'; }
 
 /* ============================== server calls ============================== */
 function api(op, body) {
@@ -1017,8 +1019,9 @@ function bubble(m) {
   if (m.del) b.appendChild(h('div', { class: 'gone', text: '🚫 This message was deleted' }));
   else if (m.type === 'call') b.appendChild(callRow(m, mine));
   else if (f && f.driveId && !f.stored) {                      // on Drive: play / download from there
-    if (m.type === 'video' || m.type === 'audio') b.appendChild(h('iframe', { src: driveUrl(f) + '/preview', allow: 'autoplay; fullscreen', allowfullscreen: true, style: 'height:' + (m.type === 'audio' ? 90 : 162) + 'px' }));
-    b.appendChild(fileCard(driveUrl(f) + '/view', f));
+    if (m.type === 'video') b.appendChild(videoCard(driveDl(f), f));
+    else if (m.type === 'audio') b.appendChild(audioRow(m));
+    else b.appendChild(fileCard(driveDl(f), f));
   } else if (f && f.local) {
     b.appendChild(localMedia(m, f));
   } else if (f) {
@@ -1072,7 +1075,7 @@ function playVideo(url, name) {
     si = (si + 1) % speeds.length; v.playbackRate = speeds[si]; spd.textContent = speeds[si] + '×'; } });
   var mute = h('button', { type: 'button', class: 'vb', 'aria-label': 'Sound', onclick: function () { v.muted = !v.muted; setMute(); } }, icon('vol'));
   var fsb = document.fullscreenEnabled ? h('button', { type: 'button', class: 'vb', 'aria-label': 'Full screen', onclick: fsToggle }, icon('full')) : null;
-  var save = h('a', { class: 'vb', 'aria-label': 'Save', href: isBlob ? url : url + '?dl=1', download: isBlob ? (name || 'video') : null, target: '_blank', rel: 'noopener' }, icon('dl'));
+  var save = h('a', { class: 'vb', 'aria-label': 'Save', href: isBlob || url.indexOf('?') >= 0 ? url : url + '?dl=1', download: isBlob ? (name || 'video') : null, target: '_blank', rel: 'noopener' }, icon('dl'));
   var top = h('div', { class: 'vtop' }, ib('back', 'Close', l.close), h('div', { class: 'vt', text: name || 'Video' }), save);
   var mid = h('div', { class: 'vmid' },
     h('button', { type: 'button', class: 'vb', 'aria-label': 'Back 10 seconds', text: '−10', onclick: function () { skip(-10); } }), playBtn,
@@ -1198,7 +1201,7 @@ function audioRow(m) {
   function total() { return au && isFinite(au.duration) && au.duration > 0 ? au.duration : secs; }
   function make() {
     if (au) return;
-    au = new Audio(fileUrl(m.file));
+    au = new Audio(m.file && m.file.driveId && !m.file.stored ? driveDl(m.file) : fileUrl(m.file));
     au.onplay = function () { btn.textContent = '⏸'; };
     au.onpause = function () { btn.textContent = '▶'; };
     au.onended = function () { fillBar.style.width = '0'; if (total()) label.textContent = mmss(total()); };
