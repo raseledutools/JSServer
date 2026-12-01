@@ -36,30 +36,52 @@ final class Tunnel {
     };
 
     private volatile boolean stop = false;
-    private Thread thread;
+    private final Object lock = new Object();
+    private int owner = -1;               // provider that currently holds the public link
+    private final java.util.List<Thread> threads = new java.util.ArrayList<Thread>();
 
     void start(final int port, final Listener l) {
         stop = false;
-        thread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                loop(port, l);
-            }
-        }, "tunnel");
-        thread.setDaemon(true);
-        thread.start();
+        owner = -1;
+        // every provider connects at the same time: whichever gives a link first is used,
+        // so one slow or broken provider no longer delays the start
+        for (int i = 0; i < PROVIDERS.length; i++) {
+            final int idx = i;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    loop(port, l, idx);
+                }
+            }, "tunnel-" + PROVIDERS[i].host);
+            t.setDaemon(true);
+            threads.add(t);
+            t.start();
+        }
     }
 
     void stop() {
         stop = true;
-        if (thread != null) thread.interrupt();
+        for (Thread t : threads) t.interrupt();
     }
 
-    private void loop(int port, Listener l) {
-        int idx = 0;
+    private boolean sleepMs(long ms) {
+        try {
+            Thread.sleep(ms);
+            return true;
+        } catch (InterruptedException e) {
+            return false;
+        }
+    }
+
+    private void loop(int port, Listener l, int idx) {
+        Provider p = PROVIDERS[idx];
         while (!stop) {
-            Provider p = PROVIDERS[idx % PROVIDERS.length];
-            boolean gotUrl = false;
+            // another provider holds the link: wait until it drops
+            while (!stop && owner != -1 && owner != idx) {
+                if (!sleepMs(500)) return;
+            }
+            if (stop) return;
+            boolean gotUrl = false, lost = false;
             Session s = null;
             try {
                 JSch j = new JSch();
@@ -67,23 +89,30 @@ final class Tunnel {
                 s.setConfig("StrictHostKeyChecking", "no");
                 s.setServerAliveInterval(20000);
                 s.setServerAliveCountMax(3);
-                s.connect(15000);
+                s.connect(10000);
                 s.setPortForwardingR("", 80, "127.0.0.1", port);
 
                 ChannelShell ch = (ChannelShell) s.openChannel("shell");
                 InputStream in = ch.getInputStream(); // must be taken before connect()
-                ch.connect(10000);
+                ch.connect(8000);
 
                 StringBuilder acc = new StringBuilder();
                 byte[] buf = new byte[4096];
                 int n;
-                while (!stop && (n = in.read(buf)) > 0) {
+                while (!stop && !lost && (n = in.read(buf)) > 0) {
                     acc.append(new String(buf, 0, n, "UTF-8"));
                     if (!gotUrl) {
                         Matcher m = p.url.matcher(acc);
                         if (m.find()) {
-                            gotUrl = true;
-                            l.onUrl(m.group());
+                            synchronized (lock) {
+                                if (owner == -1 || owner == idx) {
+                                    owner = idx;
+                                    gotUrl = true;
+                                    l.onUrl(m.group());
+                                } else {
+                                    lost = true; // the other provider was faster: let go of this one
+                                }
+                            }
                         }
                     }
                     if (acc.length() > 20000) acc.delete(0, acc.length() - 5000);
@@ -96,13 +125,13 @@ final class Tunnel {
                 } catch (Throwable ignored) {
                 }
             }
-            if (gotUrl) l.onDown();
-            else idx++; // this provider failed: try the other one next
-            try {
-                Thread.sleep(gotUrl ? 3000 : 5000);
-            } catch (InterruptedException e) {
-                return;
+            if (gotUrl) {
+                synchronized (lock) {
+                    if (owner == idx) owner = -1;
+                }
+                l.onDown();
             }
+            if (!sleepMs(gotUrl ? 2000 : lost ? 500 : 3000)) return;
         }
     }
 }

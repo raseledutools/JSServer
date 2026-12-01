@@ -248,8 +248,15 @@ public class RemoteService extends Service {
                 putServer("error", null);
                 return;
             }
-            startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
-            Thread.sleep(1200);
+            final File urlFile = new File(new File(getFilesDir(), "tunnel"), name + ".url");
+            urlFile.getParentFile().mkdirs();
+            urlFile.delete();                       // never publish the link of an earlier run
+            if (portOpen(port) || !prefs.getString("running", "").isEmpty()) {   // only an old server needs to be stopped first
+                startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
+                long wait = System.currentTimeMillis() + 4000;
+                while (portOpen(port) && System.currentTimeMillis() < wait) Thread.sleep(100);
+                Thread.sleep(150);
+            }
             final Intent i = new Intent(this, NodeService.class)
                     .putExtra("name", name)
                     .putExtra("dir", dir.getAbsolutePath())
@@ -260,10 +267,9 @@ public class RemoteService extends Service {
             else startService(i);
             prefs.edit().putString("running", name).putInt("runningPort", port).putBoolean("runningTunnel", true).apply();
 
-            File urlFile = new File(new File(getFilesDir(), "tunnel"), name + ".url");
             long until = System.currentTimeMillis() + 120000;
             while (!stop && System.currentTimeMillis() < until) {
-                Thread.sleep(1500);
+                Thread.sleep(300);
                 if (urlFile.isFile()) {
                     String u = readFile(urlFile).trim();
                     if (u.startsWith("https://")) {

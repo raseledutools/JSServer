@@ -280,7 +280,8 @@ public class MainActivity extends Activity {
             return;
         }
         // always restart in a fresh process (Node can only start once per process)
-        startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
+        final boolean wasRunning = !prefs.getString("running", "").isEmpty();
+        if (wasRunning) startService(new Intent(this, NodeService.class).setAction(NodeService.ACTION_STOP));
         h.postDelayed(() -> {
             Intent i = new Intent(this, NodeService.class)
                     .putExtra("name", name)
@@ -294,7 +295,7 @@ public class MainActivity extends Activity {
             startedAt = System.currentTimeMillis();
             lastSig = "";
             refresh();
-        }, 800);
+        }, wasRunning ? 700 : 0);
     }
 
     private void stopServer() {

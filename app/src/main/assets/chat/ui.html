@@ -1468,12 +1468,24 @@ function goOffline() {
   // PIN already saved on this device: ask the phone to start by itself, once per visit
   if (srvSeen && !autoAsked && srv.state !== 'starting' && (lsGet('tel_pin') || '').length >= 4) { autoAsked = true; askStart(); }
 }
+// right after the phone published a new link: try it every 1.2 s until it answers (DNS needs a moment)
+function fastCheck(n) {
+  if (base || waitingAfter !== null || !srv.url) return;
+  var url = srv.url;
+  probe(url).then(function (ok) {
+    if (base || waitingAfter !== null) return;
+    if (url !== srv.url) return fastCheck(0);
+    if (ok === true) goOnline(safeUrl(url));
+    else if (n < 25) setTimeout(function () { fastCheck(n + 1); }, 1200);
+    else check();
+  });
+}
 function onSrv() {
   srvSeen = true;
   if (waitingAfter === null) return check();
   var s = srv.state, at = +srv.at || 0;
   if (s === 'starting' && at > waitingAfter) { setStatus('', 'ফোনে সার্ভার চালু হচ্ছে…'); $('msgline').textContent = 'লিংক তৈরি হতে ১৫–৪০ সেকেন্ড লাগতে পারে…'; }
-  if (s === 'online' && srv.url && at > waitingAfter) { clearTimeout(waitTimer); waitingAfter = null; $('msgline').textContent = ''; setTimeout(check, 2500); }
+  if (s === 'online' && srv.url && at > waitingAfter) { clearTimeout(waitTimer); waitingAfter = null; $('msgline').textContent = ''; setTimeout(function () { fastCheck(0); }, 400); }
   if (s === 'error' && at > waitingAfter) { clearTimeout(waitTimer); waitingAfter = null; $('go').disabled = false; setStatus('off', 'সার্ভার চালু হয়নি'); $('msgline').textContent = 'ফোনে অ্যাপের লগ দেখুন।'; }
 }
 function listen() {
