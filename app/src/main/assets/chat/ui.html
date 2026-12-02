@@ -143,7 +143,6 @@
   .send { flex:none; width:48px; height:48px; border-radius:50%; background:var(--accent); color:var(--bg); display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:700; }
   .send svg { width:24px; height:24px; }
   .rec { align-items:center; } .rec .t { flex:1; color:var(--red); font-weight:700; padding-left:10px; }
-  #view.off #msgs { opacity:.55; }
 
   /* picker */
   .phead { display:flex; align-items:center; gap:8px; padding:8px 8px 8px 4px; }
@@ -430,6 +429,32 @@ function preview(m) {
   }
 }
 function typingIn(chat) { return S.typing.filter(function (t) { return t.chat === chat; })[0]; }
+/* Photos and voice notes that came through the phone's server are kept on this device: with the server away the
+   chat looks the same as before. Back online, only new things sync. */
+var MEDIA = {}, MPEND = {}, MCAP = 150 * 1048576, MMAX = 25 * 1048576;
+function loadMedia() {
+  idbDo('readonly', function (st) { return st.getAll(); }, 'media').then(function (all) {
+    all = (all || []).sort(function (a, b) { return b.ts - a.ts; });
+    var tot = 0;
+    all.forEach(function (e) {
+      tot += e.size;
+      if (tot > MCAP) { idbDo('readwrite', function (st) { return st.delete(e.key); }, 'media').catch(function () {}); return; }   // oldest go first
+      if (!MEDIA[e.key]) MEDIA[e.key] = { url: URL.createObjectURL(e.blob) };
+    });
+    if (typeof refresh === 'function') refresh();
+  }).catch(function () {});
+}
+function cacheMedia(f) {
+  var key = f && f.stored;
+  if (!key || MEDIA[key] || MPEND[key] || !base) return;
+  MPEND[key] = 1;
+  fetch(base + '/files/' + encodeURIComponent(key), { cache: 'force-cache' }).then(function (r) { if (!r.ok) throw 0; return r.blob(); }).then(function (b) {
+    if (!b.size || b.size > MMAX || !/^(image|audio)\//.test(b.type || '')) return;
+    MEDIA[key] = { url: URL.createObjectURL(b) };
+    idbDo('readwrite', function (st) { return st.put({ key: key, blob: b, size: b.size, ts: Date.now() }); }, 'media').catch(function () {});
+  }).catch(function () {}).then(function () { delete MPEND[key]; });
+}
+function mediaSrc(f) { var c = MEDIA[f.stored]; if (c) return c.url; cacheMedia(f); return fileUrl(f); }
 function fileUrl(f) { return (base || '') + '/files/' + encodeURIComponent(f.stored || ''); }
 function driveUrl(f) { return 'https://drive.google.com/file/d/' + encodeURIComponent(f.driveId); }
 /* direct file address on Drive (public link): plays in the chat and downloads at once, no Drive app / viewer */
@@ -655,7 +680,7 @@ function renderLogin() {
     api('login', { number: n, pin: pin.value, name: name.value.trim() }).then(function (d) {
       me = d.num; token = d.token; lsSet('tel_num', me); lsSet('tel_token', token);
       if (d.name) lsSet('chatName', d.name);
-      loadLocal(); loadOutbox(); loadSent(); screen = 'home'; tab = 'chats'; render(); startSync();
+      loadLocal(); loadOutbox(); loadSent(); loadMedia(); screen = 'home'; tab = 'chats'; render(); startSync();
       try { if (window.Notification && Notification.permission === 'default') Notification.requestPermission(); } catch (x) {}
     }).catch(function (x) {
       btn.disabled = false;
@@ -1086,7 +1111,7 @@ function bubble(m) {
   } else if (f && f.local) {
     b.appendChild(localMedia(m, f));
   } else if (f) {
-    if (m.type === 'image') b.appendChild(h('img', { class: 'pic', loading: 'lazy', alt: f.name, src: fileUrl(f), onclick: function () { showImage(fileUrl(f)); } }));
+    if (m.type === 'image') b.appendChild(h('img', { class: 'pic', loading: 'lazy', alt: f.name, src: mediaSrc(f), onclick: function () { showImage(mediaSrc(f)); } }));
     else if (m.type === 'audio') b.appendChild(audioRow(m));
     else if (m.type === 'video') b.appendChild(videoCard(fileUrl(f), f));
     else b.appendChild(fileCardAuto(fileUrl(f) + '?dl=1', f, fileUrl(f)));
@@ -1364,7 +1389,7 @@ function audioRow(m) {
   function total() { return au && isFinite(au.duration) && au.duration > 0 ? au.duration : secs; }
   function make() {
     if (au) return;
-    au = new Audio(sentOf(m) ? sentOf(m).url : m.file && m.file.driveId && !m.file.stored ? (NATIVE && dlHas(m.file.driveId) ? localSrc(m.file) : driveDl(m.file)) : fileUrl(m.file));
+    au = new Audio(sentOf(m) ? sentOf(m).url : m.file && m.file.driveId && !m.file.stored ? (NATIVE && dlHas(m.file.driveId) ? localSrc(m.file) : driveDl(m.file)) : mediaSrc(m.file));
     au.onplay = function () { btn.textContent = '⏸'; };
     au.onpause = function () { btn.textContent = '▶'; };
     au.onended = function () { fillBar.style.width = '0'; if (total()) label.textContent = mmss(total()); };
@@ -1411,8 +1436,8 @@ function idb() {
   if (idbP) return idbP;
   idbP = new Promise(function (res, rej) {
     try {
-      var r = indexedDB.open('tel_outbox', 2);
-      r.onupgradeneeded = function () { var db = r.result; if (!db.objectStoreNames.contains('q')) db.createObjectStore('q', { keyPath: 'cid' }); if (!db.objectStoreNames.contains('sent')) db.createObjectStore('sent', { keyPath: 'cid' }); };
+      var r = indexedDB.open('tel_outbox', 3);
+      r.onupgradeneeded = function () { var db = r.result; if (!db.objectStoreNames.contains('q')) db.createObjectStore('q', { keyPath: 'cid' }); if (!db.objectStoreNames.contains('sent')) db.createObjectStore('sent', { keyPath: 'cid' }); if (!db.objectStoreNames.contains('media')) db.createObjectStore('media', { keyPath: 'key' }); };
       r.onsuccess = function () { res(r.result); };
       r.onerror = function () { rej(r.error); };
     } catch (e) { rej(e); }
@@ -1523,14 +1548,7 @@ function dropOutbox(m) {
 }
 function progText(m) { return m.prog > 0 ? m.prog + '%' : m.tries ? '⚠ আবার চেষ্টা হবে' : 'অপেক্ষায়'; }
 function progSpan(m) { m.pel = h('span', { class: 'prog', text: progText(m) + ' ' }); return m.pel; }
-function updStrip() {
-  if (screen !== 'chat' || !nodes.up) return;
-  var n = outbox.filter(function (m) { return m.q && m.from === me; }).length;
-  if (!n) { nodes.up.hidden = true; return; }
-  nodes.up.hidden = false;
-  nodes.upInfo.textContent = running && running.prog > 0 ? 'Uploading… ' + running.prog + '%' + (n > 1 ? ' (আরও ' + (n - 1) + 'টি অপেক্ষায়)' : '')
-    : '🕓 ' + n + 'টি পাঠানো বাকি — সার্ভার পেলে নিজে থেকে যাবে';
-}
+function updStrip() { if (screen === 'chat' && nodes.up) nodes.up.hidden = true; }   // no bar: the progress is shown on the file itself
 function localMedia(m, f) {
   if (m.type === 'image') return h('img', { class: 'pic', alt: f.name, src: f.local });
   if (m.type === 'audio') return h('audio', { src: f.local, controls: true, preload: 'metadata', style: 'max-width:100%' });
@@ -1566,7 +1584,7 @@ function sendNow(it) {
   var q = Object.keys(p).filter(function (k) { return p[k] != null && p[k] !== ''; }).map(function (k) { return k + '=' + encodeURIComponent(p[k]); }).concat('cid=' + encodeURIComponent(it.cid)).join('&');
   var blob = rec.blob, total = blob.size, off = 0, bad = 0;
   function auth(x) { x.setRequestHeader('Authorization', 'Bearer ' + token); }
-  function shown(n) { it.prog = Math.min(99, Math.round(n / total * 100)) || 0; if (it.pel) it.pel.textContent = progText(it) + ' '; updStrip(); }
+  function shown(n) { it.prog = Math.min(99, Math.round(n / total * 100)) || 0; if (it.pel) it.pel.textContent = progText(it) + ' '; if (it.vel) it.vel.textContent = it.prog > 0 ? it.prog + '%' : '🕓'; updStrip(); }
   function ask(wait) {                     // how far did the phone get? continue from there (also after a reload)
     setTimeout(function () {
       if (done) return;
@@ -1832,7 +1850,7 @@ function viewStories(who) {
     body.textContent = ''; cap.textContent = s.type === 'text' ? '' : s.text || '';
     var dur = 5000, vid = null;
     if (s.type === 'text') body.textContent = s.text;
-    else if (s.type === 'image') body.appendChild(h('img', { src: fileUrl(s.file), alt: '' }));
+    else if (s.type === 'image') body.appendChild(h('img', { src: mediaSrc(s.file), alt: '' }));
     else { vid = h('video', { src: fileUrl(s.file), autoplay: true, playsinline: true }); body.appendChild(vid); vid.play().catch(function () { vid.muted = true; vid.play().catch(function () {}); }); dur = 30000; }
     Array.from(bars.children).forEach(function (b, k) { b.firstChild.style.width = k < i ? '100%' : '0'; });
     var t0 = Date.now();
@@ -2168,7 +2186,7 @@ function askStart() {                                  // sent ONLY when the ser
 }
 
 /* ============================== start ============================== */
-if (me && token) { loadLocal(); loadOutbox(); loadSent(); }
+if (me && token) { loadLocal(); loadOutbox(); loadSent(); loadMedia(); }
 render();
 if (REMOTE) {
   $('srv').classList.add('show');
