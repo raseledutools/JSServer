@@ -473,14 +473,23 @@ window.__dl = function (id, pct, state) {
     return;
   }
   delete DL[id]; delete HAS[id];
-  if (state === 'ok' && AUTO[id]) { var an = AUTO[id]; delete AUTO[id]; setTimeout(function () { openPdf('/_dl/' + encodeURIComponent(id), an); }, 250); } else delete AUTO[id];
+  if (state === 'ok' && AUTO[id]) {
+    var an = AUTO[id]; delete AUTO[id];
+    setTimeout(function () {
+      if (an.pdf) openPdf('/_dl/' + encodeURIComponent(id), an.name);
+      else if (an.type !== 'video' && an.type !== 'audio') { try { JSApp.dlOpen(id); } catch (e) {} }   // opens right after the download, like WhatsApp
+    }, 250);
+  } else delete AUTO[id];
   if (state === 'err') toast('ডাউনলোড হয়নি। আবার চেষ্টা করুন।');
   refresh();
 };
 document.addEventListener('visibilitychange', function () { if (!document.hidden && NATIVE) { HAS = {}; refresh(); } });
-function localSrc(f) { return '/_dl/' + encodeURIComponent(f.driveId); }
+/* WhatsApp style: tap a file -> it is saved on this phone (works for files on Drive and for files kept on the server phone), then it opens; afterwards it is offline */
+function dlId(f) { return f.driveId && !f.stored ? f.driveId : ('sf_' + String(f.stored || f.driveId || 'x').replace(/[^A-Za-z0-9_-]/g, '_') + '_________').slice(0, 120); }
+function dlUrl(f) { return f.driveId && !f.stored ? driveDl(f) : fileUrl(f) + '?dl=1'; }
+function localSrc(f) { return '/_dl/' + encodeURIComponent(dlId(f)); }
 function driveBubble(m, f) {
-  var id = f.driveId;
+  var id = dlId(f);
   if (dlHas(id)) {
     if (m.type === 'video') return videoCard(localSrc(f), f);
     if (m.type === 'audio') return audioRow(m);
@@ -497,8 +506,8 @@ function driveBubble(m, f) {
   return h('div', { class: 'fcard', role: 'button', tabindex: 0, onclick: function () {
     if (DL[id] || busy) { try { JSApp.dlCancel(id); } catch (e) {} return; }
     DL[id] = { pct: 0 };
-    if (isPdf(f)) AUTO[id] = f.name || 'PDF';
-    try { JSApp.dlStart(id, driveDl(f), f.name || 'file', m.type, f.size || 0); } catch (e) { delete DL[id]; toast('ডাউনলোড চালু করা যায়নি।'); }
+    AUTO[id] = { name: f.name || 'file', type: m.type, pdf: isPdf(f) };
+    try { JSApp.dlStart(id, dlUrl(f), f.name || 'file', m.type, f.size || 0); } catch (e) { delete DL[id]; toast('ডাউনলোড চালু করা যায়নি।'); }
     refresh();
   } }, h('span', { class: 'ic', text: busy ? '✕' : '⬇' }),
     h('span', null, h('div', { class: 'fn', text: (m.type === 'video' ? '🎬 ' : m.type === 'audio' ? '🎤 ' : '') + (f.name || 'file') }),
@@ -676,7 +685,7 @@ function renderLogin() {
     btn.disabled = true; err.textContent = '';
     token = '';
     api('login', { number: n, pin: pin.value, name: name.value.trim() }).then(function (d) {
-      me = d.num; token = d.token; lsSet('tel_num', me); lsSet('tel_token', token);
+      me = d.num; token = d.token; lsSet('tel_num', me); lsSet('tel_token', token); pushSync();
       if (d.name) lsSet('chatName', d.name);
       loadLocal(); loadOutbox(); loadSent(); loadMedia(); screen = 'home'; tab = 'chats'; render(); startSync();
       try { if (window.Notification && Notification.permission === 'default') Notification.requestPermission(); } catch (x) {}
@@ -687,9 +696,19 @@ function renderLogin() {
   };
   view.appendChild(form);
 }
+/* tell the app who is logged in / where the server is: message + call notifications then work with the app closed */
+function pushSync() {
+  try {
+    if (!window.JSApp || !JSApp.pushSession) return;
+    if (!me || !token) { JSApp.pushLogout(); return; }
+    JSApp.pushSession(JSON.stringify({ base: base || '', token: token, me: me, dev: dev, rt: refreshToken || lsGet('tel_rt') || '', key: KEY, db: DB }));
+  } catch (e) {}
+}
+setInterval(function () { if (typeof KEY !== 'undefined') pushSync(); }, 60000);
+setTimeout(function () { if (typeof KEY !== 'undefined') pushSync(); }, 3000);
 function loggedOut() {
   if (!token) return;
-  token = ''; lsSet('tel_token', null); syncGen++; if (syncCtl) syncCtl.abort();
+  token = ''; lsSet('tel_token', null); syncGen++; if (syncCtl) syncCtl.abort(); pushSync();
   endCall(false);
   layers.slice().forEach(function (l) { l.close(); });
   connected = false; screen = 'home'; render();
@@ -1113,6 +1132,7 @@ function bubble(m) {
     if (m.type === 'image') b.appendChild(h('img', { class: 'pic', loading: 'lazy', alt: f.name, src: mediaSrc(f), onclick: function () { showImage(mediaSrc(f)); } }));
     else if (m.type === 'audio') b.appendChild(audioRow(m));
     else if (m.type === 'video') b.appendChild(videoCard(fileUrl(f), f));
+    else if (NATIVE) b.appendChild(driveBubble(m, f));                  // file kept on the server phone: tap = saved on this phone too
     else b.appendChild(fileCardAuto(fileUrl(f) + '?dl=1', f, fileUrl(f)));
   }
   if (m.text && m.type !== 'call' && !m.del) b.appendChild(h('div', { class: 'txt' }, linkify(m.text)));
@@ -2111,7 +2131,7 @@ function check() {
   });
 }
 function goOnline(u) {
-  var fresh = base !== u; base = u; lsSet('tel_last', u);
+  var fresh = base !== u; base = u; lsSet('tel_last', u); pushSync();
   setStatus('on', 'সার্ভার চালু আছে'); $('start').hidden = true; $('msgline').textContent = '';
   if (fresh || !syncCtl) { startSync(); refresh(); }
 }

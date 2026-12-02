@@ -68,6 +68,14 @@ public class ChatActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);   // needed for the "new version" notification while the app is closed
         }
+        callOverLock(getIntent());
+        if (Build.VERSION.SDK_INT >= 34) {
+            android.app.NotificationManager nmg = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (!nmg.canUseFullScreenIntent() && !getSharedPreferences("push", MODE_PRIVATE).getBoolean("fsiAsked", false)) {
+                getSharedPreferences("push", MODE_PRIVATE).edit().putBoolean("fsiAsked", true).apply();
+                try { startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:" + getPackageName()))); } catch (Throwable ignored) { }   // lets the call screen open over the lock screen
+            }
+        }
         UpdateReceiver.schedule(this);   // background update check keeps running even if the server page is never opened
         media = new LocalMedia(this);
         web = new WebView(this);
@@ -150,6 +158,16 @@ public class ChatActivity extends Activity {
         public void openServer() {
             runOnUiThread(ChatActivity.this::askServerPassword);
         }
+
+        /** The page tells the app who is logged in and where the server is, so notifications work with the app closed. */
+        @JavascriptInterface
+        public void pushSession(String json) {
+            PushService.saveSession(ChatActivity.this, json);
+            PushService.ensure(ChatActivity.this);
+        }
+
+        @JavascriptInterface
+        public void pushLogout() { PushService.clearSession(ChatActivity.this); }
 
         @JavascriptInterface
         public String appVersion() { return Updater.installedName(ChatActivity.this); }
@@ -293,10 +311,46 @@ public class ChatActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        PushService.appVisible = true;
+        PushService.ensure(this);
+        try {
+            ((android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancelAll();   // what you just opened is no longer news
+        } catch (Throwable ignored) { }
         // a new release is picked up the moment the app is opened (Wi-Fi + auto update: downloaded and installed by itself)
         new Thread(() -> {
             try { Updater.checkInBackground(getApplicationContext()); } catch (Throwable ignored) { }
         }).start();
+    }
+
+    @Override
+    protected void onPause() {
+        PushService.appVisible = false;
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (Build.VERSION.SDK_INT >= 27) setShowWhenLocked(false);
+        super.onStop();
+    }
+
+    /** Opened from an incoming-call notification: show over the lock screen and light the screen up. */
+    private void callOverLock(Intent in) {
+        if (in == null || !in.getBooleanExtra("call", false)) return;
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        } else {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED | android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+        }
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    @Override
+    protected void onNewIntent(Intent in) {
+        super.onNewIntent(in);
+        setIntent(in);
+        callOverLock(in);
     }
 
     @Override

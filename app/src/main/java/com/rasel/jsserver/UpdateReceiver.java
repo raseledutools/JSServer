@@ -22,6 +22,7 @@ public class UpdateReceiver extends BroadcastReceiver {
     public void onReceive(Context ctx, Intent intent) {
         final Context app = ctx.getApplicationContext();
         schedule(app, EVERY_MS); // arm the next round first, whatever happens below
+        PushService.ensure(app);   // boot / update / every tick: make sure message + call notifications are running
         if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) return;
         if (!BUSY.compareAndSet(false, true)) return;   // a check is still running: never pile them up
         final PendingResult pr = goAsync();
