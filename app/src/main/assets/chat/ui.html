@@ -2043,7 +2043,14 @@ function checkCalls() {
   });
   if (call && call.out && call.id && !call.accepted && S.msgs[call.id] && S.msgs[call.id].ans === 2) { toast('Declined'); endCall(false); }
 }
+/* "Answer" tapped on the call notification: connect straight away, no second ring */
+function wantAnswer(id) { try { return !!(window.JSApp && JSApp.answerId && JSApp.answerId() === id); } catch (e) { return false; } }
+window.__answer = function () {
+  if (ringing && wantAnswer(ringing.id)) { var m = ringing.m; try { JSApp.answerDone(); } catch (e) {} accept(m); }
+  else checkCalls();
+};
 function showIncoming(m) {
+  if (wantAnswer(m.id)) { try { JSApp.answerDone(); } catch (e) {} accept(m); return; }
   var video = m.text === 'video';
   var r = ringing = { id: m.id, m: m };
   r.ui = callScreen(m.from, video, 'in'); r.ui.st.textContent = 'Incoming call…'; r.ui.btns.className = 'btns two';

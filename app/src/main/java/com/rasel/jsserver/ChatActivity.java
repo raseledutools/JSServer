@@ -45,6 +45,8 @@ public class ChatActivity extends Activity {
     static volatile boolean unlocked = false;
 
     private WebView web;
+    private static volatile String answerId = null;
+    private static volatile long answerAt = 0;
     private ValueCallback<Uri[]> filePicker;
     private PermissionRequest pendingPerm;
     private LocalMedia media;
@@ -69,6 +71,7 @@ public class ChatActivity extends Activity {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);   // needed for the "new version" notification while the app is closed
         }
         callOverLock(getIntent());
+        takeAnswer(getIntent());
         if (Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(this) && !getSharedPreferences("push", MODE_PRIVATE).getBoolean("ovlAsked", false)) {
             getSharedPreferences("push", MODE_PRIVATE).edit().putBoolean("ovlAsked", true).apply();
             try { startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); } catch (Throwable ignored) { }   // lets an incoming call open its screen at once
@@ -168,6 +171,16 @@ public class ChatActivity extends Activity {
             PushService.saveSession(ChatActivity.this, json);
             PushService.ensure(ChatActivity.this);
         }
+
+        /** Call id the person tapped "Answer" for in the notification ('' if none / older than a minute). */
+        @JavascriptInterface
+        public String answerId() {
+            String a = answerId;
+            return a != null && System.currentTimeMillis() - answerAt < 60000 ? a : "";
+        }
+
+        @JavascriptInterface
+        public void answerDone() { answerId = null; }
 
         @JavascriptInterface
         public void pushLogout() { PushService.clearSession(ChatActivity.this); }
@@ -349,11 +362,21 @@ public class ChatActivity extends Activity {
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
+    /** "Answer" was tapped on the call notification: remember which call, and tell the page if it is already open. */
+    private void takeAnswer(Intent in) {
+        if (in == null || !in.hasExtra("answer")) return;
+        answerId = in.getStringExtra("answer");
+        answerAt = System.currentTimeMillis();
+        in.removeExtra("answer");
+        if (web != null) web.post(() -> web.evaluateJavascript("window.__answer&&window.__answer()", null));
+    }
+
     @Override
     protected void onNewIntent(Intent in) {
         super.onNewIntent(in);
         setIntent(in);
         callOverLock(in);
+        takeAnswer(in);
     }
 
     @Override

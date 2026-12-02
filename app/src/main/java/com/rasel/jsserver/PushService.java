@@ -364,6 +364,11 @@ public class PushService extends Service {
             Intent dec = new Intent(this, PushService.class).setAction(ACT_DECLINE).putExtra("id", id);
             PendingIntent decPi = PendingIntent.getService(this, 32, dec, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             PendingIntent open = openApp(true, m.optString("from", ""));
+            // "Answer": the page connects the call at once, no second ring
+            PendingIntent answerPi = PendingIntent.getActivity(this, 33,
+                    new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            .putExtra("call", true).putExtra("answer", id).putExtra("peer", m.optString("from", "")),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH_CALL) : new Notification.Builder(this);
             b.setSmallIcon(android.R.drawable.sym_action_call).setContentTitle(who)
                     .setContentText("Incoming " + (video ? "video" : "voice") + " call")
@@ -371,7 +376,7 @@ public class PushService extends Service {
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                     .setContentIntent(open).setFullScreenIntent(open, true)
                     .addAction(new Notification.Action.Builder(null, "Decline", decPi).build())
-                    .addAction(new Notification.Action.Builder(null, "Answer", open).build());
+                    .addAction(new Notification.Action.Builder(null, "Answer", answerPi).build());
             if (Build.VERSION.SDK_INT < 26) {
                 b.setPriority(Notification.PRIORITY_MAX).setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)).setVibrate(new long[]{0, 800, 600, 800});
             }
