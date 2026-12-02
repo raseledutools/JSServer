@@ -1,0 +1,368 @@
+package com.rasel.jsserver;
+
+import android.media.Image;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
+import android.os.Handler;
+import android.os.HandlerThread;
+
+import org.webrtc.VideoFrame;
+import org.webrtc.VideoSink;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * CCTV recording. Hooked on the WebRTC camera track (RtcCamera): every frame is scaled down to ~640 wide, ~10 fps and
+ * written by the hardware H.264 encoder into 15 minute mp4 segments in the app's private folder.
+ * Every 4 hours (and when the camera stops, and at the next start for leftovers) the finished segments are posted one by one
+ * to the local chat server (POST 127.0.0.1 /tel/cam/rec). The server puts each one into the "CCTV" group and moves it to
+ * Drive; the phone copy is deleted as soon as the server has accepted it.
+ */
+final class CctvRecorder implements VideoSink {
+    /** Master switch for recording. */
+    static final boolean ENABLED = true;
+
+    private static final int MAX_W = 640;
+    private static final int FPS = 10;
+    private static final int BITRATE = 450000;                         // ~50 MB per 15 min
+    private static final long SEGMENT_MS = 15L * 60 * 1000;
+    private static final long UPLOAD_EVERY_MS = 4L * 60 * 60 * 1000;    // batch upload every 4 hours
+    private static final long RETRY_MS = 10L * 60 * 1000;               // server / network not ready: try again later
+    private static final long MIN_FREE_BYTES = 200L * 1024 * 1024;      // do not fill the phone
+    private static final Object UP_LOCK = new Object();
+
+    private final File dir;
+    private final int port;
+
+    private volatile boolean stopped = false;
+    private HandlerThread thread;
+    private volatile Handler handler;
+    private Thread uploader;
+    private final AtomicBoolean busy = new AtomicBoolean(false);
+    private long lastNs = 0;
+
+    // encoder state: only touched on the "cc-rec" thread (and in stop() through that thread)
+    private MediaCodec codec;
+    private MediaMuxer muxer;
+    private int track = -1;
+    private boolean muxStarted = false, wrote = false;
+    private File partFile;
+    private String segName;
+    private long segStartMs, firstNs, lastPtsUs, failUntil = 0;
+    private int segW, segH, rot;
+    private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+
+    CctvRecorder(android.content.Context ctx, int port) {
+        this.dir = new File(ctx.getApplicationContext().getFilesDir(), "cctv");
+        this.port = port;
+    }
+
+    void start() {
+        dir.mkdirs();
+        File[] old = dir.listFiles((d, n) -> n.endsWith(".part"));        // unfinished files of a crashed run cannot be played
+        if (old != null) for (File f : old) f.delete();
+        thread = new HandlerThread("cc-rec");
+        thread.start();
+        handler = new Handler(thread.getLooper());
+        uploader = new Thread(this::uploadLoop, "cc-rec-up");
+        uploader.start();
+    }
+
+    /** Closes the running segment and uploads what is finished. Blocks a moment: call it from a background thread. */
+    void stop() {
+        if (stopped) return;
+        stopped = true;
+        try { if (uploader != null) uploader.interrupt(); } catch (Throwable ignored) { }
+        Handler h = handler;
+        if (h != null) {
+            final CountDownLatch done = new CountDownLatch(1);
+            try {
+                h.post(() -> {
+                    try { if (codec != null) finishSegment(); } catch (Throwable ignored) { }
+                    done.countDown();
+                });
+                done.await(8, TimeUnit.SECONDS);
+            } catch (Throwable ignored) {
+            }
+        }
+        try { if (thread != null) thread.quitSafely(); } catch (Throwable ignored) { }
+        handler = null;
+        thread = null;
+        Thread flush = new Thread(this::uploadAll, "cc-rec-flush");       // anything not sent now goes out at the next start
+        flush.start();
+    }
+
+    // ---------------------------------------------------------------- frames in
+
+    @Override
+    public void onFrame(VideoFrame frame) {
+        if (stopped) return;
+        long ts = frame.getTimestampNs();
+        if (lastNs != 0 && ts - lastNs < 1000000000L / FPS - 5000000L) return;     // ~10 pictures a second is plenty for CCTV
+        if (!busy.compareAndSet(false, true)) return;                              // still busy with the previous one
+        lastNs = ts;
+        final Handler h = handler;
+        if (h == null) {
+            busy.set(false);
+            return;
+        }
+        frame.retain();
+        final VideoFrame f = frame;
+        try {
+            h.post(() -> {
+                try {
+                    encode(f);
+                } catch (Throwable e) {
+                    abortSegment();
+                } finally {
+                    f.release();
+                    busy.set(false);
+                }
+            });
+        } catch (Throwable e) {
+            f.release();
+            busy.set(false);
+        }
+    }
+
+    private void encode(VideoFrame frame) throws Exception {
+        long nowMs = System.currentTimeMillis();
+        if (nowMs < failUntil) return;
+        if (codec != null && nowMs - segStartMs >= SEGMENT_MS) finishSegment();
+
+        VideoFrame.Buffer src = frame.getBuffer();
+        if (codec == null) startSegment(src.getWidth(), src.getHeight(), frame.getRotation(), frame.getTimestampNs());
+
+        VideoFrame.Buffer scaled = src.cropAndScale(0, 0, src.getWidth(), src.getHeight(), segW, segH);
+        VideoFrame.I420Buffer i420 = scaled.toI420();
+        try {
+            int idx = codec.dequeueInputBuffer(50000);
+            if (idx >= 0) {
+                Image img = codec.getInputImage(idx);
+                if (img == null) throw new IllegalStateException("no input image");
+                Image.Plane[] p = img.getPlanes();
+                copyPlane(i420.getDataY(), i420.getStrideY(), p[0], segW, segH);
+                copyPlane(i420.getDataU(), i420.getStrideU(), p[1], segW / 2, segH / 2);
+                copyPlane(i420.getDataV(), i420.getStrideV(), p[2], segW / 2, segH / 2);
+                long us = Math.max(0, (frame.getTimestampNs() - firstNs) / 1000);
+                lastPtsUs = us;
+                codec.queueInputBuffer(idx, 0, segW * segH * 3 / 2, us, 0);
+            }
+        } finally {
+            i420.release();
+            scaled.release();
+        }
+        drain(false);
+    }
+
+    private static void copyPlane(ByteBuffer srcBuf, int srcStride, Image.Plane dstPlane, int w, int h) {
+        ByteBuffer src = srcBuf.duplicate();
+        ByteBuffer dst = dstPlane.getBuffer();
+        int rs = dstPlane.getRowStride(), ps = dstPlane.getPixelStride();
+        byte[] row = new byte[w];
+        for (int y = 0; y < h; y++) {
+            src.position(y * srcStride);
+            src.get(row, 0, w);
+            if (ps == 1) {
+                dst.position(y * rs);
+                dst.put(row, 0, w);
+            } else {
+                int base = y * rs;
+                for (int x = 0; x < w; x++) dst.put(base + x * ps, row[x]);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- segments
+
+    private void startSegment(int srcW, int srcH, int rotation, long tsNs) throws Exception {
+        if (dir.getUsableSpace() < MIN_FREE_BYTES) throw new IllegalStateException("storage full");
+        int w = Math.min(MAX_W, srcW) & ~1;
+        int h = (int) ((long) srcH * w / srcW) & ~1;
+        segW = Math.max(16, w);
+        segH = Math.max(16, h);
+        rot = ((rotation % 360) + 360) % 360;
+        firstNs = tsNs;
+        lastPtsUs = 0;
+        segStartMs = System.currentTimeMillis();
+        segName = "cctv_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".mp4";
+        partFile = new File(dir, segName + ".part");
+
+        MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, segW, segH);
+        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+        f.setInteger(MediaFormat.KEY_BIT_RATE, BITRATE);
+        f.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+        codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        codec.start();
+        muxer = new MediaMuxer(partFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        track = -1;
+        muxStarted = false;
+        wrote = false;
+    }
+
+    /** Pulls finished pictures out of the encoder into the mp4 file. */
+    private void drain(boolean eos) {
+        int spins = 0;
+        while (codec != null) {
+            int idx = codec.dequeueOutputBuffer(info, eos ? 10000 : 0);
+            if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!eos || ++spins > 50) return;
+                continue;
+            }
+            if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                track = muxer.addTrack(codec.getOutputFormat());
+                muxer.setOrientationHint(rot);                    // the picture is stored as the sensor sees it; players rotate it
+                muxer.start();
+                muxStarted = true;
+                continue;
+            }
+            if (idx < 0) continue;
+            ByteBuffer out = codec.getOutputBuffer(idx);
+            if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) info.size = 0;
+            if (out != null && info.size > 0 && muxStarted) {
+                out.position(info.offset);
+                out.limit(info.offset + info.size);
+                muxer.writeSampleData(track, out, info);
+                wrote = true;
+            }
+            codec.releaseOutputBuffer(idx, false);
+            if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return;
+        }
+    }
+
+    /** Ends the running segment; a good file becomes cctv_*.mp4 (ready to upload), a broken one is deleted. */
+    private void finishSegment() {
+        File part = partFile;
+        String name = segName;
+        try {
+            int idx = codec.dequeueInputBuffer(100000);
+            if (idx >= 0) codec.queueInputBuffer(idx, 0, 0, lastPtsUs + 1000, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            drain(true);
+        } catch (Throwable ignored) {
+        }
+        boolean good = release();
+        if (good && part != null && part.length() > 0) {
+            if (!part.renameTo(new File(dir, name))) part.delete();
+        } else if (part != null) {
+            part.delete();
+        }
+        partFile = null;
+    }
+
+    private void abortSegment() {
+        try { release(); } catch (Throwable ignored) { }
+        try { if (partFile != null) partFile.delete(); } catch (Throwable ignored) { }
+        partFile = null;
+        failUntil = System.currentTimeMillis() + 60000;           // do not retry on every picture
+    }
+
+    /** Closes codec and muxer. true when the mp4 was finalised with at least one picture in it. */
+    private boolean release() {
+        boolean good = false;
+        try { if (codec != null) codec.stop(); } catch (Throwable ignored) { }
+        try { if (codec != null) codec.release(); } catch (Throwable ignored) { }
+        try {
+            if (muxer != null) {
+                if (muxStarted) {
+                    muxer.stop();
+                    good = wrote;
+                }
+                muxer.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        codec = null;
+        muxer = null;
+        muxStarted = false;
+        return good;
+    }
+
+    // ---------------------------------------------------------------- upload to the local chat server
+
+    private void uploadLoop() {
+        long wait = 30000;                        // leftovers of an earlier run go first
+        while (!stopped) {
+            try { Thread.sleep(wait); } catch (InterruptedException ie) { return; }
+            if (stopped) return;
+            wait = uploadAll() ? UPLOAD_EVERY_MS : RETRY_MS;
+        }
+    }
+
+    /** Sends every finished segment, oldest first. false = something is left for a later try. */
+    private boolean uploadAll() {
+        synchronized (UP_LOCK) {
+            File[] files = dir.listFiles((d, n) -> n.endsWith(".mp4"));
+            if (files == null || files.length == 0) return true;
+            Arrays.sort(files);                   // the names carry the time
+            for (File f : files) {
+                if (!uploadOne(f)) return false;
+            }
+            return true;
+        }
+    }
+
+    private static String caption(String name) {
+        // cctv_20261202_141500.mp4 -> "CCTV 2026-12-02 14:15"
+        try {
+            String d = name.substring(5, 13), t = name.substring(14, 20);
+            return "CCTV " + d.substring(0, 4) + "-" + d.substring(4, 6) + "-" + d.substring(6, 8)
+                    + " " + t.substring(0, 2) + ":" + t.substring(2, 4);
+        } catch (Throwable e) {
+            return "CCTV";
+        }
+    }
+
+    private boolean uploadOne(File f) {
+        HttpURLConnection c = null;
+        try {
+            String name = f.getName();
+            String cid = "rec_" + name.substring(0, name.length() - 4);       // same file sent twice is posted once
+            URL url = new URL("http://127.0.0.1:" + port + "/tel/cam/rec?name=" + URLEncoder.encode(name, "UTF-8")
+                    + "&cid=" + cid + "&caption=" + URLEncoder.encode(caption(name), "UTF-8"));
+            c = (HttpURLConnection) url.openConnection();
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(120000);
+            c.setDoOutput(true);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Content-Type", "video/mp4");
+            c.setFixedLengthStreamingMode(f.length());
+            try (InputStream in = new FileInputStream(f); OutputStream os = c.getOutputStream()) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            }
+            int code = c.getResponseCode();
+            if (code == 200) {
+                f.delete();
+                return true;
+            }
+            if (code == 400 || code == 413) {                     // the server will never take this one: keep it aside, do not block the rest
+                f.renameTo(new File(f.getParentFile(), f.getName() + ".bad"));
+                return true;
+            }
+            return false;                                         // 409 (no chat user yet), 5xx ...: try again later
+        } catch (Throwable e) {
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+}

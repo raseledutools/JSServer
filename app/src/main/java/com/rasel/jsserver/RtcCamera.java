@@ -59,6 +59,7 @@ final class RtcCamera {
     private CameraVideoCapturer capturer;
     private VideoSource source;
     private VideoTrack track;
+    private CctvRecorder recorder;
     private Thread poller;
     private final ExecutorService io = Executors.newCachedThreadPool();
     private final Map<String, PeerConnection> peers = new ConcurrentHashMap<>();
@@ -105,6 +106,15 @@ final class RtcCamera {
             capturer.initialize(helper, app, source.getCapturerObserver());
             capturer.startCapture(1280, 720, 30);
             track = factory.createVideoTrack("cc-video", source);
+            if (CctvRecorder.ENABLED) {                 // CCTV: record this camera into 15 min files, uploaded to the CCTV group
+                try {
+                    recorder = new CctvRecorder(app, port);
+                    recorder.start();
+                    track.addSink(recorder);
+                } catch (Throwable e) {
+                    recorder = null;                    // recording must never stop the live view
+                }
+            }
 
             poller = new Thread(this::pollLoop, "cc-rtc-poll");
             poller.start();
@@ -120,6 +130,9 @@ final class RtcCamera {
         if (stopped && factory == null) return;
         stopped = true;
         try { if (poller != null) poller.interrupt(); } catch (Throwable ignored) { }
+        try { if (track != null && recorder != null) track.removeSink(recorder); } catch (Throwable ignored) { }
+        try { if (recorder != null) recorder.stop(); } catch (Throwable ignored) { }
+        recorder = null;
         for (PeerConnection pc : peers.values()) {
             try { pc.close(); } catch (Throwable ignored) { }
             try { pc.dispose(); } catch (Throwable ignored) { }

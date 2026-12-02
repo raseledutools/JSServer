@@ -6,6 +6,8 @@ const path = require('path');
 const crypto = require('crypto');
 
 const MAIN = 'g_main';              // the old public "Group Chat": every member is in it
+const CCTV = 'g_cctv';              // CCTV recordings of the CC camera land here (posted by the pseudo user below)
+const CCTV_USER = 'cctv';
 const MAX_KEEP = 3000;
 const DAY = 24 * 3600 * 1000;
 
@@ -135,7 +137,7 @@ module.exports = function createTelephone(opt) {
     return x ? { key: 'u' + x.file.stored, file: x.file } : null;
   }
   // photos and status media stay private (served through the phone); the rest is opened straight from Drive
-  const keepsName = (x) => !x.to || x.type === 'image';
+  const keepsName = (x) => !x.to || x.type === 'image' || x.from === CCTV_USER;
   async function moveToDrive(file) {
     const stored = file.stored;
     const isPublic = !withFile().filter((x) => x.file.stored === stored).every(keepsName);
@@ -705,6 +707,36 @@ module.exports = function createTelephone(opt) {
       json(res, 200, { ok: true });
     });
   }
+  // ---- CCTV recording: the app posts finished mp4 segments here (127.0.0.1 only). Each one becomes a message in the
+  // "CCTV" group; the normal Drive queue (pump) then moves it to Drive and frees the phone. Footage stays private (see keepsName).
+  // The group starts with the first registered user as its only member; members can add others from the group screen.
+  function ensureCctv() {
+    const real = Object.keys(db.users).filter((n) => n !== CCTV_USER)
+      .sort((a, b) => (db.users[a].createdAt || 0) - (db.users[b].createdAt || 0));
+    if (!real.length) return false;
+    let ch = false;
+    if (!db.users[CCTV_USER]) { db.users[CCTV_USER] = { name: 'CCTV', salt: '', hash: '', tokens: [], createdAt: Date.now(), seen: 0 }; ch = true; }
+    if (!db.groups[CCTV]) { db.groups[CCTV] = { id: CCTV, name: 'CCTV', members: [real[0]], admin: real[0], createdAt: Date.now() }; ch = true; }
+    if (ch) changed();
+    return true;
+  }
+  function camRec(req, res, u) {
+    if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
+    if (!ensureCctv()) { req.resume(); return fail(res, 409, 'no users yet'); }
+    const cid = clean(u.searchParams.get('cid'), 60);
+    if (cid && db.msgs.some((x) => x.cid === cid && x.from === CCTV_USER)) { req.resume(); return json(res, 200, { ok: true, dup: true }); }
+    const fname = clean(u.searchParams.get('name'), 80).replace(/[\\/]/g, '_') || 'cctv.mp4';
+    const caption = clean(u.searchParams.get('caption'), 200);
+    opt.receive(req, res, fname, (file) => {
+      if (!file) return fail(res, 500, 'save');
+      delete file.image;
+      const m = { from: CCTV_USER, to: CCTV, type: 'video', text: caption, file };
+      if (cid) m.cid = cid;
+      addMsg(m);
+      json(res, 200, { ok: true, id: m.id });
+      setImmediate(pump);
+    });
+  }
   function camPush(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
     try { req.socket.setNoDelay(true); } catch (e) {}
@@ -786,6 +818,7 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'login') { readJson(req, res, (d) => login(req, res, d)); return true; }
     if (req.method === 'POST' && op === 'cam/push') { camPush(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
+    if (req.method === 'POST' && op === 'cam/rec') { camRec(req, res, u); return true; }
     if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
     if (req.method === 'GET' && op === 'cam/rtc/next') { rtcNext(req, res, u); return true; }
     if (req.method === 'POST' && op === 'cam/rtc/answer') { rtcAnswer(req, res); return true; }
