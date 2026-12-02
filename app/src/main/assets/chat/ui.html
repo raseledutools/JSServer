@@ -177,6 +177,7 @@
   .cam .camctl { display:flex; flex-wrap:wrap; gap:8px; padding:8px 14px; background:#111; }
   .cam .camctl[hidden] { display:none; }
   .cam .camctl button { padding:8px 12px; border-radius:18px; border:0; background:#fff2; color:#fff; font-size:14px; }
+  .cam .camctl .camnote { flex-basis:100%; color:#bbb; font-size:12px; }
   .cam .camctl button.on { background:#1f7aec; }
   .cam .camtop { position:absolute; top:calc(env(safe-area-inset-top) + 14px); left:14px; z-index:3; color:#fff; font-weight:600; text-shadow:0 1px 3px #000; }
   .story .bars { display:flex; gap:4px; padding:10px 10px 0; } .story .bars i { flex:1; height:3px; border-radius:2px; background:#fff4; overflow:hidden; } .story .bars b { display:block; height:100%; width:0; background:#fff; }
@@ -953,7 +954,7 @@ function iceDone(p, ms) {
 }
 function openCamera() {
   var alive = true, seq = 0, ctl = null, lastUrl = '', rot = 0, extra = 0, got = 0, side = '', kind = '', tag = '', pc = null, rtcTimer = 0, rtcTries = 0, rtcFrames = 0;
-  var owner = false, cfg = null, zoomK = 1, mic = null, micOn = false;
+  var owner = false, hint = '', cfg = null, zoomK = 1, mic = null, micOn = false;
   var img = h('img', { class: 'camimg', alt: 'CC Camera' });
   var msg = h('div', { class: 'cammsg', text: 'ক্যামেরা খোঁজা হচ্ছে…' });
   var vid = h('video', { class: 'camimg', playsinline: true, autoplay: true, muted: true });
@@ -1026,7 +1027,7 @@ function openCamera() {
         if (!alive) return;
         if (!j || !j.on) { say(offText); got = 0; return next(3000); }
         if (j.side) side = j.side;
-        owner = !!j.owner; cfg = j.cfg || null;
+        owner = !!j.owner; hint = j.hint || ''; cfg = j.cfg || null;
         setKind(j.kind === 'rtc' ? 'rtc' : 'jpeg');
         refreshCtl();
         run();
@@ -1134,6 +1135,9 @@ function openCamera() {
       if (cfg.intercom) ctlbar.appendChild(cbtn(micOn ? '🎤 কথা বলছেন' : '🎤 ইন্টারকম', micOn, toggleMic));
       ctlbar.appendChild(cbtn('⚙️ সেটিং', false, openSettings));
     }
+    if (!rtc) ctlbar.appendChild(h('div', { class: 'camnote', text: 'ক্যামেরা বদল, কোয়ালিটি, টর্চ, ইন্টারকম ও সেটিং পেতে সার্ভার ফোনে WebRTC দিয়ে CC Camera চালু করুন।' }));
+    else if (!owner) ctlbar.appendChild(h('div', { class: 'camnote', text: 'নিয়ন্ত্রণ শুধু মালিকের' + (hint ? ' (' + hint + ')' : '') + '। সার্ভার ফোনের অ্যাপ থেকে খুললে এগুলো পাবেন।' }));
+    else if (!cfg) ctlbar.appendChild(h('div', { class: 'camnote', text: 'সেটিং লোড হয়নি। পেজ বন্ধ করে আবার খুলুন।' }));
     ctlbar.hidden = false;
   }
   function openSettings() {

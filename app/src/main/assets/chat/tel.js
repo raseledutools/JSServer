@@ -664,17 +664,17 @@ module.exports = function createTelephone(opt) {
     rtc.pend.forEach((p) => { clearTimeout(p.timer); json(p.res, 200, { on: false }); });
     rtc.pend.clear(); rtcKick();
   }
-  function camInfo(res, me) {
+  function camInfo(res, me, req) {
     const kind = rtcOn() ? 'rtc' : camOn() ? 'jpeg' : '';
-    const o = { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side, owner: isOwner(me) };
+    const o = { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side, owner: isOwner(me, req), hint: ownerHint() };
     if (o.owner) o.cfg = camCfg;
     json(res, 200, o);
   }
-  function rtcOffer(res, me, d) {
+  function rtcOffer(res, me, d, req) {
     if (!rtcOn()) return json(res, 200, { on: false });
     const sdp = typeof d.sdp === 'string' ? d.sdp : '';
     if (sdp.length < 50 || sdp.length > 60000 || sdp.indexOf('v=0') !== 0) return fail(res, 400, 'sdp');
-    if (/^m=audio /m.test(sdp) && (!camCfg.intercom || !isOwner(me))) return fail(res, 403, 'intercom');
+    if (/^m=audio /m.test(sdp) && (!camCfg.intercom || !isOwner(me, req))) return fail(res, 403, 'intercom');
     if (rtc.pend.size >= 8) return fail(res, 429, 'busy');
     const id = crypto.randomBytes(6).toString('hex');
     const p = { id, me, sdp, res, timer: null };
@@ -723,7 +723,8 @@ module.exports = function createTelephone(opt) {
   const cfgWaiters = new Set();
   const ownerNum = () => Object.keys(db.users).filter((n) => n !== CCTV_USER)
     .sort((a, b) => (db.users[a].createdAt || 0) - (db.users[b].createdAt || 0))[0] || '';
-  const isOwner = (n) => !!n && n === ownerNum();
+  const isOwner = (n, req) => !!n && (n === ownerNum() || (!!req && isLocal(req)));      // first user, or the app on this phone itself
+  const ownerHint = () => { const n = ownerNum(); return n.length > 6 ? n.slice(0, 4) + '***' + n.slice(-3) : ''; };
   function cfgChanged() {
     camCfg.rev = Math.max(camCfg.rev + 1, Date.now());
     const sv = {}; CFG_SAVED.forEach((k) => { sv[k] = camCfg[k]; });
@@ -738,8 +739,8 @@ module.exports = function createTelephone(opt) {
     cfgWaiters.add(w);
     res.on('close', () => { cfgWaiters.delete(w); clearTimeout(w.timer); });
   }
-  function cfgSet(res, me, d) {
-    if (!isOwner(me)) return fail(res, 403, 'owner only');
+  function cfgSet(res, me, d, req) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
     ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom'].forEach(flag);
     ['from', 'to'].forEach((k) => { if (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(d[k]))) camCfg[k] = String(d[k]); });
@@ -868,9 +869,9 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'cam/rtc/answer') { rtcAnswer(req, res); return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
-    if (req.method === 'GET' && op === 'cam/info') { camInfo(res, me); return true; }
-    if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d)); return true; }
-    if (req.method === 'POST' && op === 'cam/rtc') { readJson(req, res, (d) => rtcOffer(res, me, d)); return true; }
+    if (req.method === 'GET' && op === 'cam/info') { camInfo(res, me, req); return true; }
+    if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d, req)); return true; }
+    if (req.method === 'POST' && op === 'cam/rtc') { readJson(req, res, (d) => rtcOffer(res, me, d, req)); return true; }
     if (req.method === 'GET' && op === 'cam/frame') { camFrame(req, res, me, u); return true; }
     if (req.method === 'GET' && op === 'cam/stream') { camStream(req, res, me); return true; }
     if (req.method === 'GET' && op === 'cam/ack') {
