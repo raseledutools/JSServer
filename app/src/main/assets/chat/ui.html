@@ -174,6 +174,10 @@
   .cam .camfoot { display:flex; align-items:center; gap:12px; padding:10px 14px calc(env(safe-area-inset-bottom) + 10px); background:#111; color:#fff; font-size:14px; }
   .cam .camfoot .caminfo { flex:1; }
   .cam .camfoot button { padding:8px 14px; border-radius:18px; border:0; background:#fff2; color:#fff; font-size:14px; }
+  .cam .camctl { display:flex; flex-wrap:wrap; gap:8px; padding:8px 14px; background:#111; }
+  .cam .camctl[hidden] { display:none; }
+  .cam .camctl button { padding:8px 12px; border-radius:18px; border:0; background:#fff2; color:#fff; font-size:14px; }
+  .cam .camctl button.on { background:#1f7aec; }
   .cam .camtop { position:absolute; top:calc(env(safe-area-inset-top) + 14px); left:14px; z-index:3; color:#fff; font-weight:600; text-shadow:0 1px 3px #000; }
   .story .bars { display:flex; gap:4px; padding:10px 10px 0; } .story .bars i { flex:1; height:3px; border-radius:2px; background:#fff4; overflow:hidden; } .story .bars b { display:block; height:100%; width:0; background:#fff; }
   .story .who2 { display:flex; align-items:center; gap:10px; padding:10px 60px 10px 12px; } .story .who2 b { display:block; } .story .who2 span { font-size:12px; color:#ccc; }
@@ -949,6 +953,7 @@ function iceDone(p, ms) {
 }
 function openCamera() {
   var alive = true, seq = 0, ctl = null, lastUrl = '', rot = 0, extra = 0, got = 0, side = '', kind = '', tag = '', pc = null, rtcTimer = 0, rtcTries = 0, rtcFrames = 0;
+  var owner = false, cfg = null, zoomK = 1, mic = null, micOn = false;
   var img = h('img', { class: 'camimg', alt: 'CC Camera' });
   var msg = h('div', { class: 'cammsg', text: 'ক্যামেরা খোঁজা হচ্ছে…' });
   var vid = h('video', { class: 'camimg', playsinline: true, autoplay: true, muted: true });
@@ -956,9 +961,10 @@ function openCamera() {
   var stage = h('div', { class: 'camstage' }, img, vid, msg);
   var info = h('div', { class: 'caminfo', text: '' });
   var spin = h('button', { type: 'button', text: '⟳ ঘোরান', onclick: function () { extra = (extra + 90) % 360; place(); } });
+  var ctlbar = h('div', { class: 'camctl', hidden: true });
   var el = h('div', { class: 'full cam' });
-  var l = layer(el, function () { alive = false; clearInterval(tick); closeRtc(); if (ctl) ctl.abort(); if (lastUrl) URL.revokeObjectURL(lastUrl); });
-  add(el, [h('div', { class: 'camtop', text: '📹 CC Camera' }), ib('close', 'Close', l.close, 'x'), stage, h('div', { class: 'camfoot' }, info, spin)]);
+  var l = layer(el, function () { alive = false; clearInterval(tick); closeRtc(); stopMic(); if (ctl) ctl.abort(); if (lastUrl) URL.revokeObjectURL(lastUrl); });
+  add(el, [h('div', { class: 'camtop', text: '📹 CC Camera' }), ib('close', 'Close', l.close, 'x'), stage, ctlbar, h('div', { class: 'camfoot' }, info, spin)]);
   function say(t) { msg.textContent = t; msg.hidden = !t; if (t) { img.style.visibility = 'hidden'; vid.style.visibility = 'hidden'; info.textContent = ''; } }
   function place() {
     var m = kind === 'rtc' ? vid : img;
@@ -967,7 +973,7 @@ function openCamera() {
     var bw = swap ? nh : nw, bh = swap ? nw : nh;
     var k = Math.min(stage.clientWidth / bw, stage.clientHeight / bh);
     m.style.width = Math.round(nw * k) + 'px'; m.style.height = Math.round(nh * k) + 'px';
-    m.style.transform = 'translate(-50%,-50%) rotate(' + deg + 'deg)';
+    m.style.transform = 'translate(-50%,-50%) rotate(' + deg + 'deg) scale(' + zoomK + ')';
   }
   img.onload = place; vid.onloadedmetadata = place; vid.onresize = place;
   window.addEventListener('resize', place);
@@ -1020,7 +1026,9 @@ function openCamera() {
         if (!alive) return;
         if (!j || !j.on) { say(offText); got = 0; return next(3000); }
         if (j.side) side = j.side;
+        owner = !!j.owner; cfg = j.cfg || null;
         setKind(j.kind === 'rtc' ? 'rtc' : 'jpeg');
+        refreshCtl();
         run();
       })
       .catch(function (e) { clearTimeout(to); if (!alive || e === 'stop') return; next(2000); });
@@ -1045,6 +1053,7 @@ function openCamera() {
       next(rtcTries >= 3 ? 5000 : (ms || 2500));
     }
     mine.addTransceiver('video', { direction: 'recvonly' });
+    if (mic) mic.getAudioTracks().forEach(function (t) { mine.addTrack(t, mic); });      // intercom: the offer carries our voice
     mine.ontrack = function (e) {
       vid.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
       var pl = vid.play(); if (pl && pl.catch) pl.catch(function () {});
@@ -1080,6 +1089,7 @@ function openCamera() {
       })
       .then(function (r) {
         if (r.status === 401) { loggedOut(); throw 'stop'; }
+        if (r.status === 403 && mic) { stopMic(); toast('ইন্টারকম বন্ধ আছে বা অনুমতি নেই'); throw 'retry'; }
         return r.json().catch(function () { return {}; });
       })
       .then(function (j) {
@@ -1090,7 +1100,61 @@ function openCamera() {
           setTimeout(function () { if (!dead && pc === mine && !up) bad('WebRTC যুক্ত হচ্ছে না, আবার চেষ্টা হচ্ছে…', 1000); }, 12000);
         });
       })
-      .catch(function (e) { if (e === 'stop' || dead) return; bad('সংযোগ হচ্ছে না, আবার চেষ্টা হচ্ছে…', 2500); });
+      .catch(function (e) { if (e === 'stop' || dead) return; if (e === 'retry') return bad('', 300); bad('সংযোগ হচ্ছে না, আবার চেষ্টা হচ্ছে…', 2500); });
+  }
+  /* owner controls: camera side, light, quality, intercom, settings. Zoom is digital and works for everyone. */
+  function setCfg(patch) {
+    return fetch(base + '/tel/cam/cfg', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(patch), cache: 'no-store' })
+      .then(function (r) { if (r.status === 401) { loggedOut(); throw 'stop'; } if (!r.ok) throw 0; return r.json(); })
+      .then(function (j) { if (j && j.cfg) cfg = j.cfg; refreshCtl(); return j; })
+      .catch(function (e) { if (e !== 'stop') toast('বদলানো যায়নি'); });
+  }
+  function stopMic() { if (mic) { try { mic.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} } mic = null; micOn = false; }
+  function toggleMic() {
+    if (micOn) { micOn = false; if (mic) mic.getAudioTracks().forEach(function (t) { t.enabled = false; }); return refreshCtl(); }
+    if (mic) { micOn = true; mic.getAudioTracks().forEach(function (t) { t.enabled = true; }); return refreshCtl(); }
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }).then(function (st) {
+      if (!alive) { st.getTracks().forEach(function (t) { t.stop(); }); return; }
+      mic = st; micOn = true; refreshCtl();
+      rtcTries = 0; rtcStart();                                  // reconnect once so the offer includes the microphone
+    }).catch(function () { toast('মাইক চালু করা যায়নি'); });
+  }
+  var QNAME = { low: 'কম · 360p', mid: 'মাঝারি · 720p', high: 'ভালো · 1080p' }, QNEXT = { low: 'mid', mid: 'high', high: 'low' };
+  function cbtn(text, on, fn) { return h('button', { type: 'button', class: on ? 'on' : '', text: text, onclick: fn }); }
+  function refreshCtl() {
+    ctlbar.textContent = '';
+    var rtc = kind === 'rtc';
+    if (!kind) { ctlbar.hidden = true; return; }
+    var ZS = [1, 1.5, 2, 3];
+    ctlbar.appendChild(cbtn('🔍 ' + zoomK + '×', zoomK > 1, function () { zoomK = ZS[(ZS.indexOf(zoomK) + 1) % ZS.length]; place(); refreshCtl(); }));
+    if (owner && rtc && cfg) {
+      ctlbar.appendChild(cbtn('🔄 ক্যামেরা', false, function () { var w = side === 'front' ? 'back' : 'front'; side = w; setCfg({ side: w }); }));
+      ctlbar.appendChild(cbtn('💡 টর্চ', !!cfg.torch, function () { setCfg({ torch: !cfg.torch }); }));
+      ctlbar.appendChild(cbtn('🎞 ' + (QNAME[cfg.quality] || QNAME.mid), false, function () { setCfg({ quality: QNEXT[cfg.quality] || 'high' }); }));
+      if (cfg.intercom) ctlbar.appendChild(cbtn(micOn ? '🎤 কথা বলছেন' : '🎤 ইন্টারকম', micOn, toggleMic));
+      ctlbar.appendChild(cbtn('⚙️ সেটিং', false, openSettings));
+    }
+    ctlbar.hidden = false;
+  }
+  function openSettings() {
+    if (!cfg) return;
+    var onoff = function (v) { return v ? 'চালু' : 'বন্ধ'; };
+    var timeAsk = function (key, label) {
+      askText(label + ' (HH:MM, যেমন 22:00)', cfg[key], 'ঠিক আছে', function (v) {
+        v = String(v || '').trim();
+        if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(v)) return toast('সময় HH:MM ফরম্যাটে দিন');
+        var o = {}; o[key] = (v.length === 4 ? '0' : '') + v; setCfg(o).then(openSettings);
+      });
+    };
+    var d = dialog('CCTV সেটিং', 'রেকর্ডিং ও আপলোড ফোনের সময় ও অবস্থা অনুযায়ী চলে। ক্যামেরা চালু থাকলেও রেকর্ডিং শুধু সময়সূচির ভেতরে হয়।');
+    d.btn('🔴 রেকর্ডিং: ' + onoff(cfg.rec), 'ghost', function () { setCfg({ rec: !cfg.rec }).then(openSettings); });
+    d.btn('🕘 সময়সূচি: ' + (cfg.sched ? 'চালু' : 'বন্ধ (সবসময়)'), 'ghost', function () { setCfg({ sched: !cfg.sched }).then(openSettings); });
+    d.btn('     শুরু: ' + cfg.from, 'ghost', function () { timeAsk('from', 'রেকর্ডিং শুরু'); });
+    d.btn('     শেষ: ' + cfg.to, 'ghost', function () { timeAsk('to', 'রেকর্ডিং শেষ'); });
+    d.btn('📶 শুধু Wi-Fi তে আপলোড: ' + onoff(cfg.upWifi), 'ghost', function () { setCfg({ upWifi: !cfg.upWifi }).then(openSettings); });
+    d.btn('🔌 শুধু চার্জে থাকলে আপলোড: ' + onoff(cfg.upCharging), 'ghost', function () { setCfg({ upCharging: !cfg.upCharging }).then(openSettings); });
+    d.btn('🎤 ইন্টারকম: ' + onoff(cfg.intercom), 'ghost', function () { setCfg({ intercom: !cfg.intercom }).then(openSettings); });
+    d.btn('Close', 'outline', function () {});
   }
   /* one long download: pictures arrive one after another, like a video call */
   function stream() {

@@ -1,12 +1,21 @@
 package com.rasel.jsserver;
 
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.media.Image;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.HandlerThread;
+
+import org.json.JSONObject;
 
 import org.webrtc.VideoFrame;
 import org.webrtc.VideoSink;
@@ -21,6 +30,7 @@ import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -44,11 +54,19 @@ final class CctvRecorder implements VideoSink {
     private static final long SEGMENT_MS = 15L * 60 * 1000;
     private static final long UPLOAD_EVERY_MS = 4L * 60 * 60 * 1000;    // batch upload every 4 hours
     private static final long RETRY_MS = 10L * 60 * 1000;               // server / network not ready: try again later
-    private static final long MIN_FREE_BYTES = 200L * 1024 * 1024;      // do not fill the phone
+    private static final long MIN_FREE_BYTES = 500L * 1024 * 1024;      // below this the oldest recordings on the phone are deleted
     private static final Object UP_LOCK = new Object();
+    private static volatile String uploadingName = "";                  // the file being sent now: never deleted to make room
 
+    private final Context app;
     private final File dir;
     private final int port;
+
+    // settings, followed from the server (RtcCamera passes them in setCfg)
+    private volatile boolean cfgRec = true, cfgSched = false, cfgWifi = true, cfgCharging = false;
+    private volatile int schedFrom = 22 * 60, schedTo = 6 * 60;         // minutes after midnight, phone time
+    private volatile boolean open = false;                               // a segment is being written
+    private final AtomicBoolean closing = new AtomicBoolean(false);
 
     private volatile boolean stopped = false;
     private HandlerThread thread;
@@ -66,11 +84,77 @@ final class CctvRecorder implements VideoSink {
     private String segName;
     private long segStartMs, firstNs, lastPtsUs, failUntil = 0;
     private int segW, segH, rot;
+    private double segAspect;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
 
-    CctvRecorder(android.content.Context ctx, int port) {
-        this.dir = new File(ctx.getApplicationContext().getFilesDir(), "cctv");
+    CctvRecorder(Context ctx, int port) {
+        this.app = ctx.getApplicationContext();
+        this.dir = new File(app.getFilesDir(), "cctv");
         this.port = port;
+    }
+
+    private static int minutes(String hhmm, int def) {
+        try {
+            String[] p = hhmm.split(":");
+            return Integer.parseInt(p[0]) * 60 + Integer.parseInt(p[1]);
+        } catch (Throwable e) {
+            return def;
+        }
+    }
+
+    /** New settings from the server: recording on/off, time window, upload conditions. */
+    void setCfg(JSONObject j) {
+        cfgRec = j.optBoolean("rec", true);
+        cfgSched = j.optBoolean("sched", false);
+        schedFrom = minutes(j.optString("from", "22:00"), 22 * 60);
+        schedTo = minutes(j.optString("to", "06:00"), 6 * 60);
+        cfgWifi = j.optBoolean("upWifi", true);
+        cfgCharging = j.optBoolean("upCharging", false);
+    }
+
+    /** Recording is on, and (when a schedule is set) the phone clock is inside the window. */
+    private boolean shouldRecord() {
+        if (!cfgRec) return false;
+        if (!cfgSched) return true;
+        Calendar c = Calendar.getInstance();
+        int m = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE);
+        int a = schedFrom, b = schedTo;
+        if (a == b) return true;
+        return a < b ? (m >= a && m < b) : (m >= a || m < b);       // the window may run over midnight
+    }
+
+    /** Upload conditions: Wi-Fi (not metered) and / or charging, as set by the owner. */
+    private boolean uploadAllowed() {
+        try {
+            if (cfgWifi) {
+                ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+                Network n = cm.getActiveNetwork();
+                NetworkCapabilities nc = n == null ? null : cm.getNetworkCapabilities(n);
+                if (nc == null || !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) return false;
+            }
+            if (cfgCharging) {
+                Intent b = app.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (b == null || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) == 0) return false;
+            }
+        } catch (Throwable e) {
+            return true;                                            // cannot tell: do not hold the footage back for ever
+        }
+        return true;
+    }
+
+    /** Phone storage low: delete the oldest recordings (not the one being sent) until there is room again. */
+    private void ensureSpace() {
+        if (dir.getUsableSpace() >= MIN_FREE_BYTES) return;
+        File[] old = dir.listFiles((d, n) -> n.endsWith(".mp4") || n.endsWith(".bad"));
+        if (old != null) {
+            Arrays.sort(old);
+            for (File f : old) {
+                if (dir.getUsableSpace() >= MIN_FREE_BYTES) break;
+                if (f.getName().equals(uploadingName)) continue;
+                f.delete();
+            }
+        }
+        if (dir.getUsableSpace() < MIN_FREE_BYTES) throw new IllegalStateException("storage full");
     }
 
     void start() {
@@ -115,6 +199,20 @@ final class CctvRecorder implements VideoSink {
         if (stopped) return;
         long ts = frame.getTimestampNs();
         if (lastNs != 0 && ts - lastNs < 1000000000L / FPS - 5000000L) return;     // ~10 pictures a second is plenty for CCTV
+        if (!shouldRecord()) {                                                     // switched off, or outside the schedule
+            Handler hh = handler;
+            if (open && hh != null && closing.compareAndSet(false, true)) {
+                try {
+                    hh.post(() -> {
+                        try { if (codec != null) finishSegment(); } catch (Throwable ignored) { }
+                        closing.set(false);
+                    });
+                } catch (Throwable e) {
+                    closing.set(false);
+                }
+            }
+            return;
+        }
         if (!busy.compareAndSet(false, true)) return;                              // still busy with the previous one
         lastNs = ts;
         final Handler h = handler;
@@ -147,6 +245,11 @@ final class CctvRecorder implements VideoSink {
         if (codec != null && nowMs - segStartMs >= SEGMENT_MS) finishSegment();
 
         VideoFrame.Buffer src = frame.getBuffer();
+        if (codec != null) {                                           // camera switched (rotation) or other picture shape: new file
+            int fr = ((frame.getRotation() % 360) + 360) % 360;
+            double asp = (double) src.getWidth() / src.getHeight();
+            if (fr != rot || Math.abs(asp - segAspect) > 0.02) finishSegment();
+        }
         if (codec == null) startSegment(src.getWidth(), src.getHeight(), frame.getRotation(), frame.getTimestampNs());
 
         VideoFrame.Buffer scaled = src.cropAndScale(0, 0, src.getWidth(), src.getHeight(), segW, segH);
@@ -192,11 +295,12 @@ final class CctvRecorder implements VideoSink {
     // ---------------------------------------------------------------- segments
 
     private void startSegment(int srcW, int srcH, int rotation, long tsNs) throws Exception {
-        if (dir.getUsableSpace() < MIN_FREE_BYTES) throw new IllegalStateException("storage full");
+        ensureSpace();
         int w = Math.min(MAX_W, srcW) & ~1;
         int h = (int) ((long) srcH * w / srcW) & ~1;
         segW = Math.max(16, w);
         segH = Math.max(16, h);
+        segAspect = (double) srcW / srcH;
         rot = ((rotation % 360) + 360) % 360;
         firstNs = tsNs;
         lastPtsUs = 0;
@@ -216,6 +320,7 @@ final class CctvRecorder implements VideoSink {
         track = -1;
         muxStarted = false;
         wrote = false;
+        open = true;
     }
 
     /** Pulls finished pictures out of the encoder into the mp4 file. */
@@ -292,6 +397,7 @@ final class CctvRecorder implements VideoSink {
         codec = null;
         muxer = null;
         muxStarted = false;
+        open = false;
         return good;
     }
 
@@ -308,6 +414,7 @@ final class CctvRecorder implements VideoSink {
 
     /** Sends every finished segment, oldest first. false = something is left for a later try. */
     private boolean uploadAll() {
+        if (!uploadAllowed()) return false;                    // wait for Wi-Fi / charger, look again in 10 minutes
         synchronized (UP_LOCK) {
             File[] files = dir.listFiles((d, n) -> n.endsWith(".mp4"));
             if (files == null || files.length == 0) return true;
@@ -334,6 +441,7 @@ final class CctvRecorder implements VideoSink {
         HttpURLConnection c = null;
         try {
             String name = f.getName();
+            uploadingName = name;
             String cid = "rec_" + name.substring(0, name.length() - 4);       // same file sent twice is posted once
             URL url = new URL("http://127.0.0.1:" + port + "/tel/cam/rec?name=" + URLEncoder.encode(name, "UTF-8")
                     + "&cid=" + cid + "&caption=" + URLEncoder.encode(caption(name), "UTF-8"));
@@ -362,6 +470,7 @@ final class CctvRecorder implements VideoSink {
         } catch (Throwable e) {
             return false;
         } finally {
+            uploadingName = "";
             if (c != null) c.disconnect();
         }
     }

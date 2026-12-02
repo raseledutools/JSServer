@@ -664,14 +664,17 @@ module.exports = function createTelephone(opt) {
     rtc.pend.forEach((p) => { clearTimeout(p.timer); json(p.res, 200, { on: false }); });
     rtc.pend.clear(); rtcKick();
   }
-  function camInfo(res) {
+  function camInfo(res, me) {
     const kind = rtcOn() ? 'rtc' : camOn() ? 'jpeg' : '';
-    json(res, 200, { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side });
+    const o = { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side, owner: isOwner(me) };
+    if (o.owner) o.cfg = camCfg;
+    json(res, 200, o);
   }
   function rtcOffer(res, me, d) {
     if (!rtcOn()) return json(res, 200, { on: false });
     const sdp = typeof d.sdp === 'string' ? d.sdp : '';
     if (sdp.length < 50 || sdp.length > 60000 || sdp.indexOf('v=0') !== 0) return fail(res, 400, 'sdp');
+    if (/^m=audio /m.test(sdp) && (!camCfg.intercom || !isOwner(me))) return fail(res, 403, 'intercom');
     if (rtc.pend.size >= 8) return fail(res, 429, 'busy');
     const id = crypto.randomBytes(6).toString('hex');
     const p = { id, me, sdp, res, timer: null };
@@ -707,6 +710,45 @@ module.exports = function createTelephone(opt) {
       json(res, 200, { ok: true });
     });
   }
+  // ---- CC camera settings. The owner (first registered user) changes them from the viewer; the app on this phone follows them
+  // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
+  const CFG_FILE = path.join(DIR, 'cctv.json');
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom'];
+  const camCfg = { rev: Date.now(), side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
+    upWifi: true, upCharging: false, intercom: true };
+  try {
+    const sv = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'));
+    CFG_SAVED.forEach((k) => { if (has(sv, k) && typeof sv[k] === typeof camCfg[k]) camCfg[k] = sv[k]; });
+  } catch (e) {}
+  const cfgWaiters = new Set();
+  const ownerNum = () => Object.keys(db.users).filter((n) => n !== CCTV_USER)
+    .sort((a, b) => (db.users[a].createdAt || 0) - (db.users[b].createdAt || 0))[0] || '';
+  const isOwner = (n) => !!n && n === ownerNum();
+  function cfgChanged() {
+    camCfg.rev = Math.max(camCfg.rev + 1, Date.now());
+    const sv = {}; CFG_SAVED.forEach((k) => { sv[k] = camCfg[k]; });
+    fs.writeFile(CFG_FILE, JSON.stringify(sv), () => {});
+    Array.from(cfgWaiters).forEach((w) => w());
+  }
+  function cfgGet(req, res, u) {
+    if (!isLocal(req)) return fail(res, 403, 'local only');
+    if ((+u.searchParams.get('rev') || 0) !== camCfg.rev) return json(res, 200, camCfg);
+    const w = () => { if (!cfgWaiters.delete(w)) return; clearTimeout(w.timer); json(res, 200, camCfg); };
+    w.timer = setTimeout(w, 20000);
+    cfgWaiters.add(w);
+    res.on('close', () => { cfgWaiters.delete(w); clearTimeout(w.timer); });
+  }
+  function cfgSet(res, me, d) {
+    if (!isOwner(me)) return fail(res, 403, 'owner only');
+    const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom'].forEach(flag);
+    ['from', 'to'].forEach((k) => { if (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(d[k]))) camCfg[k] = String(d[k]); });
+    if (['low', 'mid', 'high'].indexOf(d.quality) >= 0) camCfg.quality = d.quality;
+    if (d.side === 'front' || d.side === 'back') camCfg.side = d.side;
+    cfgChanged();
+    json(res, 200, { ok: true, cfg: camCfg });
+  }
+
   // ---- CCTV recording: the app posts finished mp4 segments here (127.0.0.1 only). Each one becomes a message in the
   // "CCTV" group; the normal Drive queue (pump) then moves it to Drive and frees the phone. Footage stays private (see keepsName).
   // The group starts with the first registered user as its only member; members can add others from the group screen.
@@ -776,6 +818,7 @@ module.exports = function createTelephone(opt) {
   function camOff(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
     cam.jpg = null; cam.at = 0; camWake(); camEndStreams(); rtcReset();
+    if (camCfg.side || camCfg.torch) { camCfg.side = ''; camCfg.torch = false; cfgChanged(); }
     json(res, 200, { ok: true });
   }
   function camStream(req, res, me) {
@@ -819,12 +862,14 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'cam/push') { camPush(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/rec') { camRec(req, res, u); return true; }
+    if (req.method === 'GET' && op === 'cam/cfg') { cfgGet(req, res, u); return true; }
     if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
     if (req.method === 'GET' && op === 'cam/rtc/next') { rtcNext(req, res, u); return true; }
     if (req.method === 'POST' && op === 'cam/rtc/answer') { rtcAnswer(req, res); return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
-    if (req.method === 'GET' && op === 'cam/info') { camInfo(res); return true; }
+    if (req.method === 'GET' && op === 'cam/info') { camInfo(res, me); return true; }
+    if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d)); return true; }
     if (req.method === 'POST' && op === 'cam/rtc') { readJson(req, res, (d) => rtcOffer(res, me, d)); return true; }
     if (req.method === 'GET' && op === 'cam/frame') { camFrame(req, res, me, u); return true; }
     if (req.method === 'GET' && op === 'cam/stream') { camStream(req, res, me); return true; }

@@ -1,6 +1,9 @@
 package com.rasel.jsserver;
 
 import android.content.Context;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.media.AudioManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -22,6 +25,7 @@ import org.webrtc.SessionDescription;
 import org.webrtc.SurfaceTextureHelper;
 import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
+import org.webrtc.audio.JavaAudioDeviceModule;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -32,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -60,7 +65,13 @@ final class RtcCamera {
     private VideoSource source;
     private VideoTrack track;
     private CctvRecorder recorder;
-    private Thread poller;
+    private JavaAudioDeviceModule adm;                     // plays the intercom voice (remote audio); the mic is never opened
+    private Thread poller, cfgThread;
+    private volatile String quality = "mid";
+    private volatile boolean torchOn = false;
+    private final Set<String> audioPeers = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private boolean routed = false, oldSpeaker = false;
+    private int oldMode = AudioManager.MODE_NORMAL;
     private final ExecutorService io = Executors.newCachedThreadPool();
     private final Map<String, PeerConnection> peers = new ConcurrentHashMap<>();
 
@@ -76,7 +87,14 @@ final class RtcCamera {
             PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions());
             egl = EglBase.create();
-            factory = PeerConnectionFactory.builder()
+            try {
+                adm = JavaAudioDeviceModule.builder(app).createAudioDeviceModule();
+            } catch (Throwable e) {
+                adm = null;
+            }
+            PeerConnectionFactory.Builder fb = PeerConnectionFactory.builder();
+            if (adm != null) fb.setAudioDeviceModule(adm);
+            factory = fb
                     .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
                     .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext()))
                     .createPeerConnectionFactory();
@@ -118,6 +136,8 @@ final class RtcCamera {
 
             poller = new Thread(this::pollLoop, "cc-rtc-poll");
             poller.start();
+            cfgThread = new Thread(this::cfgLoop, "cc-rtc-cfg");
+            cfgThread.start();
             return true;
         } catch (Throwable e) {
             stop();
@@ -130,6 +150,9 @@ final class RtcCamera {
         if (stopped && factory == null) return;
         stopped = true;
         try { if (poller != null) poller.interrupt(); } catch (Throwable ignored) { }
+        try { if (cfgThread != null) cfgThread.interrupt(); } catch (Throwable ignored) { }
+        if (torchOn) setTorch(false);
+        routeSpeaker(false);
         try { if (track != null && recorder != null) track.removeSink(recorder); } catch (Throwable ignored) { }
         try { if (recorder != null) recorder.stop(); } catch (Throwable ignored) { }
         recorder = null;
@@ -144,6 +167,8 @@ final class RtcCamera {
         try { if (source != null) source.dispose(); } catch (Throwable ignored) { }
         try { if (helper != null) helper.dispose(); } catch (Throwable ignored) { }
         try { if (factory != null) factory.dispose(); } catch (Throwable ignored) { }
+        try { if (adm != null) adm.release(); } catch (Throwable ignored) { }
+        adm = null;
         try { if (egl != null) egl.release(); } catch (Throwable ignored) { }
         capturer = null;
         track = null;
@@ -152,6 +177,108 @@ final class RtcCamera {
         factory = null;
         egl = null;
         io.shutdownNow();
+    }
+
+    // ---------------------------------------------------------------- settings from the server (owner controls)
+
+    /** Long poll: the server answers at once when the settings changed, otherwise after ~20 s. */
+    private void cfgLoop() {
+        long rev = 0;
+        while (!stopped) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/cfg?rev=" + rev).openConnection();
+                c.setConnectTimeout(2500);
+                c.setReadTimeout(30000);
+                if (c.getResponseCode() == 200) {
+                    JSONObject j = new JSONObject(readAll(c.getInputStream()));
+                    rev = j.optLong("rev", rev);
+                    applyCfg(j);
+                } else {
+                    Thread.sleep(2000);
+                }
+            } catch (InterruptedException ie) {
+                return;
+            } catch (Throwable e) {
+                if (!stopped) {
+                    try { Thread.sleep(2000); } catch (InterruptedException ie) { return; }
+                }
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+    }
+
+    private void applyCfg(JSONObject j) {
+        CctvRecorder r = recorder;
+        if (r != null) r.setCfg(j);                                  // recording on/off, schedule, upload conditions
+        String q = j.optString("quality", "mid");
+        if (!q.equals(quality)) {
+            quality = q;
+            try {
+                CameraVideoCapturer cap = capturer;
+                if (cap != null) {
+                    if ("low".equals(q)) cap.changeCaptureFormat(640, 360, 15);
+                    else if ("high".equals(q)) cap.changeCaptureFormat(1920, 1080, 30);
+                    else cap.changeCaptureFormat(1280, 720, 30);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String side = j.optString("side", "");
+        if (side.length() > 0 && side.equals("front") != front) {
+            try {
+                CameraVideoCapturer cap = capturer;
+                if (cap != null) {
+                    if (torchOn) setTorch(false);
+                    cap.switchCamera(new CameraVideoCapturer.CameraSwitchHandler() {
+                        @Override public void onCameraSwitchDone(boolean isFront) { front = isFront; }
+                        @Override public void onCameraSwitchError(String e) { }
+                    });
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        boolean torch = j.optBoolean("torch", false);
+        if (torch != torchOn) setTorch(torch);
+    }
+
+    /** Best effort: many phones do not allow the torch while the camera is open, then nothing happens. */
+    private void setTorch(boolean on) {
+        try {
+            if (front) return;
+            CameraManager cm = (CameraManager) app.getSystemService(Context.CAMERA_SERVICE);
+            for (String id : cm.getCameraIdList()) {
+                CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                Boolean flash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK && Boolean.TRUE.equals(flash)) {
+                    cm.setTorchMode(id, on);
+                    torchOn = on;
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Intercom voice should come out of the loudspeaker, not the earpiece. */
+    private synchronized void routeSpeaker(boolean on) {
+        try {
+            AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+            if (on && !routed) {
+                oldMode = am.getMode();
+                oldSpeaker = am.isSpeakerphoneOn();
+                am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                am.setSpeakerphoneOn(true);
+                routed = true;
+            } else if (!on && routed) {
+                am.setSpeakerphoneOn(oldSpeaker);
+                am.setMode(oldMode);
+                routed = false;
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     // ---------------------------------------------------------------- signalling through the local chat server
@@ -259,6 +386,7 @@ final class RtcCamera {
 
     private void drop(final String id) {
         final PeerConnection pc = peers.remove(id);
+        if (audioPeers.remove(id) && audioPeers.isEmpty()) routeSpeaker(false);
         if (pc == null) return;
         try {
             io.execute(() -> {                      // never close a connection from inside its own callback
@@ -329,6 +457,10 @@ final class RtcCamera {
         }
         ref[0] = pc;
         peers.put(id, pc);
+        if (offerSdp.contains("m=audio")) {                      // the viewer brings its microphone: play it on the speaker
+            audioPeers.add(id);
+            routeSpeaker(true);
+        }
         final PeerConnection conn = pc;
 
         conn.setRemoteDescription(new Sdp() {
