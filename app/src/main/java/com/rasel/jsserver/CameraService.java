@@ -60,6 +60,8 @@ public class CameraService extends Service {
     private Thread sender, viewerThread;
     private volatile boolean stopped = false;
     private volatile int viewers = 1;
+    private volatile int quality = 55;              // JPEG quality and picture gap adapt to how congested the viewers' network is
+    private volatile long frameGap = 66;
     private volatile int port = 0;
     private long lastSent = 0;
     private int rotation = 90;
@@ -266,10 +268,10 @@ public class CameraService extends Service {
             im = r.acquireLatestImage();
             if (im == null || stopped) return;
             long now = SystemClock.elapsedRealtime();
-            long gap = viewers > 0 ? 66 : 2500;            // ~15 pictures/s while someone watches, almost idle otherwise
+            long gap = viewers > 0 ? frameGap : 2500;      // up to ~15 pictures/s while someone watches, almost idle otherwise
             if (now - lastSent < gap) return;
             lastSent = now;
-            byte[] jpg = toJpeg(im);
+            byte[] jpg = toJpeg(im, quality);
             synchronized (lock) {
                 latest = jpg;
                 lock.notifyAll();
@@ -295,7 +297,7 @@ public class CameraService extends Service {
     }
 
     /** YUV_420_888 -> NV21 -> JPEG. */
-    private static byte[] toJpeg(Image im) {
+    private static byte[] toJpeg(Image im, int quality) {
         int w = im.getWidth(), h = im.getHeight();
         Image.Plane[] p = im.getPlanes();
         byte[] nv = new byte[w * h * 3 / 2];
@@ -330,7 +332,7 @@ public class CameraService extends Service {
         }
         YuvImage yi = new YuvImage(nv, ImageFormat.NV21, w, h, null);
         ByteArrayOutputStream bos = new ByteArrayOutputStream(48 * 1024);
-        yi.compressToJpeg(new Rect(0, 0, w, h), 55, bos);
+        yi.compressToJpeg(new Rect(0, 0, w, h), quality, bos);
         return bos.toByteArray();
     }
 
@@ -373,11 +375,22 @@ public class CameraService extends Service {
         }
     }
 
+    /** Share of pictures the server had to hold back because a viewer was behind: smaller/slower pictures when high, richer when low. */
+    private void adapt(double cong) {
+        if (cong > 0.30) {
+            quality = Math.max(30, quality - 8);
+            frameGap = Math.min(220, frameGap + 30);
+        } else if (cong < 0.08) {
+            quality = Math.min(60, quality + 3);
+            frameGap = Math.max(66, frameGap - 12);
+        }
+    }
+
     /** Asks the server now and then how many phones are watching (nobody watching = almost no pictures). */
     private void viewerLoop() {
         while (!stopped) {
             try {
-                Thread.sleep(3000);
+                Thread.sleep(2000);
             } catch (InterruptedException e) {
                 return;
             }
@@ -398,6 +411,12 @@ public class CameraService extends Service {
                             int j = i + 4, k = j;
                             while (k < body.length() && Character.isDigit(body.charAt(k))) k++;
                             if (k > j) viewers = Integer.parseInt(body.substring(j, k));
+                        }
+                        int ci = body.indexOf("\"cong\":");
+                        if (ci >= 0 && viewers > 0) {
+                            int j = ci + 7, k = j;
+                            while (k < body.length() && (Character.isDigit(body.charAt(k)) || body.charAt(k) == '.')) k++;
+                            if (k > j) adapt(Double.parseDouble(body.substring(j, k)));
                         }
                     }
                 }

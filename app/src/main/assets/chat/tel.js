@@ -614,7 +614,8 @@ module.exports = function createTelephone(opt) {
   // The app's camera service keeps ONE streaming upload open (127.0.0.1 only) and sends frames as [u32 len][u16 rot][u8 side][jpeg].
   // Viewers hold ONE streaming download (/tel/cam/stream, same framing), so frames arrive as fast as the network allows;
   // a slow viewer just skips frames (no growing delay). /tel/cam/frame (one picture per request) is the fallback.
-  const cam = { jpg: null, seq: 0, at: 0, rot: 0, w: 0, h: 0, side: 'back', viewers: new Map(), waiters: new Set(), streams: new Set() };
+  const cam = { jpg: null, seq: 0, at: 0, rot: 0, w: 0, h: 0, side: 'back', viewers: new Map(), waiters: new Set(), streams: new Set(), sids: new Map(), sent: 0, skipped: 0 };
+  const CAM_WIN = 3;                                       // pictures a viewer may be behind before we hold back
   const CAM_STALE = 9000;
   const camOn = () => !!cam.jpg && Date.now() - cam.at < CAM_STALE;
   const camViewers = () => { const t = Date.now(); let n = cam.streams.size; cam.viewers.forEach((ts, k) => { if (t - ts > 15000) cam.viewers.delete(k); else n++; }); return n; };
@@ -635,15 +636,18 @@ module.exports = function createTelephone(opt) {
     if (!cam.streams.size) return;
     const b = camFrameBuf(jpg, rot, side);
     cam.streams.forEach((s) => {
-      if (s.busy) return;                                  // this viewer is behind: skip, never queue up delay
+      // a viewer that is behind (socket full, or too many pictures not yet confirmed) gets nothing now and the newest later:
+      // this keeps what is in flight small, so the picture on screen is never old
+      if (s.busy || (s.acking && s.sent - s.acked >= CAM_WIN)) { cam.skipped++; return; }
       let ok = true;
       try { ok = s.res.write(b); } catch (e) { cam.streams.delete(s); return; }
+      s.sent++; cam.sent++;
       if (!ok) { s.busy = true; s.res.once('drain', () => { s.busy = false; }); }
     });
   }
   function camEndStreams() {
     cam.streams.forEach((s) => { try { s.res.end(); } catch (e) {} });
-    cam.streams.clear();
+    cam.streams.clear(); cam.sids.clear();
   }
   setInterval(() => { if (cam.streams.size && !camOn()) camEndStreams(); }, 3000).unref();
 
@@ -691,11 +695,12 @@ module.exports = function createTelephone(opt) {
   function camStream(req, res, me) {
     if (!camOn()) { res.setHeader('Cache-Control', 'no-store'); return json(res, 200, { on: false }); }
     try { req.socket.setNoDelay(true); } catch (e) {}
-    res.writeHead(200, { 'Content-Type': 'application/x-cam', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
-    const s = { res, me, busy: false };
-    cam.streams.add(s);
-    res.on('close', () => { cam.streams.delete(s); });
-    try { res.write(camFrameBuf(cam.jpg, cam.rot, cam.side)); } catch (e) {}
+    const sid = crypto.randomBytes(6).toString('hex');
+    res.writeHead(200, { 'Content-Type': 'application/x-cam', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', 'X-Sid': sid, 'Access-Control-Expose-Headers': 'X-Sid' });
+    const s = { res, me, sid, busy: false, sent: 0, acked: 0, acking: false };
+    cam.streams.add(s); cam.sids.set(sid, s);
+    res.on('close', () => { cam.streams.delete(s); cam.sids.delete(sid); });
+    try { res.write(camFrameBuf(cam.jpg, cam.rot, cam.side)); s.sent++; } catch (e) {}
   }
   function camFrame(req, res, me, u) {
     cam.viewers.set(me, Date.now());
@@ -727,11 +732,16 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'login') { readJson(req, res, (d) => login(req, res, d)); return true; }
     if (req.method === 'POST' && op === 'cam/push') { camPush(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
-    if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else json(res, 200, { v: camViewers() }); return true; }
+    if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
     if (req.method === 'GET' && op === 'cam/frame') { camFrame(req, res, me, u); return true; }
     if (req.method === 'GET' && op === 'cam/stream') { camStream(req, res, me); return true; }
+    if (req.method === 'GET' && op === 'cam/ack') {
+      const st = cam.sids.get(clean(u.searchParams.get('sid'), 20));
+      if (st && st.me === me) { const n = +u.searchParams.get('n') || 0; if (n > st.acked) st.acked = Math.min(n, st.sent); st.acking = true; }
+      res.writeHead(204); res.end(); return true;
+    }
 
     if (req.method === 'GET' && op === 'sync') {
       const since = +u.searchParams.get('since') || 0;

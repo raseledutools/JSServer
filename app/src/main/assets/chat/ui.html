@@ -989,7 +989,13 @@ function openCamera() {
           if (r.ok && (r.headers.get('Content-Type') || '').indexOf('json') >= 0) { say(offText); got = 0; throw 'wait'; }
           throw 'nostream';
         }
-        var rd = r.body.getReader();
+        var rd = r.body.getReader(), sid = r.headers.get('X-Sid') || '', n = 0, acking = false;
+        function ack() {                                   // tell the phone how many pictures arrived, so it never sends too far ahead
+          if (!sid || acking) return;
+          acking = true;
+          fetch(base + '/tel/cam/ack?sid=' + encodeURIComponent(sid) + '&n=' + n, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' })
+            .catch(function () {}).then(function () { acking = false; });
+        }
         return (function pump() {
           return rd.read().then(function (x) {
             if (!alive) { try { ctl.abort(); } catch (e) {} return; }
@@ -1004,6 +1010,7 @@ function openCamera() {
               buf = buf.slice(7 + len);
               first = true; fails = 0; clearTimeout(timer);
               show(blob, rt, sd);
+              n++; if (n % 2 === 0) ack();
             }
             return pump();
           });
