@@ -67,11 +67,38 @@ public class CameraService extends Service {
     private int rotation = 90;
     private boolean front = false;
 
-    /** Port of the chat server running on this phone, or 0. */
+    /** True if a Telephone chat server answers on this port. Network call: never on the main thread. */
+    private static boolean pingTel(int port) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/ping").openConnection();
+            c.setConnectTimeout(800);
+            c.setReadTimeout(1500);
+            if (c.getResponseCode() != 200) return false;
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[256];
+                int n;
+                while ((n = in.read(buf)) > 0 && bo.size() < 2048) bo.write(buf, 0, n);
+                return bo.toString("UTF-8").contains("\"tel\":1");
+            }
+        } catch (Throwable e) {
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /**
+     * Port of the Telephone chat server running on this phone, or 0. Looks at every registered server
+     * (whatever its name) and takes the one that answers /tel/ping. Must run on a background thread.
+     */
     static int chatPort(Context c) {
-        if (Slots.slotOf(c, "chat") < 0) return 0;
-        int p = Slots.portOf(c, "chat", 3000);
-        return Slots.portOpen(p) ? p : 0;
+        for (String name : Slots.names(c)) {
+            int p = Slots.portOf(c, name, 0);
+            if (p > 0 && Slots.portOpen(p) && pingTel(p)) return p;
+        }
+        return pingTel(3000) ? 3000 : 0;
     }
 
     @Override

@@ -307,18 +307,24 @@ public class ChatActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAM);
             return;
         }
-        if (CameraService.chatPort(this) == 0) {
-            Toast.makeText(this, "আগে এই ফোনে chat সার্ভার চালু করুন", Toast.LENGTH_LONG).show();
-            return;
-        }
-        try {
-            Intent i = new Intent(this, CameraService.class).putExtra("front", front);
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
-            else startService(i);
-            Toast.makeText(this, "CC Camera চালু হচ্ছে…", Toast.LENGTH_SHORT).show();
-        } catch (Throwable e) {
-            Toast.makeText(this, "ক্যামেরা চালু করা যায়নি", Toast.LENGTH_LONG).show();
-        }
+        // finding the server is a network call: not allowed on the main thread
+        new Thread(() -> {
+            final int port = CameraService.chatPort(ChatActivity.this);
+            runOnUiThread(() -> {
+                if (port == 0) {
+                    Toast.makeText(ChatActivity.this, "এই ফোনে chat সার্ভার চলছে না। Server পেজ থেকে চালু করুন", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                try {
+                    Intent i = new Intent(ChatActivity.this, CameraService.class).putExtra("front", front);
+                    if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+                    else startService(i);
+                    Toast.makeText(ChatActivity.this, "CC Camera চালু হচ্ছে…", Toast.LENGTH_SHORT).show();
+                } catch (Throwable e) {
+                    Toast.makeText(ChatActivity.this, "ক্যামেরা চালু করা যায়নি", Toast.LENGTH_LONG).show();
+                }
+            });
+        }).start();
     }
 
     private void askMedia(PermissionRequest r) {
