@@ -2048,7 +2048,7 @@ window.addEventListener('pagehide', function () { if (call) endCall(true); });
 var DB = 'https://rasfocus-c746d-default-rtdb.firebaseio.com';
 var KEY = 'AIzaSyBcsyn2COOfawUn0MVvQsM08_FUdlDd8Mw';
 var idToken = null, refreshToken = null, tokenExp = 0, es = null, srv = {}, waitingAfter = null, waitTimer = null, probing = false;
-var srvSeen = false, autoAsked = false;      // phone state received; start request already sent by itself
+var srvSeen = false, lastAsk = 0, ASK_GAP = 45000;      // phone state received; start request already sent by itself
 function post(url, body, type) { return fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: body }).then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); }); }
 function ensureToken() {
   if (idToken && Date.now() < tokenExp - 120000) return Promise.resolve();
@@ -2094,7 +2094,7 @@ function check() {
   });
 }
 function goOnline(u) {
-  var fresh = base !== u; base = u;
+  var fresh = base !== u; base = u; lsSet('tel_last', u);
   setStatus('on', 'সার্ভার চালু আছে'); $('start').hidden = true; $('msgline').textContent = '';
   if (fresh || !syncCtl) { startSync(); refresh(); }
 }
@@ -2104,7 +2104,7 @@ function goOffline() {
   if (waitingAfter !== null) return;
   $('go').disabled = false;
   // PIN already saved on this device: ask the phone to start by itself, once per visit
-  if (srvSeen && !autoAsked && srv.state !== 'starting' && (lsGet('tel_pin') || '').length >= 4) { autoAsked = true; askStart(); }
+  if (srvSeen && srv.state !== 'starting' && navigator.onLine !== false && Date.now() - lastAsk > ASK_GAP && (lsGet('tel_pin') || '').length >= 4) askStart();
 }
 // right after the phone published a new link: try it every 1.2 s until it answers (DNS needs a moment)
 function fastCheck(n) {
@@ -2148,7 +2148,7 @@ function listen() {
 }
 function askStart() {                                  // sent ONLY when the server is not running
   if (waitingAfter !== null || $('go').disabled) return;
-  autoAsked = true;
+  lastAsk = Date.now();
   var pin = $('rpin').value.trim(), line = $('msgline');
   if (pin.length < 4) { line.textContent = 'PIN দিন (কমপক্ষে ৪ অক্ষর)।'; return; }
   lsSet('tel_pin', pin); $('go').disabled = true; line.textContent = 'দেখা হচ্ছে…';
@@ -2162,7 +2162,7 @@ function askStart() {                                  // sent ONLY when the ser
     }).then(function (r) {
       if (!r.ok) throw new Error('http ' + r.status);
       line.textContent = 'ফোনকে বলা হয়েছে, অপেক্ষা করুন…';
-      waitTimer = setTimeout(function () { waitingAfter = null; $('go').disabled = false; setStatus('off', 'ফোন সাড়া দিচ্ছে না'); line.textContent = 'ফোনে JS Server অ্যাপ আর "দূর থেকে চালু" অন আছে কিনা, PIN ঠিক কিনা দেখুন।'; }, 180000);
+      waitTimer = setTimeout(function () { waitingAfter = null; $('go').disabled = false; setStatus('off', 'ফোন সাড়া দিচ্ছে না'); line.textContent = 'ফোনে JS Server অ্যাপ আর "দূর থেকে চালু" অন আছে কিনা, PIN ঠিক কিনা দেখুন।'; }, 100000);
     }).catch(function (e) { waitingAfter = null; $('go').disabled = false; setStatus('off', 'সার্ভার বন্ধ'); line.textContent = 'অনুরোধ পাঠানো যায়নি (' + e.message + ')।'; });
   });
 }
@@ -2176,7 +2176,16 @@ if (REMOTE) {
   $('go').onclick = askStart;
   $('rpin').onkeydown = function (e) { if (e.key === 'Enter') askStart(); };
   listen(); setInterval(check, 6000);
-  setTimeout(function () { if (!srv.state && !srv.url && waitingAfter === null && !base) goOffline(); }, 8000);
+  /* instant connect: the last working link is tried at once, in parallel with Firebase (no waiting for it) */
+  var cached = safeUrl(lsGet('tel_last') || '');
+  if (cached) probe(cached).then(function (ok) {
+    if (ok === true) { if (!base) goOnline(cached); }
+    else { lsSet('tel_last', null); if (!base && !srv.url && waitingAfter === null) { srvSeen = true; goOffline(); } }
+  });
+  setTimeout(function () { if (!srv.state && !srv.url && waitingAfter === null && !base) { srvSeen = true; goOffline(); } }, 8000);
+  var wake = function () { if (!document.hidden && !base) { check(); if (!srv.url && waitingAfter === null) goOffline(); } };
+  document.addEventListener('visibilitychange', wake);
+  window.addEventListener('online', wake);
 } else startSync();
 </script>
 </body>

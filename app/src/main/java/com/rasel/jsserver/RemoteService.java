@@ -93,6 +93,7 @@ public class RemoteService extends Service {
         }, "remote-listener");
         thread.setDaemon(true);
         thread.start();
+        startWatchdog();
         if (doStart) launchStart();
         return START_STICKY;
     }
@@ -192,6 +193,37 @@ public class RemoteService extends Service {
 
     // ---- start the server and publish the new link --------------------------------------
 
+    /** Keeps the server up: if it was started (and not stopped on purpose) but its port stays dead, start it again. */
+    private void startWatchdog() {
+        Thread w = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int dead = 0;
+                while (!stop) {
+                    try {
+                        Thread.sleep(20000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    try {
+                        String nm = prefs.getString("remote_name", "chat");
+                        if (Slots.slotOf(RemoteService.this, nm) < 0) { dead = 0; continue; }   // stopped on purpose / never started
+                        if (portOpen(Slots.portOf(RemoteService.this, nm, 0))) { dead = 0; continue; }
+                        if (System.currentTimeMillis() - lastStart < 90000) continue;           // still starting
+                        if (++dead >= 2) {
+                            dead = 0;
+                            lastUrl = null;
+                            startServer(true);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }, "remote-watchdog");
+        w.setDaemon(true);
+        w.start();
+    }
+
     private void launchStart() {
         new Thread(new Runnable() {
             @Override
@@ -210,7 +242,7 @@ public class RemoteService extends Service {
         }
     }
 
-    private void startServer(boolean reuse) {
+    private synchronized void startServer(boolean reuse) {
         long now = System.currentTimeMillis();
         if (now - lastStart < 60000 && lastUrl != null) { // clicked again within a minute: reuse
             putServer("online", lastUrl);
