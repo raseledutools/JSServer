@@ -35,9 +35,6 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.util.Collections;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * CC camera: this phone (the server phone) films and posts JPEG frames to its own chat server
@@ -58,8 +55,9 @@ public class CameraService extends Service {
     private CameraCaptureSession session;
     private ImageReader reader;
     private PowerManager.WakeLock wake;
-    private final ExecutorService net = Executors.newSingleThreadExecutor();
-    private final AtomicBoolean sending = new AtomicBoolean(false);
+    private final Object lock = new Object();
+    private volatile byte[] latest = null;               // newest picture; the sender thread always takes the newest one
+    private Thread sender, viewerThread;
     private volatile boolean stopped = false;
     private volatile int viewers = 1;
     private volatile int port = 0;
@@ -197,12 +195,16 @@ public class CameraService extends Service {
                 Size[] sizes = map.getOutputSizes(ImageFormat.YUV_420_888);
                 long best = 0;
                 if (sizes != null) {
-                    for (Size s : sizes) {                    // biggest picture up to about 960x720 (keeps the stream light)
+                    for (Size s : sizes) {                    // biggest picture up to 640x480: smooth even on mobile data
                         long a = (long) s.getWidth() * s.getHeight();
-                        if (a <= 960L * 720L && a > best) { best = a; size = s; }
+                        if (a <= 640L * 480L && a > best) { best = a; size = s; }
                     }
                 }
             }
+            sender = new Thread(this::sendLoop, "cc-send");
+            sender.start();
+            viewerThread = new Thread(this::viewerLoop, "cc-viewers");
+            viewerThread.start();
             reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
             reader.setOnImageAvailableListener(this::onFrame, handler);
             cm.openCamera(id, new CameraDevice.StateCallback() {
@@ -264,22 +266,31 @@ public class CameraService extends Service {
             im = r.acquireLatestImage();
             if (im == null || stopped) return;
             long now = SystemClock.elapsedRealtime();
-            long gap = viewers > 0 ? 200 : 2500;           // ~5 pictures/s while someone watches, almost idle otherwise
-            if (now - lastSent < gap || sending.get()) return;
+            long gap = viewers > 0 ? 66 : 2500;            // ~15 pictures/s while someone watches, almost idle otherwise
+            if (now - lastSent < gap) return;
             lastSent = now;
-            final byte[] jpg = toJpeg(im);
-            final int w = im.getWidth(), h = im.getHeight();
-            sending.set(true);
-            net.execute(() -> {
-                try {
-                    post(jpg, w, h);
-                } finally {
-                    sending.set(false);
-                }
-            });
+            byte[] jpg = toJpeg(im);
+            synchronized (lock) {
+                latest = jpg;
+                lock.notifyAll();
+            }
         } catch (Throwable ignored) {
         } finally {
             if (im != null) im.close();
+        }
+    }
+
+    /** True when the U and V planes share memory as V,U,V,U (NV21): then the V plane can be copied as it is. */
+    private static boolean interleavedVU(ByteBuffer u, ByteBuffer v, int rs, int w, int h) {
+        try {
+            int start = (h / 4) * rs;
+            int n = Math.min(32, w / 2 - 1);
+            for (int i = 0; i < n; i++) {
+                if (u.get(start + 2 * i) != v.get(start + 2 * i + 1)) return false;
+            }
+            return true;
+        } catch (Throwable e) {
+            return false;
         }
     }
 
@@ -298,54 +309,102 @@ public class CameraService extends Service {
         }
         ByteBuffer u = p[1].getBuffer(), v = p[2].getBuffer();
         int rs = p[1].getRowStride(), ps = p[1].getPixelStride();
-        for (int row = 0; row < h / 2; row++) {
-            for (int col = 0; col < w / 2; col++) {
-                int idx = row * rs + col * ps;
-                nv[pos++] = v.get(idx);
-                nv[pos++] = u.get(idx);
+        if (ps == 2 && p[2].getPixelStride() == 2 && interleavedVU(u, v, rs, w, h)) {
+            // the usual case: the V plane already holds V,U,V,U... which is exactly NV21 (fast row copies)
+            for (int row = 0; row < h / 2; row++) {
+                int start = row * rs;
+                int len = Math.min(w, v.limit() - start);
+                v.position(start);
+                v.get(nv, pos, len);
+                if (len < w) nv[pos + w - 1] = u.get(start + w - 2);   // the very last byte is missing from the V buffer
+                pos += w;
+            }
+        } else {
+            for (int row = 0; row < h / 2; row++) {
+                for (int col = 0; col < w / 2; col++) {
+                    int idx = row * rs + col * ps;
+                    nv[pos++] = v.get(idx);
+                    nv[pos++] = u.get(idx);
+                }
             }
         }
         YuvImage yi = new YuvImage(nv, ImageFormat.NV21, w, h, null);
         ByteArrayOutputStream bos = new ByteArrayOutputStream(48 * 1024);
-        yi.compressToJpeg(new Rect(0, 0, w, h), 60, bos);
+        yi.compressToJpeg(new Rect(0, 0, w, h), 55, bos);
         return bos.toByteArray();
     }
 
-    private void post(byte[] jpg, int w, int h) {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/push").openConnection();
-            c.setConnectTimeout(2500);
-            c.setReadTimeout(4000);
-            c.setDoOutput(true);
-            c.setRequestMethod("POST");
-            c.setRequestProperty("Content-Type", "image/jpeg");
-            c.setRequestProperty("X-Rot", String.valueOf(rotation));
-            c.setRequestProperty("X-W", String.valueOf(w));
-            c.setRequestProperty("X-H", String.valueOf(h));
-            c.setRequestProperty("X-Cam", front ? "front" : "back");
-            c.setFixedLengthStreamingMode(jpg.length);
-            try (OutputStream o = c.getOutputStream()) {
-                o.write(jpg);
+    /** One streaming upload to the local chat server; frames are [u32 length][u16 rotation][u8 side][jpeg]. Reconnects by itself. */
+    private void sendLoop() {
+        while (!stopped) {
+            HttpURLConnection c = null;
+            OutputStream o = null;
+            try {
+                c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/push").openConnection();
+                c.setConnectTimeout(2500);
+                c.setDoOutput(true);
+                c.setRequestMethod("POST");
+                c.setRequestProperty("Content-Type", "application/x-cam");
+                c.setChunkedStreamingMode(0);
+                o = c.getOutputStream();
+                byte[] last = null;
+                while (!stopped) {
+                    byte[] jpg;
+                    synchronized (lock) {
+                        while (!stopped && latest == last) lock.wait(2000);
+                        if (stopped) break;
+                        jpg = latest;
+                    }
+                    last = jpg;
+                    ByteBuffer hd = ByteBuffer.allocate(7);
+                    hd.putInt(jpg.length).putShort((short) rotation).put((byte) (front ? 1 : 0));
+                    o.write(hd.array());
+                    o.write(jpg);
+                    o.flush();
+                }
+            } catch (Throwable e) {
+                if (!stopped) {
+                    try { Thread.sleep(700); } catch (InterruptedException ie) { return; }
+                }
+            } finally {
+                try { if (o != null) o.close(); } catch (Throwable ignored) { }
+                if (c != null) c.disconnect();
             }
-            if (c.getResponseCode() == 200) {
-                try (InputStream in = c.getInputStream()) {
-                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                    byte[] buf = new byte[256];
-                    int n;
-                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-                    String body = bo.toString("UTF-8");
-                    int i = body.indexOf("\"v\":");
-                    if (i >= 0) {
-                        int j = i + 4, k = j;
-                        while (k < body.length() && Character.isDigit(body.charAt(k))) k++;
-                        if (k > j) viewers = Integer.parseInt(body.substring(j, k));
+        }
+    }
+
+    /** Asks the server now and then how many phones are watching (nobody watching = almost no pictures). */
+    private void viewerLoop() {
+        while (!stopped) {
+            try {
+                Thread.sleep(3000);
+            } catch (InterruptedException e) {
+                return;
+            }
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/viewers").openConnection();
+                c.setConnectTimeout(1500);
+                c.setReadTimeout(1500);
+                if (c.getResponseCode() == 200) {
+                    try (InputStream in = c.getInputStream()) {
+                        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                        byte[] buf = new byte[128];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                        String body = bo.toString("UTF-8");
+                        int i = body.indexOf("\"v\":");
+                        if (i >= 0) {
+                            int j = i + 4, k = j;
+                            while (k < body.length() && Character.isDigit(body.charAt(k))) k++;
+                            if (k > j) viewers = Integer.parseInt(body.substring(j, k));
+                        }
                     }
                 }
+            } catch (Throwable ignored) {
+            } finally {
+                if (c != null) c.disconnect();
             }
-        } catch (Throwable ignored) {
-        } finally {
-            if (c != null) c.disconnect();
         }
     }
 
@@ -353,6 +412,10 @@ public class CameraService extends Service {
     public void onDestroy() {
         stopped = true;
         running = false;
+        synchronized (lock) {
+            lock.notifyAll();
+        }
+        try { if (viewerThread != null) viewerThread.interrupt(); } catch (Throwable ignored) { }
         try { if (session != null) session.close(); } catch (Throwable ignored) { }
         try { if (device != null) device.close(); } catch (Throwable ignored) { }
         try { if (reader != null) reader.close(); } catch (Throwable ignored) { }
@@ -378,7 +441,6 @@ public class CameraService extends Service {
             t.start();
             try { t.join(1800); } catch (InterruptedException ignored) { }
         }
-        net.shutdown();
         super.onDestroy();
     }
 }

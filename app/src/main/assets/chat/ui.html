@@ -956,12 +956,71 @@ function openCamera() {
   var tick = setInterval(function () {
     if (!got) return;
     var ago = Math.round((Date.now() - got) / 1000);
-    info.textContent = (side === 'front' ? 'সামনের ক্যামেরা' : 'পেছনের ক্যামেরা') + ' · ' + (ago > 3 ? ago + ' সেকেন্ড আগের ছবি' : '🔴 LIVE');
+    info.textContent = (side === 'front' ? 'সামনের ক্যামেরা' : 'পেছনের ক্যামেরা') + ' · ' + (ago > 3 ? ago + ' সেকেন্ড আগের ছবি' : '🔴 LIVE' + (fps ? ' · ' + fps + ' fps' : ''));
   }, 1000);
-  function next(ms) { if (alive) setTimeout(poll, ms); }
+  var mode = 'stream', fails = 0, frames = 0, fpsAt = Date.now(), fps = 0, pend = null, drawing = false;
+  function show(blob, r, c) {                           // only the newest picture is ever drawn: no delay builds up
+    rot = r; side = c; got = Date.now(); frames++;
+    if (got - fpsAt >= 2000) { fps = Math.round(frames * 1000 / (got - fpsAt)); frames = 0; fpsAt = got; }
+    pend = blob;
+    if (drawing) return;
+    drawing = true;
+    requestAnimationFrame(function () {
+      drawing = false;
+      if (!alive || !pend) return;
+      var u = URL.createObjectURL(pend), old = lastUrl; pend = null; lastUrl = u;
+      img.style.visibility = 'visible'; msg.hidden = true; img.src = u;
+      if (old) setTimeout(function () { URL.revokeObjectURL(old); }, 1500);
+    });
+  }
+  var offText = 'CC Camera এখন বন্ধ আছে।\nসার্ভার ফোনে মেনু থেকে "এই ফোনকে CC Camera বানান" চাপলে চালু হবে।';
+  function next(ms) { if (alive) setTimeout(run, ms); }
+  function run() { if (!alive) return; if (!base || !token) { say('সার্ভারের সাথে সংযোগ নেই'); return next(2000); } if (mode === 'stream') stream(); else poll(); }
+  function cat(a, b) { var o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; }
+  /* one long download: pictures arrive one after another, like a video call */
+  function stream() {
+    ctl = new AbortController();
+    var first = false, timer = setTimeout(function () { if (!first) ctl.abort(); }, 9000), buf = new Uint8Array(0);
+    fetch(base + '/tel/cam/stream', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', signal: ctl.signal })
+      .then(function (r) {
+        if (r.status === 401) { loggedOut(); throw 'stop'; }
+        if (r.status === 404) { say('সার্ভার ফোনের JS Server অ্যাপ আপডেট করে সার্ভার আবার চালু করুন।'); throw 'wait'; }
+        if (!r.ok || !r.body || !r.body.getReader || (r.headers.get('Content-Type') || '').indexOf('x-cam') < 0) {
+          if (r.ok && (r.headers.get('Content-Type') || '').indexOf('json') >= 0) { say(offText); got = 0; throw 'wait'; }
+          throw 'nostream';
+        }
+        var rd = r.body.getReader();
+        return (function pump() {
+          return rd.read().then(function (x) {
+            if (!alive) { try { ctl.abort(); } catch (e) {} return; }
+            if (x.done) { clearTimeout(timer); throw first ? 'again' : 'nostream'; }
+            buf = buf.length ? cat(buf, x.value) : x.value;
+            while (buf.length >= 7) {
+              var dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength), len = dv.getUint32(0);
+              if (len > 3145728) throw 'nostream';
+              if (buf.length < 7 + len) break;
+              var rt = dv.getUint16(4), sd = buf[6] === 1 ? 'front' : 'back';
+              var blob = new Blob([buf.slice(7, 7 + len)], { type: 'image/jpeg' });
+              buf = buf.slice(7 + len);
+              first = true; fails = 0; clearTimeout(timer);
+              show(blob, rt, sd);
+            }
+            return pump();
+          });
+        })();
+      })
+      .catch(function (e) {
+        clearTimeout(timer);
+        if (!alive || e === 'stop') return;
+        if (e === 'wait') return next(3000);
+        if (e === 'again') return next(300);
+        if (first) return next(500);
+        if (++fails >= 2) { mode = 'poll'; fails = 0; return next(0); }       // the link does not stream: one picture per request instead
+        next(800);
+      });
+  }
+  /* fallback: one picture per request (works through any proxy, but slower) */
   function poll() {
-    if (!alive) return;
-    if (!base || !token) { say('সার্ভারের সাথে সংযোগ নেই'); return next(2000); }
     ctl = new AbortController();
     var to = setTimeout(function () { ctl.abort(); }, 20000);
     fetch(base + '/tel/cam/frame?seq=' + seq, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', signal: ctl.signal })
@@ -970,29 +1029,24 @@ function openCamera() {
         if (r.status === 401) { loggedOut(); throw 'stop'; }
         if (r.status === 404) { say('সার্ভার ফোনের JS Server অ্যাপ আপডেট করে সার্ভার আবার চালু করুন।'); throw 'wait'; }
         if (r.status === 204) { var s0 = +r.headers.get('X-Seq'); if (s0) seq = s0; return null; }
-        if ((r.headers.get('Content-Type') || '').indexOf('image/jpeg') < 0) { say('CC Camera এখন বন্ধ আছে।\nসার্ভার ফোনে মেনু থেকে "এই ফোনকে CC Camera বানান" চাপলে চালু হবে।'); got = 0; throw 'wait'; }
+        if ((r.headers.get('Content-Type') || '').indexOf('image/jpeg') < 0) { say(offText); got = 0; throw 'wait'; }
         var s = +r.headers.get('X-Seq') || 0, rt = +r.headers.get('X-Rot') || 0, cm = r.headers.get('X-Cam') || '';
         return r.blob().then(function (b) { return { b: b, s: s, r: rt, c: cm }; });
       })
       .then(function (f) {
         if (!alive) return;
-        if (f) {
-          seq = f.s; rot = f.r; side = f.c; got = Date.now();
-          var u = URL.createObjectURL(f.b), old = lastUrl; lastUrl = u;
-          img.style.visibility = 'visible'; msg.hidden = true; img.src = u;
-          if (old) setTimeout(function () { URL.revokeObjectURL(old); }, 1500);
-        }
+        if (f) { seq = f.s; show(f.b, f.r, f.c); }
         next(30);
       })
       .catch(function (e) {
         clearTimeout(to);
         if (!alive || e === 'stop') return;
-        if (e === 'wait') return next(3000);
+        if (e === 'wait') { mode = 'stream'; return next(3000); }
         if (!got || Date.now() - got > 6000) say('সংযোগ নেই, আবার চেষ্টা হচ্ছে…');
         next(2000);
       });
   }
-  poll();
+  run();
 }
 function askText(title, value, okLabel, fn) {
   var d = dialog(title), inp = h('input', { type: 'text', value: value, maxlength: 40, 'aria-label': title });

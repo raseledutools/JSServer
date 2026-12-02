@@ -611,21 +611,64 @@ module.exports = function createTelephone(opt) {
   };
 
   // ---------- CC camera: this (server) phone films, every logged-in phone can watch ----------
-  // The app's camera service posts JPEG frames from the phone itself (127.0.0.1 only); viewers long-poll /tel/cam/frame.
-  const cam = { jpg: null, seq: 0, at: 0, rot: 0, w: 0, h: 0, side: 'back', viewers: new Map(), waiters: new Set() };
+  // The app's camera service keeps ONE streaming upload open (127.0.0.1 only) and sends frames as [u32 len][u16 rot][u8 side][jpeg].
+  // Viewers hold ONE streaming download (/tel/cam/stream, same framing), so frames arrive as fast as the network allows;
+  // a slow viewer just skips frames (no growing delay). /tel/cam/frame (one picture per request) is the fallback.
+  const cam = { jpg: null, seq: 0, at: 0, rot: 0, w: 0, h: 0, side: 'back', viewers: new Map(), waiters: new Set(), streams: new Set() };
   const CAM_STALE = 9000;
   const camOn = () => !!cam.jpg && Date.now() - cam.at < CAM_STALE;
-  const camViewers = () => { const t = Date.now(); let n = 0; cam.viewers.forEach((ts, k) => { if (t - ts > 15000) cam.viewers.delete(k); else n++; }); return n; };
+  const camViewers = () => { const t = Date.now(); let n = cam.streams.size; cam.viewers.forEach((ts, k) => { if (t - ts > 15000) cam.viewers.delete(k); else n++; }); return n; };
   const isLocal = (req) => {
     const ip0 = req.socket.remoteAddress || '';
     return (ip0 === '127.0.0.1' || ip0 === '::1' || ip0 === '::ffff:127.0.0.1') && !req.headers['x-forwarded-for'] && !req.headers['cf-connecting-ip'];
   };
-  function camWake() {
-    cam.waiters.forEach((w) => w());
+  const camWake = () => { cam.waiters.forEach((w) => w()); };
+  function camFrameBuf(jpg, rot, side) {
+    const hdr = Buffer.alloc(7);
+    hdr.writeUInt32BE(jpg.length, 0); hdr.writeUInt16BE(rot, 4); hdr[6] = side === 'front' ? 1 : 0;
+    return Buffer.concat([hdr, jpg]);
   }
+  function camStore(jpg, rot, side, w, h) {
+    cam.jpg = jpg; cam.seq++; cam.at = Date.now(); cam.rot = rot; cam.side = side;
+    if (w) cam.w = w; if (h) cam.h = h;
+    camWake();
+    if (!cam.streams.size) return;
+    const b = camFrameBuf(jpg, rot, side);
+    cam.streams.forEach((s) => {
+      if (s.busy) return;                                  // this viewer is behind: skip, never queue up delay
+      let ok = true;
+      try { ok = s.res.write(b); } catch (e) { cam.streams.delete(s); return; }
+      if (!ok) { s.busy = true; s.res.once('drain', () => { s.busy = false; }); }
+    });
+  }
+  function camEndStreams() {
+    cam.streams.forEach((s) => { try { s.res.end(); } catch (e) {} });
+    cam.streams.clear();
+  }
+  setInterval(() => { if (cam.streams.size && !camOn()) camEndStreams(); }, 3000).unref();
+
   function camPush(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
-    const parts = []; let size = 0, dead = false;
+    try { req.socket.setNoDelay(true); } catch (e) {}
+    if (String(req.headers['content-type'] || '').indexOf('x-cam') >= 0) {      // streaming upload from the app
+      let acc = Buffer.alloc(0);
+      req.on('data', (c) => {
+        acc = acc.length ? Buffer.concat([acc, c]) : c;
+        while (acc.length >= 7) {
+          const len = acc.readUInt32BE(0);
+          if (len < 100 || len > 3 * 1024 * 1024) { req.destroy(); return; }
+          if (acc.length < 7 + len) break;
+          const rot = acc.readUInt16BE(4) % 360, side = acc[6] === 1 ? 'front' : 'back';
+          const jpg = Buffer.from(acc.subarray(7, 7 + len));
+          acc = acc.subarray(7 + len);
+          if (jpg[0] === 0xff && jpg[1] === 0xd8) camStore(jpg, rot, side);
+        }
+      });
+      req.on('end', () => json(res, 200, { ok: true }));
+      req.on('error', () => {});
+      return;
+    }
+    const parts = []; let size = 0, dead = false;                                 // old apps: one picture per request
     req.on('data', (c) => {
       size += c.length;
       if (size > 3 * 1024 * 1024) { dead = true; parts.length = 0; fail(res, 413, 'big'); req.destroy(); return; }
@@ -635,18 +678,24 @@ module.exports = function createTelephone(opt) {
       if (dead) return;
       const buf = Buffer.concat(parts);
       if (buf.length < 100 || buf[0] !== 0xff || buf[1] !== 0xd8) return fail(res, 400, 'jpeg');
-      cam.jpg = buf; cam.seq++; cam.at = Date.now();
-      cam.rot = (+req.headers['x-rot'] || 0) % 360; cam.w = +req.headers['x-w'] || 0; cam.h = +req.headers['x-h'] || 0;
-      cam.side = req.headers['x-cam'] === 'front' ? 'front' : 'back';
-      camWake();
+      camStore(buf, (+req.headers['x-rot'] || 0) % 360, req.headers['x-cam'] === 'front' ? 'front' : 'back', +req.headers['x-w'] || 0, +req.headers['x-h'] || 0);
       json(res, 200, { ok: true, v: camViewers() });
     });
     req.on('error', () => {});
   }
   function camOff(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
-    cam.jpg = null; cam.at = 0; camWake();
+    cam.jpg = null; cam.at = 0; camWake(); camEndStreams();
     json(res, 200, { ok: true });
+  }
+  function camStream(req, res, me) {
+    if (!camOn()) { res.setHeader('Cache-Control', 'no-store'); return json(res, 200, { on: false }); }
+    try { req.socket.setNoDelay(true); } catch (e) {}
+    res.writeHead(200, { 'Content-Type': 'application/x-cam', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+    const s = { res, me, busy: false };
+    cam.streams.add(s);
+    res.on('close', () => { cam.streams.delete(s); });
+    try { res.write(camFrameBuf(cam.jpg, cam.rot, cam.side)); } catch (e) {}
   }
   function camFrame(req, res, me, u) {
     cam.viewers.set(me, Date.now());
@@ -678,9 +727,11 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'login') { readJson(req, res, (d) => login(req, res, d)); return true; }
     if (req.method === 'POST' && op === 'cam/push') { camPush(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
+    if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else json(res, 200, { v: camViewers() }); return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
     if (req.method === 'GET' && op === 'cam/frame') { camFrame(req, res, me, u); return true; }
+    if (req.method === 'GET' && op === 'cam/stream') { camStream(req, res, me); return true; }
 
     if (req.method === 'GET' && op === 'sync') {
       const since = +u.searchParams.get('since') || 0;
