@@ -14,7 +14,7 @@ import android.os.SystemClock;
  */
 public class UpdateReceiver extends BroadcastReceiver {
     static final String ACT_CHECK = "com.rasel.jsserver.UPDATE_CHECK";
-    private static final long EVERY_MS = 15 * 60 * 1000L;
+    private static final long EVERY_MS = 5 * 60 * 1000L;
 
     @Override
     public void onReceive(Context ctx, Intent intent) {

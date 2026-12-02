@@ -27,6 +27,7 @@ import android.os.ParcelFileDescriptor;
 import java.io.InputStream;
 import java.util.HashMap;
 import java.util.Map;
+import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -64,6 +65,7 @@ public class ChatActivity extends Activity {
             }
         }
 
+        UpdateReceiver.schedule(this);   // background update check keeps running even if the server page is never opened
         media = new LocalMedia(this);
         web = new WebView(this);
         WebSettings ws = web.getSettings();
@@ -144,6 +146,24 @@ public class ChatActivity extends Activity {
         @JavascriptInterface
         public void openServer() {
             runOnUiThread(ChatActivity.this::askServerPassword);
+        }
+
+        @JavascriptInterface
+        public String appVersion() { return Updater.installedName(ChatActivity.this); }
+
+        /** Settings button: look for a newer release; if there is one, download it now (any network) and install by itself. */
+        @JavascriptInterface
+        public void checkUpdate() {
+            runOnUiThread(() -> Updater.check(ChatActivity.this, (r, newer, err) -> {
+                String msg;
+                if (r == null) msg = "আপডেট খোঁজা যায়নি" + (err == null ? "" : ": " + err);
+                else if (!newer) msg = "আপনি সর্বশেষ সংস্করণে আছেন (" + Updater.installedName(ChatActivity.this) + ")";
+                else {
+                    Updater.startDownload(ChatActivity.this, r, true);
+                    msg = "নতুন সংস্করণ " + r.name() + " পাওয়া গেছে। ডাউনলোড শুরু হয়েছে, শেষে নিজে ইনস্টল হবে।";
+                }
+                if (web != null) web.evaluateJavascript("window.__upd&&window.__upd(" + JSONObject.quote(msg) + ")", null);
+            }));
         }
 
         /** media saved on this phone (in the JSChat folder) */
@@ -265,6 +285,15 @@ public class ChatActivity extends Activity {
         if (req != REQ_FILE || filePicker == null) return;
         filePicker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
         filePicker = null;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // a new release is picked up the moment the app is opened (Wi-Fi + auto update: downloaded and installed by itself)
+        new Thread(() -> {
+            try { Updater.checkInBackground(getApplicationContext()); } catch (Throwable ignored) { }
+        }).start();
     }
 
     @Override

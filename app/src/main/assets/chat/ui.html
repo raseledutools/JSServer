@@ -465,6 +465,7 @@ function dlHas(id) {
   var ok = false; try { ok = !!JSApp.dlHas(id); } catch (e) {}
   HAS[id] = { ok: ok, at: t }; return ok;
 }
+window.__upd = function (msg) { toast(msg); };
 window.__dl = function (id, pct, state) {
   if (state === 'p') {
     DL[id] = { pct: pct };
@@ -875,6 +876,7 @@ function homeMenu() {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
   });
   d.btn('🔄  Refresh', 'ghost', function () { S.rev = 0; if (REMOTE) check(); kick(); });
+  if (window.JSApp && JSApp.checkUpdate) d.btn('⬆  আপডেট খুঁজুন (' + (JSApp.appVersion ? JSApp.appVersion() : '') + ')', 'ghost', function () { toast('নতুন সংস্করণ খোঁজা হচ্ছে…'); JSApp.checkUpdate(); });
   var hide = lsGet('tel_hide_' + me) === '1';
   d.btn(hide ? '👁  Show my online & last seen' : '🙈  Hide my online & last seen', 'ghost', function () {
     act('profile', { hideSeen: !hide }).then(function (r) {
