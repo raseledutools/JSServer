@@ -242,8 +242,35 @@ public class RemoteService extends Service {
         }
     }
 
+    /** The link of a server that is really up (port open and the link answers from outside), else null. */
+    private String healthyUrl() {
+        try {
+            String nm = prefs.getString("remote_name", "chat");
+            int pt = Slots.portOf(this, nm, Integer.parseInt(prefs.getString("port", "3000")));
+            File uf = new File(new File(getFilesDir(), "tunnel"), nm + ".url");
+            if (Slots.slotOf(this, nm) < 0 || !Slots.tunnelOf(this, nm) || !uf.isFile() || !portOpen(pt)) return null;
+            String u = readFile(uf).trim();
+            if (!u.startsWith("https://")) return null;
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u + "/tel/ping").openConnection();
+            c.setConnectTimeout(6000);
+            c.setReadTimeout(6000);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code == 200 ? u : null;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
     private synchronized void startServer(boolean reuse) {
         long now = System.currentTimeMillis();
+        String healthy = healthyUrl();          // already up and reachable: never restart a working server because a page could not reach it once
+        if (healthy != null) {
+            lastUrl = healthy;
+            lastStart = now;
+            putServer("online", healthy);
+            return;
+        }
         if (now - lastStart < 60000 && lastUrl != null) { // clicked again within a minute: reuse
             putServer("online", lastUrl);
             return;

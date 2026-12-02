@@ -69,7 +69,10 @@ public class ChatActivity extends Activity {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);   // needed for the "new version" notification while the app is closed
         }
         callOverLock(getIntent());
-        if (Build.VERSION.SDK_INT >= 34) {
+        if (Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(this) && !getSharedPreferences("push", MODE_PRIVATE).getBoolean("ovlAsked", false)) {
+            getSharedPreferences("push", MODE_PRIVATE).edit().putBoolean("ovlAsked", true).apply();
+            try { startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); } catch (Throwable ignored) { }   // lets an incoming call open its screen at once
+        } else if (Build.VERSION.SDK_INT >= 34) {
             android.app.NotificationManager nmg = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (!nmg.canUseFullScreenIntent() && !getSharedPreferences("push", MODE_PRIVATE).getBoolean("fsiAsked", false)) {
                 getSharedPreferences("push", MODE_PRIVATE).edit().putBoolean("fsiAsked", true).apply();

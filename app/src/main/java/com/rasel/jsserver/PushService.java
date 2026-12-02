@@ -376,6 +376,14 @@ public class PushService extends Service {
                 b.setPriority(Notification.PRIORITY_MAX).setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)).setVibrate(new long[]{0, 800, 600, 800});
             }
             nm.notify(ID_CALL, b.build());
+            // with "display over other apps" allowed Android lets us open the call screen straight away (the page then rings; the notification is removed)
+            if (Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this)) {
+                try {
+                    startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            .putExtra("call", true).putExtra("peer", m.optString("from", "")));
+                } catch (Throwable ignored) {
+                }
+            }
             main.postDelayed(() -> { if (id.equals(ringingId)) cancelCall(); }, 40000);   // the page stops ringing after 40 s as well
         } catch (Throwable ignored) {
         }

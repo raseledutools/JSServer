@@ -569,7 +569,9 @@ function loop(gen, wait) {
       syncT = setTimeout(function () { loop(gen, false); }, 3000);
     });
 }
+var lastSyncOk = 0;
 function setConnected(v) {
+  if (v) { lastSyncOk = Date.now(); if (base) setStatus('on', 'সার্ভার চালু আছে'); }   // green as soon as the phone answers
   if (connected === v) return;
   connected = v;
   view.classList.toggle('off', !v && !!token);
@@ -2120,15 +2122,19 @@ function probe(url) {                                  // true only if the phone
 function check() {
   if (probing || waitingAfter !== null) return;
   if (running && base) return;                         // an upload is using the line: it proves the phone is there
+  if (base && connected && Date.now() - lastSyncOk < 25000 && safeUrl(srv.url || '') === base) return;   // live sync = connected, no need to probe
   if (!srv.url) return goOffline();
   probing = true;
-  var url = srv.url;
-  probe(url).then(function (ok) {
-    probing = false;
-    if (url !== srv.url) return check();
-    if (ok === true) goOnline(safeUrl(url));
-    else { goOffline(); if (ok === 'old') $('msgline').textContent = 'ফোনে JS Server অ্যাপ আপডেট করে সার্ভার আবার চালু করুন।'; }
-  });
+  var url = srv.url, tries = 0;
+  (function again() {
+    probe(url).then(function (ok) {
+      if (url !== srv.url) { probing = false; return check(); }
+      if (ok === true) { probing = false; return goOnline(safeUrl(url)); }
+      if (ok !== 'old' && ++tries < 3) return setTimeout(again, 1200);   // one slow or lost packet is not 'server off'
+      probing = false;
+      goOffline(); if (ok === 'old') $('msgline').textContent = 'ফোনে JS Server অ্যাপ আপডেট করে সার্ভার আবার চালু করুন।';
+    });
+  })();
 }
 function goOnline(u) {
   var fresh = base !== u; base = u; lsSet('tel_last', u); pushSync();
@@ -2141,7 +2147,7 @@ function goOffline() {
   if (waitingAfter !== null) return;
   $('go').disabled = false;
   // PIN already saved on this device: ask the phone to start by itself, once per visit
-  if (srvSeen && srv.state !== 'starting' && navigator.onLine !== false && Date.now() - lastAsk > ASK_GAP && (lsGet('tel_pin') || '').length >= 4) askStart();
+  if (srvSeen && (srv.state !== 'starting' || Date.now() - (+srv.at || 0) > 120000) && navigator.onLine !== false && Date.now() - lastAsk > ASK_GAP && (lsGet('tel_pin') || '').length >= 4) askStart();
   else if (srvSeen && me && token && !pinAsked && navigator.onLine !== false && (lsGet('tel_pin') || '').length < 4) { pinAsked = true; promptPin(); }   // PIN is asked once, then it is automatic
 }
 // right after the phone published a new link: try it every 1.2 s until it answers (DNS needs a moment)
