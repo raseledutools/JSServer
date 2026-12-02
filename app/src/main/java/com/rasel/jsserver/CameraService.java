@@ -61,7 +61,7 @@ public class CameraService extends Service {
     private volatile boolean stopped = false;
     private volatile int viewers = 1;
     private volatile int quality = 55;              // JPEG quality and picture gap adapt to how congested the viewers' network is
-    private volatile long frameGap = 66;
+    private volatile long frameGap = 40;
     private volatile int port = 0;
     private long lastSent = 0;
     private int rotation = 90;
@@ -284,7 +284,7 @@ public class CameraService extends Service {
             im = r.acquireLatestImage();
             if (im == null || stopped) return;
             long now = SystemClock.elapsedRealtime();
-            long gap = viewers > 0 ? frameGap : 2500;      // up to ~15 pictures/s while someone watches, almost idle otherwise
+            long gap = viewers > 0 ? frameGap : 2500;      // up to ~25 pictures/s while someone watches, almost idle otherwise
             if (now - lastSent < gap) return;
             lastSent = now;
             byte[] jpg = toJpeg(im, quality);
@@ -398,7 +398,7 @@ public class CameraService extends Service {
             frameGap = Math.min(220, frameGap + 30);
         } else if (cong < 0.08) {
             quality = Math.min(60, quality + 3);
-            frameGap = Math.max(66, frameGap - 12);
+            frameGap = Math.max(40, frameGap - 8);
         }
     }
 
