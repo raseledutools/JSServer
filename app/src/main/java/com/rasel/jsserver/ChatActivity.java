@@ -50,7 +50,7 @@ public class ChatActivity extends Activity {
     private ValueCallback<Uri[]> filePicker;
     private PermissionRequest pendingPerm;
     private LocalMedia media;
-    private boolean camFront = false;
+    private boolean camFront = false, camRtc = false;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -169,7 +169,11 @@ public class ChatActivity extends Activity {
         public boolean camRunning() { return CameraService.running; }
 
         @JavascriptInterface
-        public void camStart(boolean front) { runOnUiThread(() -> startCam(front)); }
+        public void camStart(boolean front) { runOnUiThread(() -> startCam(front, false)); }
+
+        /** Same, but shared as smooth WebRTC video instead of JPEG pictures. */
+        @JavascriptInterface
+        public void camStartRtc(boolean front) { runOnUiThread(() -> startCam(front, true)); }
 
         @JavascriptInterface
         public void camStop() { runOnUiThread(() -> stopService(new Intent(ChatActivity.this, CameraService.class))); }
@@ -301,8 +305,9 @@ public class ChatActivity extends Activity {
     }
 
     /** Starts the CC camera service (asks for the camera permission first; Android only allows this while the app is on screen). */
-    private void startCam(boolean front) {
+    private void startCam(boolean front, boolean rtc) {
         camFront = front;
+        camRtc = rtc;
         if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAM);
             return;
@@ -316,7 +321,7 @@ public class ChatActivity extends Activity {
                     return;
                 }
                 try {
-                    Intent i = new Intent(ChatActivity.this, CameraService.class).putExtra("front", front);
+                    Intent i = new Intent(ChatActivity.this, CameraService.class).putExtra("front", front).putExtra("rtc", rtc);
                     if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
                     else startService(i);
                     Toast.makeText(ChatActivity.this, "CC Camera চালু হচ্ছে…", Toast.LENGTH_SHORT).show();
@@ -350,7 +355,7 @@ public class ChatActivity extends Activity {
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
         if (code == REQ_CAM) {
-            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startCam(camFront);
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startCam(camFront, camRtc);
             else Toast.makeText(this, "ক্যামেরার অনুমতি লাগবে", Toast.LENGTH_LONG).show();
             return;
         }

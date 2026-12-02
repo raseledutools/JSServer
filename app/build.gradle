@@ -80,4 +80,6 @@ android {
 dependencies {
     // pure-Java SSH client: used for the public tunnel (works on mobile data too)
     implementation 'com.github.mwiede:jsch:0.2.17'
+    // WebRTC (org.webrtc): smooth CC Camera video, hardware H.264/VP8 encoding
+    implementation 'io.github.webrtc-sdk:android:125.6422.06'
 }

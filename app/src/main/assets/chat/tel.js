@@ -651,6 +651,60 @@ module.exports = function createTelephone(opt) {
   }
   setInterval(() => { if (cam.streams.size && !camOn()) camEndStreams(); }, 3000).unref();
 
+  // ---- CC camera over WebRTC (smooth video). A viewer posts its SDP offer to /tel/cam/rtc; the app on this phone (CameraService)
+  // picks it up on /tel/cam/rtc/next (127.0.0.1 only), answers it and posts the answer back to /tel/cam/rtc/answer.
+  // The video itself then flows peer to peer (or through TURN): this server only carries the two small SDP messages.
+  const rtc = { at: 0, side: 'back', q: [], waiters: new Set(), pend: new Map() };
+  const rtcOn = () => rtc.waiters.size > 0 || Date.now() - rtc.at < 7000;
+  const rtcKick = () => { Array.from(rtc.waiters).forEach((w) => w()); };
+  function rtcReset() {
+    rtc.at = 0; rtc.q.length = 0;
+    rtc.pend.forEach((p) => { clearTimeout(p.timer); json(p.res, 200, { on: false }); });
+    rtc.pend.clear(); rtcKick();
+  }
+  function camInfo(res) {
+    const kind = rtcOn() ? 'rtc' : camOn() ? 'jpeg' : '';
+    json(res, 200, { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side });
+  }
+  function rtcOffer(res, me, d) {
+    if (!rtcOn()) return json(res, 200, { on: false });
+    const sdp = typeof d.sdp === 'string' ? d.sdp : '';
+    if (sdp.length < 50 || sdp.length > 60000 || sdp.indexOf('v=0') !== 0) return fail(res, 400, 'sdp');
+    if (rtc.pend.size >= 8) return fail(res, 429, 'busy');
+    const id = crypto.randomBytes(6).toString('hex');
+    const p = { id, me, sdp, res, timer: null };
+    const drop = () => { clearTimeout(p.timer); if (rtc.pend.get(id) === p) rtc.pend.delete(id); const i = rtc.q.indexOf(p); if (i >= 0) rtc.q.splice(i, 1); };
+    p.timer = setTimeout(() => { drop(); json(res, 504, { error: 'timeout' }); }, 20000);
+    rtc.pend.set(id, p); rtc.q.push(p);
+    res.on('close', drop);
+    rtcKick();
+  }
+  function rtcNext(req, res, u) {
+    if (!isLocal(req)) return fail(res, 403, 'local only');
+    rtc.at = Date.now();
+    rtc.side = u.searchParams.get('side') === 'front' ? 'front' : 'back';
+    const send = () => {
+      const p = rtc.q.shift();
+      if (!p) { res.writeHead(204, { 'Cache-Control': 'no-store' }); return res.end(); }
+      json(res, 200, { id: p.id, sdp: p.sdp, ice: opt.ice() });
+    };
+    if (rtc.q.length) return send();
+    const w = () => { if (!rtc.waiters.delete(w)) return; clearTimeout(w.timer); rtc.at = Date.now(); send(); };
+    w.timer = setTimeout(w, 8000);
+    rtc.waiters.add(w);
+    res.on('close', () => { rtc.waiters.delete(w); clearTimeout(w.timer); });
+  }
+  function rtcAnswer(req, res) {
+    if (!isLocal(req)) return fail(res, 403, 'local only');
+    readJson(req, res, (d) => {
+      const p = rtc.pend.get(clean(d.id, 20));
+      if (!p) return json(res, 200, { ok: false });
+      clearTimeout(p.timer); rtc.pend.delete(p.id);
+      if (d.error || typeof d.sdp !== 'string' || d.sdp.length < 50) json(p.res, 200, { error: 'answer' });
+      else json(p.res, 200, { sdp: d.sdp });
+      json(res, 200, { ok: true });
+    });
+  }
   function camPush(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
     try { req.socket.setNoDelay(true); } catch (e) {}
@@ -689,7 +743,7 @@ module.exports = function createTelephone(opt) {
   }
   function camOff(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
-    cam.jpg = null; cam.at = 0; camWake(); camEndStreams();
+    cam.jpg = null; cam.at = 0; camWake(); camEndStreams(); rtcReset();
     json(res, 200, { ok: true });
   }
   function camStream(req, res, me) {
@@ -733,8 +787,12 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'cam/push') { camPush(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
     if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
+    if (req.method === 'GET' && op === 'cam/rtc/next') { rtcNext(req, res, u); return true; }
+    if (req.method === 'POST' && op === 'cam/rtc/answer') { rtcAnswer(req, res); return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
+    if (req.method === 'GET' && op === 'cam/info') { camInfo(res); return true; }
+    if (req.method === 'POST' && op === 'cam/rtc') { readJson(req, res, (d) => rtcOffer(res, me, d)); return true; }
     if (req.method === 'GET' && op === 'cam/frame') { camFrame(req, res, me, u); return true; }
     if (req.method === 'GET' && op === 'cam/stream') { camStream(req, res, me); return true; }
     if (req.method === 'GET' && op === 'cam/ack') {

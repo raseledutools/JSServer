@@ -66,6 +66,8 @@ public class CameraService extends Service {
     private long lastSent = 0;
     private int rotation = 90;
     private boolean front = false;
+    private boolean rtcMode = false;                 // true: smooth WebRTC video instead of JPEG pictures
+    private volatile RtcCamera rtcCam;
 
     /** True if a Telephone chat server answers on this port. Network call: never on the main thread. */
     private static boolean pingTel(int port) {
@@ -121,6 +123,7 @@ public class CameraService extends Service {
         if (running) return START_NOT_STICKY;      // already filming
         running = true;
         front = intent != null && intent.getBooleanExtra("front", false);
+        rtcMode = intent != null && intent.getBooleanExtra("rtc", false);
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jsserver:cam");
@@ -178,6 +181,19 @@ public class CameraService extends Service {
             port = chatPort(this);
             if (port == 0) {
                 stopSelf();
+                return;
+            }
+            if (rtcMode) {                              // WebRTC does its own camera handling (RtcCamera)
+                RtcCamera rc = new RtcCamera(this, port, front);
+                if (!rc.start()) {
+                    stopSelf();
+                    return;
+                }
+                rtcCam = rc;
+                if (stopped) {                          // the service was stopped while the camera was opening
+                    rtcCam = null;
+                    rc.stop();
+                }
                 return;
             }
             CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
@@ -435,6 +451,9 @@ public class CameraService extends Service {
             lock.notifyAll();
         }
         try { if (viewerThread != null) viewerThread.interrupt(); } catch (Throwable ignored) { }
+        final RtcCamera rc = rtcCam;
+        rtcCam = null;
+        if (rc != null) new Thread(rc::stop, "cc-rtc-stop").start();       // closing the camera can take a moment
         try { if (session != null) session.close(); } catch (Throwable ignored) { }
         try { if (device != null) device.close(); } catch (Throwable ignored) { }
         try { if (reader != null) reader.close(); } catch (Throwable ignored) { }

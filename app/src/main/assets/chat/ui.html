@@ -927,36 +927,54 @@ function homeMenu() {
 /* ============================== CC camera ============================== */
 /* The server phone films (CameraService in the app posts JPEG frames to its own server); every phone can watch here. */
 function chooseCam() {
-  var d = dialog('CC Camera', 'এই ফোনের ক্যামেরা অন্য সবাই লাইভ দেখতে পাবে। চালু থাকলে ফোনের নোটিফিকেশনে "CC Camera চালু" দেখাবে।');
-  d.btn('📷  পেছনের ক্যামেরা', 'primary', function () { JSApp.camStart(false); });
-  d.btn('🤳  সামনের ক্যামেরা', 'ghost', function () { JSApp.camStart(true); });
+  var rtcOk = !!JSApp.camStartRtc;
+  var d = dialog('CC Camera', 'এই ফোনের ক্যামেরা অন্য সবাই লাইভ দেখতে পাবে। চালু থাকলে ফোনের নোটিফিকেশনে "CC Camera চালু" দেখাবে।' +
+    (rtcOk ? '\n\nWebRTC: স্মুথ ও পরিষ্কার ভিডিও। মোবাইল ডাটায় না চললে JPEG ব্যবহার করুন (JPEG সব নেটওয়ার্কে চলে)।' : ''));
+  if (rtcOk) {
+    d.btn('📷  পেছনের ক্যামেরা · WebRTC (স্মুথ)', 'primary', function () { JSApp.camStartRtc(false); });
+    d.btn('🤳  সামনের ক্যামেরা · WebRTC (স্মুথ)', 'ghost', function () { JSApp.camStartRtc(true); });
+  }
+  d.btn('📷  পেছনের ক্যামেরা · JPEG', rtcOk ? 'ghost' : 'primary', function () { JSApp.camStart(false); });
+  d.btn('🤳  সামনের ক্যামেরা · JPEG', 'ghost', function () { JSApp.camStart(true); });
   d.btn('Cancel', 'outline', function () {});
 }
+function iceDone(p, ms) {
+  return new Promise(function (ok) {
+    if (p.iceGatheringState === 'complete') return ok();
+    var t = setTimeout(fin, ms);
+    function fin() { clearTimeout(t); p.removeEventListener('icegatheringstatechange', chk); ok(); }
+    function chk() { if (p.iceGatheringState === 'complete') fin(); }
+    p.addEventListener('icegatheringstatechange', chk);
+  });
+}
 function openCamera() {
-  var alive = true, seq = 0, ctl = null, lastUrl = '', rot = 0, extra = 0, got = 0, side = '';
+  var alive = true, seq = 0, ctl = null, lastUrl = '', rot = 0, extra = 0, got = 0, side = '', kind = '', tag = '', pc = null, rtcTimer = 0, rtcTries = 0, rtcFrames = 0;
   var img = h('img', { class: 'camimg', alt: 'CC Camera' });
   var msg = h('div', { class: 'cammsg', text: 'ক্যামেরা খোঁজা হচ্ছে…' });
-  var stage = h('div', { class: 'camstage' }, img, msg);
+  var vid = h('video', { class: 'camimg', playsinline: true, autoplay: true, muted: true });
+  vid.muted = true; vid.style.display = 'none';
+  var stage = h('div', { class: 'camstage' }, img, vid, msg);
   var info = h('div', { class: 'caminfo', text: '' });
   var spin = h('button', { type: 'button', text: '⟳ ঘোরান', onclick: function () { extra = (extra + 90) % 360; place(); } });
   var el = h('div', { class: 'full cam' });
-  var l = layer(el, function () { alive = false; clearInterval(tick); if (ctl) ctl.abort(); if (lastUrl) URL.revokeObjectURL(lastUrl); });
+  var l = layer(el, function () { alive = false; clearInterval(tick); closeRtc(); if (ctl) ctl.abort(); if (lastUrl) URL.revokeObjectURL(lastUrl); });
   add(el, [h('div', { class: 'camtop', text: '📹 CC Camera' }), ib('close', 'Close', l.close, 'x'), stage, h('div', { class: 'camfoot' }, info, spin)]);
-  function say(t) { msg.textContent = t; msg.hidden = !t; if (t) { img.style.visibility = 'hidden'; info.textContent = ''; } }
+  function say(t) { msg.textContent = t; msg.hidden = !t; if (t) { img.style.visibility = 'hidden'; vid.style.visibility = 'hidden'; info.textContent = ''; } }
   function place() {
-    var nw = img.naturalWidth, nh = img.naturalHeight; if (!nw || !nh) return;
-    var deg = (rot + extra) % 360, swap = deg === 90 || deg === 270;
+    var m = kind === 'rtc' ? vid : img;
+    var nw = kind === 'rtc' ? vid.videoWidth : img.naturalWidth, nh = kind === 'rtc' ? vid.videoHeight : img.naturalHeight; if (!nw || !nh) return;
+    var deg = ((kind === 'rtc' ? 0 : rot) + extra) % 360, swap = deg === 90 || deg === 270;
     var bw = swap ? nh : nw, bh = swap ? nw : nh;
     var k = Math.min(stage.clientWidth / bw, stage.clientHeight / bh);
-    img.style.width = Math.round(nw * k) + 'px'; img.style.height = Math.round(nh * k) + 'px';
-    img.style.transform = 'translate(-50%,-50%) rotate(' + deg + 'deg)';
+    m.style.width = Math.round(nw * k) + 'px'; m.style.height = Math.round(nh * k) + 'px';
+    m.style.transform = 'translate(-50%,-50%) rotate(' + deg + 'deg)';
   }
-  img.onload = place;
+  img.onload = place; vid.onloadedmetadata = place; vid.onresize = place;
   window.addEventListener('resize', place);
   var tick = setInterval(function () {
     if (!got) return;
     var ago = Math.round((Date.now() - got) / 1000);
-    info.textContent = (side === 'front' ? 'সামনের ক্যামেরা' : 'পেছনের ক্যামেরা') + ' · ' + (ago > 3 ? ago + ' সেকেন্ড আগের ছবি' : '🔴 LIVE' + (fps ? ' · ' + fps + ' fps' : ''));
+    info.textContent = (side === 'front' ? 'সামনের ক্যামেরা' : 'পেছনের ক্যামেরা') + ' · ' + (tag ? ' · ' + tag : '') + ' · ' + (ago > 3 ? ago + ' সেকেন্ড আগের ছবি' : '🔴 LIVE' + (fps ? ' · ' + fps + ' fps' : ''));
   }, 1000);
   var mode = 'stream', fails = 0, frames = 0, fpsAt = Date.now(), fps = 0, pend = null, drawing = false;
   function show(blob, r, c) {                           // only the newest picture is ever drawn: no delay builds up
@@ -975,8 +993,105 @@ function openCamera() {
   }
   var offText = 'CC Camera এখন বন্ধ আছে।\nসার্ভার ফোনে মেনু থেকে "এই ফোনকে CC Camera বানান" চাপলে চালু হবে।';
   function next(ms) { if (alive) setTimeout(run, ms); }
-  function run() { if (!alive) return; if (!base || !token) { say('সার্ভারের সাথে সংযোগ নেই'); return next(2000); } if (mode === 'stream') stream(); else poll(); }
+  function run() {
+    if (!alive) return;
+    if (!base || !token) { say('সার্ভারের সাথে সংযোগ নেই'); return next(2000); }
+    if (!kind) return probe();
+    if (kind === 'rtc') return rtcStart();
+    if (mode === 'stream') stream(); else poll();
+  }
   function cat(a, b) { var o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; }
+  /* which way is the camera phone sharing? (JPEG pictures or WebRTC video) */
+  function setKind(k) {
+    kind = k; tag = k === 'rtc' ? 'WebRTC' : ''; fps = 0;
+    img.style.display = k === 'rtc' ? 'none' : 'block'; vid.style.display = k === 'rtc' ? 'block' : 'none';
+  }
+  function probe() {
+    ctl = new AbortController();
+    var to = setTimeout(function () { ctl.abort(); }, 8000);
+    fetch(base + '/tel/cam/info', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', signal: ctl.signal })
+      .then(function (r) {
+        clearTimeout(to);
+        if (r.status === 401) { loggedOut(); throw 'stop'; }
+        if (r.status === 404) return { on: true, kind: 'jpeg' };      // older server: JPEG only
+        return r.json();
+      })
+      .then(function (j) {
+        if (!alive) return;
+        if (!j || !j.on) { say(offText); got = 0; return next(3000); }
+        if (j.side) side = j.side;
+        setKind(j.kind === 'rtc' ? 'rtc' : 'jpeg');
+        run();
+      })
+      .catch(function (e) { clearTimeout(to); if (!alive || e === 'stop') return; next(2000); });
+  }
+  /* WebRTC: smooth video. The offer carries all ICE candidates (no trickle), so one request/answer is enough. */
+  function closeRtc() {
+    clearInterval(rtcTimer); rtcTimer = 0;
+    if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+    try { vid.srcObject = null; } catch (e) {}
+  }
+  function rtcStart() {
+    closeRtc();
+    var mine = pc = new RTCPeerConnection({ iceServers: S.ice || [] }), up = false, dead = false;
+    function bad(m, ms) {
+      if (dead) return; dead = true;
+      if (pc === mine) closeRtc(); else { try { mine.close(); } catch (e) {} }
+      if (!alive) return;
+      if (!up) rtcTries++;
+      if (rtcTries >= 3) say('WebRTC যুক্ত হচ্ছে না।\nমোবাইল ডাটায় TURN সার্ভার লাগতে পারে। সার্ভার ফোনে "JPEG" দিয়ে শেয়ার করে দেখুন।');
+      else if (m) say(m);
+      kind = '';
+      next(rtcTries >= 3 ? 5000 : (ms || 2500));
+    }
+    mine.addTransceiver('video', { direction: 'recvonly' });
+    mine.ontrack = function (e) {
+      vid.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+      var pl = vid.play(); if (pl && pl.catch) pl.catch(function () {});
+    };
+    mine.onconnectionstatechange = function () {
+      if (dead || pc !== mine) return;
+      var st = mine.connectionState;
+      if (st === 'connected') {
+        up = true; rtcTries = 0; got = Date.now(); rtcFrames = 0; say(''); vid.style.visibility = 'visible'; place();
+        clearInterval(rtcTimer);
+        rtcTimer = setInterval(function () {
+          if (dead || pc !== mine) return;
+          if (Date.now() - got > 10000) return bad('ছবি আসছে না, আবার চেষ্টা হচ্ছে…', 500);
+          mine.getStats().then(function (rep) {
+            rep.forEach(function (x) {
+              if (x.type !== 'inbound-rtp' || (x.kind || x.mediaType) !== 'video') return;
+              if ((x.framesDecoded || 0) > rtcFrames) got = Date.now();
+              rtcFrames = x.framesDecoded || 0; fps = Math.round(x.framesPerSecond || 0);
+              if (x.frameWidth) tag = 'WebRTC · ' + x.frameWidth + '×' + x.frameHeight;
+            });
+          }).catch(function () {});
+        }, 1000);
+      } else if (st === 'failed' || st === 'closed') bad('সংযোগ ছিঁড়ে গেছে, আবার চেষ্টা হচ্ছে…', 1500);
+      else if (st === 'disconnected') setTimeout(function () { if (!dead && pc === mine && mine.connectionState === 'disconnected') bad('সংযোগ ছিঁড়ে গেছে, আবার চেষ্টা হচ্ছে…', 1500); }, 5000);
+    };
+    if (!up) say('WebRTC যুক্ত হচ্ছে…');
+    mine.createOffer().then(function (o) { return mine.setLocalDescription(o); })
+      .then(function () { return iceDone(mine, 3000); })
+      .then(function () {
+        if (dead || !alive || pc !== mine) throw 'stop';
+        ctl = new AbortController();
+        return fetch(base + '/tel/cam/rtc', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: mine.localDescription.sdp }), cache: 'no-store', signal: ctl.signal });
+      })
+      .then(function (r) {
+        if (r.status === 401) { loggedOut(); throw 'stop'; }
+        return r.json().catch(function () { return {}; });
+      })
+      .then(function (j) {
+        if (dead || !alive || pc !== mine) throw 'stop';
+        if (j.on === false) { dead = true; closeRtc(); kind = ''; say(offText); got = 0; return next(3000); }
+        if (!j.sdp) throw 'noanswer';
+        return mine.setRemoteDescription({ type: 'answer', sdp: j.sdp }).then(function () {
+          setTimeout(function () { if (!dead && pc === mine && !up) bad('WebRTC যুক্ত হচ্ছে না, আবার চেষ্টা হচ্ছে…', 1000); }, 12000);
+        });
+      })
+      .catch(function (e) { if (e === 'stop' || dead) return; bad('সংযোগ হচ্ছে না, আবার চেষ্টা হচ্ছে…', 2500); });
+  }
   /* one long download: pictures arrive one after another, like a video call */
   function stream() {
     ctl = new AbortController();
@@ -1019,7 +1134,7 @@ function openCamera() {
       .catch(function (e) {
         clearTimeout(timer);
         if (!alive || e === 'stop') return;
-        if (e === 'wait') return next(3000);
+        if (e === 'wait') { kind = ''; return next(3000); }
         if (e === 'again') return next(300);
         if (first) return next(500);
         if (++fails >= 2) { mode = 'poll'; fails = 0; return next(0); }       // the link does not stream: one picture per request instead
@@ -1048,7 +1163,7 @@ function openCamera() {
       .catch(function (e) {
         clearTimeout(to);
         if (!alive || e === 'stop') return;
-        if (e === 'wait') { mode = 'stream'; return next(3000); }
+        if (e === 'wait') { mode = 'stream'; kind = ''; return next(3000); }
         if (!got || Date.now() - got > 6000) say('সংযোগ নেই, আবার চেষ্টা হচ্ছে…');
         next(2000);
       });

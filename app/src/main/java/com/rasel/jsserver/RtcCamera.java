@@ -1,0 +1,381 @@
+package com.rasel.jsserver;
+
+import android.content.Context;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.webrtc.Camera2Enumerator;
+import org.webrtc.CameraVideoCapturer;
+import org.webrtc.DataChannel;
+import org.webrtc.DefaultVideoDecoderFactory;
+import org.webrtc.DefaultVideoEncoderFactory;
+import org.webrtc.EglBase;
+import org.webrtc.IceCandidate;
+import org.webrtc.MediaConstraints;
+import org.webrtc.MediaStream;
+import org.webrtc.PeerConnection;
+import org.webrtc.PeerConnectionFactory;
+import org.webrtc.RtpParameters;
+import org.webrtc.RtpSender;
+import org.webrtc.SdpObserver;
+import org.webrtc.SessionDescription;
+import org.webrtc.SurfaceTextureHelper;
+import org.webrtc.VideoSource;
+import org.webrtc.VideoTrack;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * CC camera over WebRTC. The phone films with Camera2 (hardware H.264/VP8 encoder) and every viewer gets its own
+ * PeerConnection. Only the two small SDP messages travel through the local chat server (127.0.0.1):
+ * GET /tel/cam/rtc/next gives the next viewer offer, POST /tel/cam/rtc/answer takes our answer back.
+ * ICE candidates are not trickled: the answer is sent when gathering is complete (or after a few seconds).
+ * Lives inside CameraService (foreground service, type camera), so it keeps filming with the screen off.
+ */
+final class RtcCamera {
+    private static final int MAX_VIEWERS = 4;
+
+    private final Context app;
+    private final int port;
+    private final boolean wantFront;
+    private volatile boolean stopped = false;
+    private volatile boolean front = false;
+
+    private EglBase egl;
+    private PeerConnectionFactory factory;
+    private SurfaceTextureHelper helper;
+    private CameraVideoCapturer capturer;
+    private VideoSource source;
+    private VideoTrack track;
+    private Thread poller;
+    private final ExecutorService io = Executors.newCachedThreadPool();
+    private final Map<String, PeerConnection> peers = new ConcurrentHashMap<>();
+
+    RtcCamera(Context ctx, int port, boolean front) {
+        this.app = ctx.getApplicationContext();
+        this.port = port;
+        this.wantFront = front;
+    }
+
+    /** Opens the camera and starts waiting for viewers. Returns false when the camera or WebRTC could not start. */
+    boolean start() {
+        try {
+            PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions());
+            egl = EglBase.create();
+            factory = PeerConnectionFactory.builder()
+                    .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
+                    .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext()))
+                    .createPeerConnectionFactory();
+
+            Camera2Enumerator en = new Camera2Enumerator(app);
+            String name = null, any = null;
+            for (String n : en.getDeviceNames()) {
+                if (any == null) any = n;
+                if (wantFront ? en.isFrontFacing(n) : en.isBackFacing(n)) {
+                    name = n;
+                    break;
+                }
+            }
+            if (name == null) name = any;
+            if (name == null) {
+                stop();
+                return false;
+            }
+            front = en.isFrontFacing(name);
+            capturer = en.createCapturer(name, null);
+            if (capturer == null) {
+                stop();
+                return false;
+            }
+            helper = SurfaceTextureHelper.create("cc-capture", egl.getEglBaseContext());
+            source = factory.createVideoSource(false);
+            capturer.initialize(helper, app, source.getCapturerObserver());
+            capturer.startCapture(1280, 720, 30);
+            track = factory.createVideoTrack("cc-video", source);
+
+            poller = new Thread(this::pollLoop, "cc-rtc-poll");
+            poller.start();
+            return true;
+        } catch (Throwable e) {
+            stop();
+            return false;
+        }
+    }
+
+    /** Stops everything. Blocks while the camera closes: call it from a background thread. */
+    void stop() {
+        if (stopped && factory == null) return;
+        stopped = true;
+        try { if (poller != null) poller.interrupt(); } catch (Throwable ignored) { }
+        for (PeerConnection pc : peers.values()) {
+            try { pc.close(); } catch (Throwable ignored) { }
+            try { pc.dispose(); } catch (Throwable ignored) { }
+        }
+        peers.clear();
+        try { if (capturer != null) capturer.stopCapture(); } catch (Throwable ignored) { }
+        try { if (capturer != null) capturer.dispose(); } catch (Throwable ignored) { }
+        try { if (track != null) track.dispose(); } catch (Throwable ignored) { }
+        try { if (source != null) source.dispose(); } catch (Throwable ignored) { }
+        try { if (helper != null) helper.dispose(); } catch (Throwable ignored) { }
+        try { if (factory != null) factory.dispose(); } catch (Throwable ignored) { }
+        try { if (egl != null) egl.release(); } catch (Throwable ignored) { }
+        capturer = null;
+        track = null;
+        source = null;
+        helper = null;
+        factory = null;
+        egl = null;
+        io.shutdownNow();
+    }
+
+    // ---------------------------------------------------------------- signalling through the local chat server
+
+    private void pollLoop() {
+        while (!stopped) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/rtc/next?side="
+                        + (front ? "front" : "back")).openConnection();
+                c.setConnectTimeout(2500);
+                c.setReadTimeout(15000);
+                int code = c.getResponseCode();
+                if (code == 200) {
+                    JSONObject j = new JSONObject(readAll(c.getInputStream()));
+                    onOffer(j.getString("id"), j.getString("sdp"), j.optJSONArray("ice"));
+                } else if (code != 204) {
+                    Thread.sleep(1000);
+                }
+            } catch (InterruptedException ie) {
+                return;
+            } catch (Throwable e) {
+                if (!stopped) {
+                    try { Thread.sleep(800); } catch (InterruptedException ie) { return; }
+                }
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+    }
+
+    private static String readAll(InputStream in) throws Exception {
+        try (InputStream i = in) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = i.read(buf)) > 0) bo.write(buf, 0, n);
+            return bo.toString("UTF-8");
+        }
+    }
+
+    /** Sends our answer (sdp) or a failure (sdp == null) for this viewer. Never on the WebRTC signalling thread. */
+    private void postAnswer(final String id, final String sdp) {
+        try {
+            io.execute(() -> {
+                HttpURLConnection c = null;
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("id", id);
+                    if (sdp != null) o.put("sdp", sdp); else o.put("error", "fail");
+                    byte[] body = o.toString().getBytes("UTF-8");
+                    c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/rtc/answer").openConnection();
+                    c.setConnectTimeout(2500);
+                    c.setReadTimeout(4000);
+                    c.setDoOutput(true);
+                    c.setRequestMethod("POST");
+                    c.setRequestProperty("Content-Type", "application/json");
+                    c.setFixedLengthStreamingMode(body.length);
+                    try (OutputStream os = c.getOutputStream()) {
+                        os.write(body);
+                    }
+                    c.getResponseCode();
+                } catch (Throwable ignored) {
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ---------------------------------------------------------------- one viewer = one PeerConnection
+
+    private static class Sdp implements SdpObserver {
+        @Override public void onCreateSuccess(SessionDescription d) { }
+        @Override public void onSetSuccess() { }
+        @Override public void onCreateFailure(String e) { }
+        @Override public void onSetFailure(String e) { }
+    }
+
+    private List<PeerConnection.IceServer> iceServers(JSONArray ice) {
+        List<PeerConnection.IceServer> out = new ArrayList<>();
+        if (ice == null) return out;
+        for (int i = 0; i < ice.length(); i++) {
+            try {
+                JSONObject o = ice.getJSONObject(i);
+                List<String> urls = new ArrayList<>();
+                Object u = o.opt("urls");
+                if (u instanceof JSONArray) {
+                    JSONArray a = (JSONArray) u;
+                    for (int k = 0; k < a.length(); k++) urls.add(a.getString(k));
+                } else if (u != null) {
+                    urls.add(String.valueOf(u));
+                }
+                if (urls.isEmpty()) continue;
+                PeerConnection.IceServer.Builder b = PeerConnection.IceServer.builder(urls);
+                if (o.has("username")) b.setUsername(o.getString("username"));
+                if (o.has("credential")) b.setPassword(o.getString("credential"));
+                out.add(b.createIceServer());
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    private void drop(final String id) {
+        final PeerConnection pc = peers.remove(id);
+        if (pc == null) return;
+        try {
+            io.execute(() -> {                      // never close a connection from inside its own callback
+                try { pc.close(); } catch (Throwable ignored) { }
+                try { pc.dispose(); } catch (Throwable ignored) { }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void onOffer(final String id, String offerSdp, JSONArray ice) {
+        if (stopped || factory == null || track == null) {
+            postAnswer(id, null);
+            return;
+        }
+        if (peers.size() >= MAX_VIEWERS) {
+            postAnswer(id, null);
+            return;
+        }
+        PeerConnection.RTCConfiguration cfg = new PeerConnection.RTCConfiguration(iceServers(ice));
+        cfg.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+        cfg.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE;
+
+        final PeerConnection[] ref = new PeerConnection[1];
+        final AtomicBoolean answered = new AtomicBoolean(false);
+        final Runnable sendAnswer = () -> {
+            PeerConnection p = ref[0];
+            if (p == null || !answered.compareAndSet(false, true)) return;
+            SessionDescription ld = p.getLocalDescription();
+            postAnswer(id, ld == null ? null : ld.description);
+        };
+
+        PeerConnection pc = factory.createPeerConnection(cfg, new PeerConnection.Observer() {
+            @Override public void onSignalingChange(PeerConnection.SignalingState s) { }
+            @Override public void onIceConnectionChange(PeerConnection.IceConnectionState s) { }
+            @Override public void onIceConnectionReceivingChange(boolean b) { }
+            @Override public void onIceCandidate(IceCandidate c) { }
+            @Override public void onIceCandidatesRemoved(IceCandidate[] c) { }
+            @Override public void onAddStream(MediaStream s) { }
+            @Override public void onRemoveStream(MediaStream s) { }
+            @Override public void onDataChannel(DataChannel d) { }
+            @Override public void onRenegotiationNeeded() { }
+
+            @Override
+            public void onIceGatheringChange(PeerConnection.IceGatheringState s) {
+                if (s == PeerConnection.IceGatheringState.COMPLETE) sendAnswer.run();
+            }
+
+            @Override
+            public void onConnectionChange(PeerConnection.PeerConnectionState s) {
+                if (s == PeerConnection.PeerConnectionState.FAILED || s == PeerConnection.PeerConnectionState.CLOSED) {
+                    drop(id);
+                } else if (s == PeerConnection.PeerConnectionState.DISCONNECTED) {
+                    try {
+                        io.execute(() -> {           // a short drop may recover by itself; a long one frees the slot
+                            try { Thread.sleep(10000); } catch (InterruptedException ie) { return; }
+                            PeerConnection p = peers.get(id);
+                            if (p != null && p.connectionState() == PeerConnection.PeerConnectionState.DISCONNECTED) drop(id);
+                        });
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        });
+        if (pc == null) {
+            postAnswer(id, null);
+            return;
+        }
+        ref[0] = pc;
+        peers.put(id, pc);
+        final PeerConnection conn = pc;
+
+        conn.setRemoteDescription(new Sdp() {
+            @Override
+            public void onSetSuccess() {
+                try {
+                    RtpSender sender = conn.addTrack(track, Collections.singletonList("cc"));
+                    capBitrate(sender);
+                } catch (Throwable e) {
+                    postAnswer(id, null);
+                    drop(id);
+                    return;
+                }
+                conn.createAnswer(new Sdp() {
+                    @Override
+                    public void onCreateSuccess(SessionDescription answer) {
+                        conn.setLocalDescription(new Sdp() {
+                            @Override
+                            public void onSetSuccess() {
+                                // normally gathering finishes in well under a second; do not wait forever
+                                try {
+                                    io.execute(() -> {
+                                        try { Thread.sleep(3500); } catch (InterruptedException ie) { return; }
+                                        sendAnswer.run();
+                                    });
+                                } catch (Throwable ignored) {
+                                }
+                            }
+
+                            @Override
+                            public void onSetFailure(String e) {
+                                postAnswer(id, null);
+                                drop(id);
+                            }
+                        }, answer);
+                    }
+
+                    @Override
+                    public void onCreateFailure(String e) {
+                        postAnswer(id, null);
+                        drop(id);
+                    }
+                }, new MediaConstraints());
+            }
+
+            @Override
+            public void onSetFailure(String e) {
+                postAnswer(id, null);
+                drop(id);
+            }
+        }, new SessionDescription(SessionDescription.Type.OFFER, offerSdp));
+    }
+
+    /** WebRTC adapts to the network by itself; this only keeps one viewer from eating the whole uplink. */
+    private static void capBitrate(RtpSender sender) {
+        try {
+            RtpParameters p = sender.getParameters();
+            for (RtpParameters.Encoding e : p.encodings) e.maxBitrateBps = 2500000;
+            sender.setParameters(p);
+        } catch (Throwable ignored) {
+        }
+    }
+}
