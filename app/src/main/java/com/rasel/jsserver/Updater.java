@@ -269,7 +269,7 @@ final class Updater {
         if (p.getInt("dlCode", 0) == r.code) {
             if (st == DownloadManager.STATUS_RUNNING || st == DownloadManager.STATUS_PENDING || st == DownloadManager.STATUS_PAUSED) return;
             if (st == DownloadManager.STATUS_SUCCESSFUL && apkFile(c).length() > 100000) {
-                installAsync(c);
+                if (installDue(c, r.code, allowMetered)) installAsync(c);   // a background check must not start the install again every few seconds
                 return;
             }
         }
@@ -293,11 +293,21 @@ final class Updater {
             SharedPreferences p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             if (id < 0 || id != p.getLong("dlId", -2)) return;
             if (downloadStatus(ctx) != DownloadManager.STATUS_SUCCESSFUL) return;
+            installDue(ctx, p.getInt("dlCode", 0), true);
             installAsync(ctx.getApplicationContext());
         }
     }
 
     // ---------------------------------------------------------------- install
+
+    /** true = go ahead and install. The same release is tried again only after 30 minutes, unless the person asked (force). */
+    private static synchronized boolean installDue(Context c, int code, boolean force) {
+        SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        long now = System.currentTimeMillis();
+        if (!force && p.getInt("tryCode", 0) == code && now - p.getLong("tryAt", 0) < 30 * 60 * 1000L) return false;
+        p.edit().putInt("tryCode", code).putLong("tryAt", now).apply();
+        return true;
+    }
 
     static void installAsync(final Context c) {
         new Thread(new Runnable() {
@@ -389,8 +399,13 @@ final class Updater {
         notifyText(c, NOTIF_AVAILABLE, "JS Server " + r.name() + " এসেছে", "ট্যাপ করে আপডেট করুন", openAppIntent(c, true));
     }
 
-    private static void notifyText(Context c, int id, String title, String text, PendingIntent pi) {
+    private static synchronized void notifyText(Context c, int id, String title, String text, PendingIntent pi) {
         try {
+            SharedPreferences np = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            String sig = title + "|" + text;
+            long nowMs = System.currentTimeMillis();
+            if (sig.equals(np.getString("nsig" + id, "")) && nowMs - np.getLong("nat" + id, 0) < 6 * 3600 * 1000L) return;   // already shown: never repeat
+            np.edit().putString("nsig" + id, sig).putLong("nat" + id, nowMs).apply();
             NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
             if (Build.VERSION.SDK_INT >= 26) {
                 nm.createNotificationChannel(new NotificationChannel(CHANNEL, "App updates", NotificationManager.IMPORTANCE_HIGH));
@@ -400,6 +415,7 @@ final class Updater {
                     .setContentTitle(title)
                     .setContentText(text)
                     .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
                     .setContentIntent(pi);
             if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_HIGH);
             nm.notify(id, b.build());
