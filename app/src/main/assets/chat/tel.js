@@ -610,14 +610,77 @@ module.exports = function createTelephone(opt) {
     }
   };
 
+  // ---------- CC camera: this (server) phone films, every logged-in phone can watch ----------
+  // The app's camera service posts JPEG frames from the phone itself (127.0.0.1 only); viewers long-poll /tel/cam/frame.
+  const cam = { jpg: null, seq: 0, at: 0, rot: 0, w: 0, h: 0, side: 'back', viewers: new Map(), waiters: new Set() };
+  const CAM_STALE = 9000;
+  const camOn = () => !!cam.jpg && Date.now() - cam.at < CAM_STALE;
+  const camViewers = () => { const t = Date.now(); let n = 0; cam.viewers.forEach((ts, k) => { if (t - ts > 15000) cam.viewers.delete(k); else n++; }); return n; };
+  const isLocal = (req) => {
+    const ip0 = req.socket.remoteAddress || '';
+    return (ip0 === '127.0.0.1' || ip0 === '::1' || ip0 === '::ffff:127.0.0.1') && !req.headers['x-forwarded-for'] && !req.headers['cf-connecting-ip'];
+  };
+  function camWake() {
+    cam.waiters.forEach((w) => w());
+  }
+  function camPush(req, res) {
+    if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
+    const parts = []; let size = 0, dead = false;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 3 * 1024 * 1024) { dead = true; parts.length = 0; fail(res, 413, 'big'); req.destroy(); return; }
+      parts.push(c);
+    });
+    req.on('end', () => {
+      if (dead) return;
+      const buf = Buffer.concat(parts);
+      if (buf.length < 100 || buf[0] !== 0xff || buf[1] !== 0xd8) return fail(res, 400, 'jpeg');
+      cam.jpg = buf; cam.seq++; cam.at = Date.now();
+      cam.rot = (+req.headers['x-rot'] || 0) % 360; cam.w = +req.headers['x-w'] || 0; cam.h = +req.headers['x-h'] || 0;
+      cam.side = req.headers['x-cam'] === 'front' ? 'front' : 'back';
+      camWake();
+      json(res, 200, { ok: true, v: camViewers() });
+    });
+    req.on('error', () => {});
+  }
+  function camOff(req, res) {
+    if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
+    cam.jpg = null; cam.at = 0; camWake();
+    json(res, 200, { ok: true });
+  }
+  function camFrame(req, res, me, u) {
+    cam.viewers.set(me, Date.now());
+    const after = +u.searchParams.get('seq') || 0;
+    const send = () => {
+      if (res.writableEnded) return;
+      cam.viewers.set(me, Date.now());
+      if (!camOn()) { res.setHeader('Cache-Control', 'no-store'); return json(res, 200, { on: false }); }
+      if (cam.seq === after) { res.writeHead(204, { 'Cache-Control': 'no-store', 'X-Seq': String(cam.seq) }); return res.end(); }
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg', 'Content-Length': cam.jpg.length, 'Cache-Control': 'no-store',
+        'X-Seq': String(cam.seq), 'X-Rot': String(cam.rot), 'X-W': String(cam.w), 'X-H': String(cam.h), 'X-Cam': cam.side,
+        'Access-Control-Expose-Headers': 'X-Seq, X-Rot, X-W, X-H, X-Cam'
+      });
+      res.end(cam.jpg);
+    };
+    if (!camOn() || cam.seq !== after) return send();
+    const w = () => { if (!cam.waiters.delete(w)) return; clearTimeout(w.timer); send(); };
+    w.timer = setTimeout(w, 10000);
+    cam.waiters.add(w);
+    res.on('close', () => { cam.waiters.delete(w); clearTimeout(w.timer); });
+  }
+
   function handle(req, res) {
     const u = new URL(req.url, 'http://x');
     if (!u.pathname.startsWith('/tel/')) return false;
     const op = u.pathname.slice(5);
     if (req.method === 'GET' && op === 'ping') { json(res, 200, { tel: 1, maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive }); return true; }
     if (req.method === 'POST' && op === 'login') { readJson(req, res, (d) => login(req, res, d)); return true; }
+    if (req.method === 'POST' && op === 'cam/push') { camPush(req, res); return true; }
+    if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
+    if (req.method === 'GET' && op === 'cam/frame') { camFrame(req, res, me, u); return true; }
 
     if (req.method === 'GET' && op === 'sync') {
       const since = +u.searchParams.get('since') || 0;

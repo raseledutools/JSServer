@@ -168,6 +168,13 @@
   .full .x { position:absolute; top:calc(env(safe-area-inset-top) + 8px); right:8px; z-index:3; background:#0008; }
   .full > img.big { margin:auto; max-width:100%; max-height:100%; }
   .full .dl { position:absolute; bottom:20px; right:16px; padding:10px 16px; border-radius:20px; background:#fff2; text-decoration:none; color:#fff; font-size:14px; }
+  .cam .camstage { position:relative; flex:1; overflow:hidden; background:#000; }
+  .cam .camimg { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); transform-origin:center center; display:block; max-width:none; }
+  .cam .cammsg { position:absolute; left:0; right:0; top:50%; transform:translateY(-50%); text-align:center; color:#fff; font-size:16px; padding:0 24px; white-space:pre-line; }
+  .cam .camfoot { display:flex; align-items:center; gap:12px; padding:10px 14px calc(env(safe-area-inset-bottom) + 10px); background:#111; color:#fff; font-size:14px; }
+  .cam .camfoot .caminfo { flex:1; }
+  .cam .camfoot button { padding:8px 14px; border-radius:18px; border:0; background:#fff2; color:#fff; font-size:14px; }
+  .cam .camtop { position:absolute; top:calc(env(safe-area-inset-top) + 14px); left:14px; z-index:3; color:#fff; font-weight:600; text-shadow:0 1px 3px #000; }
   .story .bars { display:flex; gap:4px; padding:10px 10px 0; } .story .bars i { flex:1; height:3px; border-radius:2px; background:#fff4; overflow:hidden; } .story .bars b { display:block; height:100%; width:0; background:#fff; }
   .story .who2 { display:flex; align-items:center; gap:10px; padding:10px 60px 10px 12px; } .story .who2 b { display:block; } .story .who2 span { font-size:12px; color:#ccc; }
   .story .body { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; text-align:center; font-size:26px; padding:20px; position:relative; white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -893,6 +900,13 @@ function homeMenu() {
   d.btn('✉  New chat', 'ghost', openPicker);
   d.btn('👥  New group', 'ghost', newGroup);
   d.btn('⭐  Starred messages', 'ghost', starredMenu);
+  d.btn('📹  CC Camera (লাইভ দেখুন)', 'ghost', openCamera);
+  if (window.JSApp && JSApp.camAvail) {
+    var camOk = false, camOn = false;
+    try { camOk = JSApp.camAvail(); camOn = JSApp.camRunning(); } catch (e) {}
+    if (camOn) d.btn('⏹  এই ফোনের CC Camera বন্ধ করুন', 'ghost', function () { JSApp.camStop(); toast('CC Camera বন্ধ হয়েছে'); });
+    else if (camOk) d.btn('📷  এই ফোনকে CC Camera বানান', 'ghost', chooseCam);
+  }
   d.btn('✏  Change my name', 'ghost', function () {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
   });
@@ -909,6 +923,76 @@ function homeMenu() {
   if (window.JSApp) d.btn('🖥  Server', 'ghost', function () { JSApp.openServer(); });
   d.btn('🚪  Log out', 'red', logout);
   d.btn('Close', 'outline', function () {});
+}
+/* ============================== CC camera ============================== */
+/* The server phone films (CameraService in the app posts JPEG frames to its own server); every phone can watch here. */
+function chooseCam() {
+  var d = dialog('CC Camera', 'এই ফোনের ক্যামেরা অন্য সবাই লাইভ দেখতে পাবে। চালু থাকলে ফোনের নোটিফিকেশনে "CC Camera চালু" দেখাবে।');
+  d.btn('📷  পেছনের ক্যামেরা', 'primary', function () { JSApp.camStart(false); });
+  d.btn('🤳  সামনের ক্যামেরা', 'ghost', function () { JSApp.camStart(true); });
+  d.btn('Cancel', 'outline', function () {});
+}
+function openCamera() {
+  var alive = true, seq = 0, ctl = null, lastUrl = '', rot = 0, extra = 0, got = 0, side = '';
+  var img = h('img', { class: 'camimg', alt: 'CC Camera' });
+  var msg = h('div', { class: 'cammsg', text: 'ক্যামেরা খোঁজা হচ্ছে…' });
+  var stage = h('div', { class: 'camstage' }, img, msg);
+  var info = h('div', { class: 'caminfo', text: '' });
+  var spin = h('button', { type: 'button', text: '⟳ ঘোরান', onclick: function () { extra = (extra + 90) % 360; place(); } });
+  var el = h('div', { class: 'full cam' });
+  var l = layer(el, function () { alive = false; clearInterval(tick); if (ctl) ctl.abort(); if (lastUrl) URL.revokeObjectURL(lastUrl); });
+  add(el, [h('div', { class: 'camtop', text: '📹 CC Camera' }), ib('close', 'Close', l.close, 'x'), stage, h('div', { class: 'camfoot' }, info, spin)]);
+  function say(t) { msg.textContent = t; msg.hidden = !t; if (t) { img.style.visibility = 'hidden'; info.textContent = ''; } }
+  function place() {
+    var nw = img.naturalWidth, nh = img.naturalHeight; if (!nw || !nh) return;
+    var deg = (rot + extra) % 360, swap = deg === 90 || deg === 270;
+    var bw = swap ? nh : nw, bh = swap ? nw : nh;
+    var k = Math.min(stage.clientWidth / bw, stage.clientHeight / bh);
+    img.style.width = Math.round(nw * k) + 'px'; img.style.height = Math.round(nh * k) + 'px';
+    img.style.transform = 'translate(-50%,-50%) rotate(' + deg + 'deg)';
+  }
+  img.onload = place;
+  window.addEventListener('resize', place);
+  var tick = setInterval(function () {
+    if (!got) return;
+    var ago = Math.round((Date.now() - got) / 1000);
+    info.textContent = (side === 'front' ? 'সামনের ক্যামেরা' : 'পেছনের ক্যামেরা') + ' · ' + (ago > 3 ? ago + ' সেকেন্ড আগের ছবি' : '🔴 LIVE');
+  }, 1000);
+  function next(ms) { if (alive) setTimeout(poll, ms); }
+  function poll() {
+    if (!alive) return;
+    if (!base || !token) { say('সার্ভারের সাথে সংযোগ নেই'); return next(2000); }
+    ctl = new AbortController();
+    var to = setTimeout(function () { ctl.abort(); }, 20000);
+    fetch(base + '/tel/cam/frame?seq=' + seq, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', signal: ctl.signal })
+      .then(function (r) {
+        clearTimeout(to);
+        if (r.status === 401) { loggedOut(); throw 'stop'; }
+        if (r.status === 404) { say('সার্ভার ফোনের JS Server অ্যাপ আপডেট করে সার্ভার আবার চালু করুন।'); throw 'wait'; }
+        if (r.status === 204) { var s0 = +r.headers.get('X-Seq'); if (s0) seq = s0; return null; }
+        if ((r.headers.get('Content-Type') || '').indexOf('image/jpeg') < 0) { say('CC Camera এখন বন্ধ আছে।\nসার্ভার ফোনে মেনু থেকে "এই ফোনকে CC Camera বানান" চাপলে চালু হবে।'); got = 0; throw 'wait'; }
+        var s = +r.headers.get('X-Seq') || 0, rt = +r.headers.get('X-Rot') || 0, cm = r.headers.get('X-Cam') || '';
+        return r.blob().then(function (b) { return { b: b, s: s, r: rt, c: cm }; });
+      })
+      .then(function (f) {
+        if (!alive) return;
+        if (f) {
+          seq = f.s; rot = f.r; side = f.c; got = Date.now();
+          var u = URL.createObjectURL(f.b), old = lastUrl; lastUrl = u;
+          img.style.visibility = 'visible'; msg.hidden = true; img.src = u;
+          if (old) setTimeout(function () { URL.revokeObjectURL(old); }, 1500);
+        }
+        next(30);
+      })
+      .catch(function (e) {
+        clearTimeout(to);
+        if (!alive || e === 'stop') return;
+        if (e === 'wait') return next(3000);
+        if (!got || Date.now() - got > 6000) say('সংযোগ নেই, আবার চেষ্টা হচ্ছে…');
+        next(2000);
+      });
+  }
+  poll();
 }
 function askText(title, value, okLabel, fn) {
   var d = dialog(title), inp = h('input', { type: 'text', value: value, maxlength: 40, 'aria-label': title });

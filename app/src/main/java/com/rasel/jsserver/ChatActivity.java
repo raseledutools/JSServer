@@ -36,7 +36,7 @@ import java.util.List;
  * The menu has a "Server" entry; it asks for the password and then opens the server home page (MainActivity).
  */
 public class ChatActivity extends Activity {
-    private static final int REQ_FILE = 21, REQ_PERM = 22;
+    private static final int REQ_FILE = 21, REQ_PERM = 22, REQ_CAM = 23;
     private static final String PAGE_HOST = "raseledutools.github.io";
     private static final String PAGE_URL = "https://" + PAGE_HOST + "/telephone/";
     private static final String SERVER_PASSWORD = "1111";
@@ -50,6 +50,7 @@ public class ChatActivity extends Activity {
     private ValueCallback<Uri[]> filePicker;
     private PermissionRequest pendingPerm;
     private LocalMedia media;
+    private boolean camFront = false;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -160,6 +161,19 @@ public class ChatActivity extends Activity {
 
     /** Called from the menu of the chat screen. */
     private final class Bridge {
+        /** CC camera: true when the chat server runs on this phone (so this phone can be the camera). */
+        @JavascriptInterface
+        public boolean camAvail() { return CameraService.chatPort(ChatActivity.this) > 0; }
+
+        @JavascriptInterface
+        public boolean camRunning() { return CameraService.running; }
+
+        @JavascriptInterface
+        public void camStart(boolean front) { runOnUiThread(() -> startCam(front)); }
+
+        @JavascriptInterface
+        public void camStop() { runOnUiThread(() -> stopService(new Intent(ChatActivity.this, CameraService.class))); }
+
         @JavascriptInterface
         public void openServer() {
             runOnUiThread(ChatActivity.this::askServerPassword);
@@ -286,6 +300,27 @@ public class ChatActivity extends Activity {
                 .show();
     }
 
+    /** Starts the CC camera service (asks for the camera permission first; Android only allows this while the app is on screen). */
+    private void startCam(boolean front) {
+        camFront = front;
+        if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAM);
+            return;
+        }
+        if (CameraService.chatPort(this) == 0) {
+            Toast.makeText(this, "আগে এই ফোনে chat সার্ভার চালু করুন", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            Intent i = new Intent(this, CameraService.class).putExtra("front", front);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+            Toast.makeText(this, "CC Camera চালু হচ্ছে…", Toast.LENGTH_SHORT).show();
+        } catch (Throwable e) {
+            Toast.makeText(this, "ক্যামেরা চালু করা যায়নি", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void askMedia(PermissionRequest r) {
         List<String> need = new ArrayList<>();
         for (String res : r.getResources()) {
@@ -308,6 +343,11 @@ public class ChatActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
+        if (code == REQ_CAM) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startCam(camFront);
+            else Toast.makeText(this, "ক্যামেরার অনুমতি লাগবে", Toast.LENGTH_LONG).show();
+            return;
+        }
         if (code != REQ_PERM || pendingPerm == null) return;
         boolean ok = results.length > 0;
         for (int x : results) if (x != PackageManager.PERMISSION_GRANTED) ok = false;
