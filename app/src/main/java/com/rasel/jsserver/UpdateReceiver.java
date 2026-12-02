@@ -14,13 +14,16 @@ import android.os.SystemClock;
  */
 public class UpdateReceiver extends BroadcastReceiver {
     static final String ACT_CHECK = "com.rasel.jsserver.UPDATE_CHECK";
-    private static final long EVERY_MS = 5 * 60 * 1000L;
+    private static final long EVERY_MS = 3000L;   // TEST: 3 seconds. Normal value: 5 * 60 * 1000L
+
+    private static final java.util.concurrent.atomic.AtomicBoolean BUSY = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     @Override
     public void onReceive(Context ctx, Intent intent) {
         final Context app = ctx.getApplicationContext();
         schedule(app, EVERY_MS); // arm the next round first, whatever happens below
         if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) return;
+        if (!BUSY.compareAndSet(false, true)) return;   // a check is still running: never pile them up
         final PendingResult pr = goAsync();
         new Thread(new Runnable() {
             @Override
@@ -29,6 +32,7 @@ public class UpdateReceiver extends BroadcastReceiver {
                     Updater.checkInBackground(app);
                 } catch (Throwable ignored) {
                 } finally {
+                    BUSY.set(false);
                     pr.finish();
                 }
             }

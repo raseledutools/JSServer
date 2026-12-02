@@ -65,6 +65,9 @@ public class ChatActivity extends Activity {
             }
         }
 
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);   // needed for the "new version" notification while the app is closed
+        }
         UpdateReceiver.schedule(this);   // background update check keeps running even if the server page is never opened
         media = new LocalMedia(this);
         web = new WebView(this);
