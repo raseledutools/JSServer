@@ -109,6 +109,10 @@ public class CameraService extends Service {
     private final ExecutorService motionExec = Executors.newSingleThreadExecutor();   // person check + photo upload, never on the camera thread
     private final AtomicBoolean checking = new AtomicBoolean(false);
     private PersonDetector personDet;
+    private volatile boolean night = false;               // the scene is dark: extra exposure, brighter photos, light first
+    private volatile long latestAt = 0;                   // when `latest` was last made
+    private volatile boolean snapNow = false;             // JPEG mode: the next picture must be made right now (alert photo)
+    private CameraCharacteristics jpegCc;
     private long lastCheck = 0;
 
     /** True if a Telephone chat server answers on this port. Network call: never on the main thread. */
@@ -302,6 +306,7 @@ public class CameraService extends Service {
         rotation = so == null ? 90 : so;
         Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
         front = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
+        jpegCc = cc;
         Boolean fl = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
         jpegFlash = Boolean.TRUE.equals(fl) && !front;
         long maxArea = "low".equals(qPreset) ? 320L * 240L : "high".equals(qPreset) ? 1280L * 720L : 640L * 480L;
@@ -369,6 +374,7 @@ public class CameraService extends Service {
             rb.addTarget(reader.getSurface());
             rb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
             rb.set(CaptureRequest.FLASH_MODE, torch && jpegFlash ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            lowLight(rb, jpegCc, night, true);
             jpegReq = rb;
             device.createCaptureSession(Collections.singletonList(reader.getSurface()), new CameraCaptureSession.StateCallback() {
                 @Override
@@ -445,16 +451,45 @@ public class CameraService extends Service {
         }
     }
 
-    /** Something moved: is it a person (if the owner wants that)? If so: photo + alert message + light. */
+    /** Something moved: is it a person (if the owner wants that)? If so: photo + alert message + light.
+     *  In the dark the light goes on FIRST (so the photo is not black), the picture is brightened for the person check, and a miss is
+     *  tried again a moment later, because a person seen from behind or in shadow is easy to lose in one dark picture. */
     private void checkMotion() {
         if (stopped || paused) return;
+        boolean dark = night || motionDet.meanLuma() < 55;
+        RtcCamera rcam = rtcCam;
+        boolean lightPossible = motionTorchWanted && (rtcMode ? (rcam != null && !rcam.isFront()) : jpegFlash);
+        boolean lightJustOn = false;
+        if (dark && lightPossible && !motionTorchActive) {
+            motionTorchActive = true;                                    // light before the photo
+            lightJustOn = true;
+            lastMotionAt = SystemClock.elapsedRealtime();
+            JSONObject lc = lastCfg;
+            if (lc != null) applyCfg(lc);
+            sleepQuietly(700);                                           // exposure needs a moment to follow the light
+        }
         Bitmap bmp = null;
         int people = 0;                                                  // 0 = unknown (plain motion)
         if (motionPerson || motionPhoto) bmp = snapshot();
         if (motionPerson) {
             if (personDet == null) personDet = new PersonDetector(this);
-            int n = bmp != null ? personDet.count(bmp) : -1;
-            if (n == 0) return;                                          // a cat, a shadow, a curtain ...: no alarm
+            int n = bmp != null ? personDet.count(bmp, dark) : -1;
+            for (int retry = 0; dark && n == 0 && retry < 2 && !stopped; retry++) {
+                sleepQuietly(450);
+                Bitmap b2 = snapshot();
+                if (b2 == null) break;
+                int n2 = personDet.count(b2, true);
+                bmp = b2;
+                n = n2;
+            }
+            if (n == 0) {
+                if (dark && !lightPossible) {
+                    // too dark for the model to trust and no light to help: an unnoticed intruder is worse than a false alarm -> plain motion alarm
+                } else {
+                    if (lightJustOn) lastMotionAt = SystemClock.elapsedRealtime() - motionHold * 1000L + 3000;   // not a person: light off again in ~3 s
+                    return;                                              // a cat, a shadow, a curtain ...: no alarm
+                }
+            }
             if (n > 0) people = n;                                       // -1 (no model / no picture): plain motion alarm as before
         }
         final long now = SystemClock.elapsedRealtime();
@@ -464,8 +499,10 @@ public class CameraService extends Service {
             byte[] jpg = null;
             if (motionPhoto && bmp != null) {
                 try {
+                    Bitmap out = bmp;
+                    if (dark && !motionTorchActive) out = PersonDetector.brighten(bmp);   // no light: at least make the dark photo visible
                     java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(96 * 1024);
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, bo);
+                    out.compress(Bitmap.CompressFormat.JPEG, 85, bo);
                     jpg = bo.toByteArray();
                 } catch (Throwable ignored) {
                 }
@@ -477,6 +514,61 @@ public class CameraService extends Service {
             final JSONObject lc = lastCfg;
             if (lc != null) applyCfg(lc);
         }
+    }
+
+    /** Extra exposure + longer exposure time for dark scenes (and back to normal in the light). Shared by the JPEG and the WebRTC camera. */
+    static void lowLight(CaptureRequest.Builder rb, CameraCharacteristics cc, boolean on, boolean slowFps) {
+        try {
+            if (cc == null) return;
+            android.util.Range<Integer> r = cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            android.util.Rational st = cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            if (r != null && st != null && st.floatValue() > 0f) {
+                int idx = on ? Math.round(2.0f / st.floatValue()) : 0;   // about +2 EV in the dark
+                rb.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Math.max(r.getLower(), Math.min(r.getUpper(), idx)));
+            }
+            if (on && slowFps) {                                         // pictures only: a slower frame rate lets the sensor collect more light
+                android.util.Range<Integer>[] rs = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                android.util.Range<Integer> best = null;
+                if (rs != null) {
+                    for (android.util.Range<Integer> x : rs) {
+                        if (x.getUpper() >= 8 && x.getUpper() <= 15 && (best == null || x.getUpper() > best.getUpper()
+                                || (x.getUpper() == best.getUpper() && x.getLower() < best.getLower()))) best = x;
+                    }
+                }
+                if (best != null) rb.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best);
+            }
+            if (on) {
+                int[] nr = cc.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+                if (nr != null) {
+                    for (int m : nr) {
+                        if (m == CaptureRequest.NOISE_REDUCTION_MODE_FAST) { rb.set(CaptureRequest.NOISE_REDUCTION_MODE, m); break; }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** The scene got dark (or bright again): the running camera gets the new exposure settings. */
+    private void applyNight(final boolean on) {
+        night = on;
+        RtcCamera rc = rtcCam;
+        if (rtcMode) {
+            if (rc != null) rc.setNight(on);
+            return;
+        }
+        Handler hd = handler;
+        if (hd == null) return;
+        hd.post(() -> {
+            try {
+                CaptureRequest.Builder rb = jpegReq;
+                CameraCaptureSession se = session;
+                if (rb == null || se == null) return;
+                lowLight(rb, jpegCc, on, true);
+                se.setRepeatingRequest(rb.build(), null, handler);
+            } catch (Throwable ignored) {
+            }
+        });
     }
 
     /** One colour picture of the camera right now, upright. Null when none is available. */
@@ -494,6 +586,9 @@ public class CameraService extends Service {
                 jpg = rc.snapJpeg;
                 rot = rc.snapRot;
             } else {
+                long t0 = SystemClock.elapsedRealtime();
+                snapNow = true;                                  // a picture of this very moment, not the one from up to 2.5 s ago
+                while (latestAt < t0 && SystemClock.elapsedRealtime() < t0 + 1200) Thread.sleep(30);
                 synchronized (lock) { jpg = latest; }
                 rot = rotation;
             }
@@ -537,6 +632,9 @@ public class CameraService extends Service {
             } catch (InterruptedException e) {
                 return;
             }
+            int m = motionDet.meanLuma();                                   // hysteresis: dark below 45, light again above 70
+            if (!night && m < 45 && !motionTorchActive) applyNight(true);
+            else if (night && m > 70 && !motionTorchActive) applyNight(false);
             if (motionTorchActive && SystemClock.elapsedRealtime() - lastMotionAt > motionHold * 1000L) {
                 motionTorchActive = false;
                 JSONObject lc = lastCfg;
@@ -903,11 +1001,13 @@ public class CameraService extends Service {
             }
             long now = SystemClock.elapsedRealtime();
             long gap = viewers > 0 ? frameGap : 2500;      // up to ~25 pictures/s while someone watches, almost idle otherwise
-            if (now - lastSent < gap) return;
+            if (now - lastSent < gap && !snapNow) return;
+            snapNow = false;
             lastSent = now;
             byte[] jpg = toJpeg(im, quality);
             synchronized (lock) {
                 latest = jpg;
+                latestAt = now;
                 lock.notifyAll();
             }
         } catch (Throwable ignored) {

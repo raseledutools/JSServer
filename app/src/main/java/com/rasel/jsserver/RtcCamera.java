@@ -77,6 +77,7 @@ final class RtcCamera {
     private Thread poller;
     private volatile String quality = "mid";
     private volatile boolean torchOn = false;
+    private volatile boolean night = false;                  // dark scene: the camera requests extra exposure (see CameraService.lowLight)
     volatile boolean snapWanted = false;                   // CameraService asks for one colour picture (for the motion alert photo)
     volatile byte[] snapJpeg;
     volatile int snapRot;
@@ -334,11 +335,22 @@ final class RtcCamera {
             rb.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
             rb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
             rb.set(CaptureRequest.FLASH_MODE, on ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            CameraService.lowLight(rb, cc, night, false);
             cs.setRepeatingRequest(rb.build(), null, hd);
             return true;
         } catch (Throwable e) {
             return false;
         }
+    }
+
+    boolean isFront() { return front; }
+
+    /** Dark scene on / off: the running capture session gets the extra exposure (the light state stays as it is). */
+    void setNight(boolean on) {
+        night = on;
+        if (stopped) return;
+        final boolean t = torchOn;
+        new Thread(() -> { try { torchViaSession(t); } catch (Throwable ignored) { } }, "cc-night").start();
     }
 
     /** Second way: the system torch switch (works only when the phone lets the torch run next to an open camera). */

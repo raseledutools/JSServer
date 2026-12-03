@@ -20,6 +20,7 @@ final class MotionDetector {
     private int hits = 0;
     private volatile int cellDiff = 14, minCells = 14;          // sensitivity (see setSensitivity)
     private volatile boolean enabled = false;                 // off until the owner's settings arrive
+    private volatile int mean = 128;                          // brightness of the last grid 0..255: the camera service reads it to know it is dark
 
     MotionDetector(Listener l) { this.listener = l; }
 
@@ -29,6 +30,9 @@ final class MotionDetector {
         else if ("low".equals(s)) { cellDiff = 22; minCells = 40; }
         else { cellDiff = 14; minCells = 14; }
     }
+
+    /** Brightness (0..255) of the last picture that was looked at. */
+    int meanLuma() { return mean; }
 
     void setEnabled(boolean on) {
         if (enabled && !on) reset();
@@ -87,6 +91,7 @@ final class MotionDetector {
                 return;
             }
             int mean = (int) (total / CELLS);
+            this.mean = mean;
             if (!havePrev) {
                 System.arraycopy(cur, 0, prev, 0, CELLS);
                 prevMean = mean;
@@ -94,7 +99,8 @@ final class MotionDetector {
                 return;
             }
             int shift = mean - prevMean;                                  // whole-picture brightness change: not movement
-            int changed = 0, dl = cellDiff;
+            // in the dark the picture is weak (small differences): look for smaller changes, the 8x8 averaging keeps the noise down
+            int changed = 0, dl = mean < 60 ? Math.max(4, cellDiff * Math.max(35, mean + 10) / 100) : cellDiff;
             for (int i = 0; i < CELLS; i++) {
                 int d = cur[i] - prev[i] - shift;
                 if (d < 0) d = -d;
