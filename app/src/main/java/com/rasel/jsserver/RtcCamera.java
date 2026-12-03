@@ -343,8 +343,6 @@ final class RtcCamera {
         }
     }
 
-    boolean isFront() { return front; }
-
     /** Dark scene on / off: the running capture session gets the extra exposure (the light state stays as it is). */
     void setNight(boolean on) {
         night = on;
