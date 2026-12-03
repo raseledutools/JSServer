@@ -35,6 +35,9 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.json.JSONObject;
 
 /**
  * CC camera: this phone (the server phone) films and posts JPEG frames to its own chat server
@@ -68,6 +71,17 @@ public class CameraService extends Service {
     private boolean front = false;
     private boolean rtcMode = false;                 // true: smooth WebRTC video instead of JPEG pictures
     private volatile RtcCamera rtcCam;
+
+    // --- owner controls (from the server's settings, see cfgLoop) ---
+    private int gen = 0;                                  // JPEG pipeline generation: a restart makes the old threads / callbacks quit
+    private volatile boolean torch = false;               // JPEG mode: light wanted
+    private volatile boolean jpegFlash = false;           // the open camera has a light
+    private volatile String qPreset = "mid";              // JPEG picture size: low 320x240, mid 640x480, high 1280x720
+    private CaptureRequest.Builder jpegReq;
+    private Thread cfgThread;
+    private volatile JSONObject lastCfg;
+    private String reqSide = "", reqQ = "mid", reqMode = "";
+    private final AtomicBoolean switching = new AtomicBoolean(false);
 
     /** True if a Telephone chat server answers on this port. Network call: never on the main thread. */
     private static boolean pingTel(int port) {
@@ -175,7 +189,6 @@ public class CameraService extends Service {
         return any;
     }
 
-    @SuppressWarnings("MissingPermission")
     private void openCamera() {
         try {
             port = chatPort(this);
@@ -183,86 +196,124 @@ public class CameraService extends Service {
                 stopSelf();
                 return;
             }
+            cfgThread = new Thread(this::cfgLoop, "cc-cfg");
+            cfgThread.start();
             if (rtcMode) {                              // WebRTC does its own camera handling (RtcCamera)
-                RtcCamera rc = new RtcCamera(this, port, front);
-                if (!rc.start()) {
-                    stopSelf();
-                    return;
-                }
-                rtcCam = rc;
-                if (stopped) {                          // the service was stopped while the camera was opening
-                    rtcCam = null;
-                    rc.stop();
-                }
-                return;
+                if (!startRtc()) stopSelf();
+            } else {
+                startJpeg();
             }
-            CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
-            String id = pickCamera(cm);
-            if (id == null) {
-                stopSelf();
-                return;
-            }
-            CameraCharacteristics cc = cm.getCameraCharacteristics(id);
-            Integer so = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
-            rotation = so == null ? 90 : so;
-            Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
-            front = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
-            StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            Size size = new Size(640, 480);
-            if (map != null) {
-                Size[] sizes = map.getOutputSizes(ImageFormat.YUV_420_888);
-                long best = 0;
-                if (sizes != null) {
-                    for (Size s : sizes) {                    // biggest picture up to 640x480: smooth even on mobile data
-                        long a = (long) s.getWidth() * s.getHeight();
-                        if (a <= 640L * 480L && a > best) { best = a; size = s; }
-                    }
-                }
-            }
-            sender = new Thread(this::sendLoop, "cc-send");
-            sender.start();
-            viewerThread = new Thread(this::viewerLoop, "cc-viewers");
-            viewerThread.start();
-            reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
-            reader.setOnImageAvailableListener(this::onFrame, handler);
-            cm.openCamera(id, new CameraDevice.StateCallback() {
-                @Override
-                public void onOpened(CameraDevice d) {
-                    if (stopped) { d.close(); return; }
-                    device = d;
-                    startSession();
-                }
-
-                @Override
-                public void onDisconnected(CameraDevice d) {
-                    d.close();
-                    stopSelf();
-                }
-
-                @Override
-                public void onError(CameraDevice d, int e) {
-                    d.close();
-                    stopSelf();
-                }
-            }, handler);
         } catch (Throwable e) {
             stopSelf();
         }
     }
 
+    private boolean startRtc() {
+        RtcCamera rc = new RtcCamera(this, port, front);
+        if (!rc.start()) return false;
+        rtcCam = rc;
+        if (stopped) {                              // the service was stopped while the camera was opening
+            rtcCam = null;
+            rc.stop();
+            return true;
+        }
+        JSONObject lc = lastCfg;
+        if (lc != null) rc.applyCfg(lc);            // settings that arrived while the camera was starting
+        return true;
+    }
+
+    /** Opens the camera for JPEG pictures (own Camera2 pipeline, so light / side / size are fully under control). */
+    @SuppressWarnings("MissingPermission")
+    private void startJpeg() throws Exception {
+        final int g = ++gen;
+        latest = null;
+        CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+        String id = pickCamera(cm);
+        if (id == null) {
+            stopSelf();
+            return;
+        }
+        CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+        Integer so = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
+        rotation = so == null ? 90 : so;
+        Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+        front = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
+        Boolean fl = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+        jpegFlash = Boolean.TRUE.equals(fl) && !front;
+        long maxArea = "low".equals(qPreset) ? 320L * 240L : "high".equals(qPreset) ? 1280L * 720L : 640L * 480L;
+        StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        Size size = new Size(640, 480);
+        if (map != null) {
+            Size[] sizes = map.getOutputSizes(ImageFormat.YUV_420_888);
+            long best = 0;
+            if (sizes != null) {
+                for (Size sz : sizes) {                    // biggest picture up to the chosen size: smooth even on mobile data
+                    long a = (long) sz.getWidth() * sz.getHeight();
+                    if (a <= maxArea && a > best) { best = a; size = sz; }
+                }
+            }
+        }
+        sender = new Thread(() -> sendLoop(g), "cc-send");
+        sender.start();
+        viewerThread = new Thread(() -> viewerLoop(g), "cc-viewers");
+        viewerThread.start();
+        reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
+        reader.setOnImageAvailableListener(this::onFrame, handler);
+        cm.openCamera(id, new CameraDevice.StateCallback() {
+            @Override
+            public void onOpened(CameraDevice d) {
+                if (stopped || gen != g) { d.close(); return; }
+                device = d;
+                startSession(g);
+            }
+
+            @Override
+            public void onDisconnected(CameraDevice d) {
+                d.close();
+                if (!stopped && gen == g) stopSelf();
+            }
+
+            @Override
+            public void onError(CameraDevice d, int e) {
+                d.close();
+                if (!stopped && gen == g) stopSelf();
+            }
+        }, handler);
+    }
+
+    /** Closes the JPEG camera and its threads (the service itself and the notification stay). */
+    private void stopJpeg() {
+        gen++;
+        synchronized (lock) {
+            latest = null;
+            lock.notifyAll();
+        }
+        try { if (viewerThread != null) viewerThread.interrupt(); } catch (Throwable ignored) { }
+        try { if (session != null) session.close(); } catch (Throwable ignored) { }
+        try { if (device != null) device.close(); } catch (Throwable ignored) { }
+        try { if (reader != null) reader.close(); } catch (Throwable ignored) { }
+        session = null;
+        device = null;
+        reader = null;
+        jpegReq = null;
+    }
+
     @SuppressWarnings("deprecation")
-    private void startSession() {
+    private void startSession(final int g) {
         try {
             final CaptureRequest.Builder rb = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             rb.addTarget(reader.getSurface());
             rb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+            rb.set(CaptureRequest.FLASH_MODE, torch && jpegFlash ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            jpegReq = rb;
             device.createCaptureSession(Collections.singletonList(reader.getSurface()), new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession s) {
-                    if (stopped) { s.close(); return; }
+                    if (stopped || gen != g) { s.close(); return; }
                     session = s;
                     try {
                         s.setRepeatingRequest(rb.build(), null, handler);
+                        if (torch) postState(port, jpegFlash, jpegFlash);
                     } catch (Throwable e) {
                         stopSelf();
                     }
@@ -270,11 +321,209 @@ public class CameraService extends Service {
 
                 @Override
                 public void onConfigureFailed(CameraCaptureSession s) {
-                    stopSelf();
+                    if (!stopped && gen == g) stopSelf();
                 }
             }, handler);
         } catch (Throwable e) {
-            stopSelf();
+            if (!stopped && gen == g) stopSelf();
+        }
+    }
+
+    // ---------------------------------------------------------------- owner controls
+
+    /** Tells the chat server what this phone really did (light on? possible?). The viewer shows it. Never on the main thread. */
+    static void postState(final int port, final boolean torchOn, final boolean torchOk) {
+        if (port <= 0) return;
+        new Thread(() -> {
+            HttpURLConnection c = null;
+            try {
+                byte[] body = ("{\"torch\":" + torchOn + ",\"torchOk\":" + torchOk + "}").getBytes("UTF-8");
+                c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/state").openConnection();
+                c.setConnectTimeout(1500);
+                c.setReadTimeout(1500);
+                c.setDoOutput(true);
+                c.setRequestMethod("POST");
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setFixedLengthStreamingMode(body.length);
+                c.getOutputStream().write(body);
+                c.getResponseCode();
+            } catch (Throwable ignored) {
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }, "cc-state").start();
+    }
+
+    /** Long poll of the owner's settings (the server answers at once on a change, else after ~20 s). Runs in both modes. */
+    private void cfgLoop() {
+        long rev = 0;
+        while (!stopped) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/cfg?rev=" + rev).openConnection();
+                c.setConnectTimeout(2500);
+                c.setReadTimeout(30000);
+                if (c.getResponseCode() == 200) {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    try (InputStream in = c.getInputStream()) {
+                        byte[] buf = new byte[2048];
+                        int n;
+                        while ((n = in.read(buf)) > 0 && bo.size() < 65536) bo.write(buf, 0, n);
+                    }
+                    JSONObject j = new JSONObject(bo.toString("UTF-8"));
+                    rev = j.optLong("rev", rev);
+                    lastCfg = j;
+                    applyCfg(j);
+                } else {
+                    Thread.sleep(2000);
+                }
+            } catch (InterruptedException ie) {
+                return;
+            } catch (Throwable e) {
+                if (!stopped) {
+                    try { Thread.sleep(2000); } catch (InterruptedException ie) { return; }
+                }
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+    }
+
+    private void applyCfg(JSONObject j) {
+        if (stopped) return;
+        RtcCamera rc = rtcCam;
+        if (rc != null) rc.applyCfg(j);                          // WebRTC: recording, schedule, side, size, light ...
+        String mode = j.optString("mode", "");
+        if (!mode.equals(reqMode) && ("rtc".equals(mode) || "jpeg".equals(mode))) {
+            final boolean toRtc = "rtc".equals(mode);
+            if (toRtc == rtcMode) {
+                reqMode = mode;
+            } else if (runExclusive(() -> switchMode(toRtc))) {
+                reqMode = mode;
+                return;
+            } else {
+                return;                                          // busy: asked again when the running change is over
+            }
+        }
+        if (!rtcMode) applyJpegCfg(j);
+    }
+
+    private void applyJpegCfg(JSONObject j) {
+        String q = j.optString("quality", "mid");
+        String side = j.optString("side", "");
+        boolean t = j.optBoolean("torch", false);
+        boolean newQ = !q.equals(reqQ);
+        boolean newSide = !side.equals(reqSide);
+        final boolean wantFront = "front".equals(side);
+        boolean sideChange = newSide && side.length() > 0 && wantFront != front;
+        if (newQ || sideChange) {
+            final String fq = q;
+            final boolean ff = sideChange ? wantFront : front;
+            if (runExclusive(() -> {
+                stopJpeg();
+                qPreset = fq;
+                front = ff;
+                torch = j.optBoolean("torch", false) && !ff;
+                sleepQuietly(500);                                // let the camera hardware settle
+                if (!stopped) startJpeg();
+            })) {
+                reqQ = q;
+                reqSide = side;
+            }
+            return;
+        }
+        reqSide = side;
+        if (t != torch) jpegTorch(t);
+    }
+
+    /** JPEG mode: light on / off on the running camera (a new repeating request, no restart). */
+    private void jpegTorch(final boolean on) {
+        torch = on;
+        Handler hd = handler;
+        if (hd == null) return;
+        hd.post(() -> {
+            boolean ok = false;
+            try {
+                CaptureRequest.Builder rb = jpegReq;
+                CameraCaptureSession s = session;
+                if (rb != null && s != null && jpegFlash) {
+                    rb.set(CaptureRequest.FLASH_MODE, on ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+                    s.setRepeatingRequest(rb.build(), null, handler);
+                    ok = true;
+                }
+            } catch (Throwable ignored) {
+            }
+            postState(port, on && ok, ok || !on);
+        });
+    }
+
+    private static void sleepQuietly(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
+    }
+
+    /** One change at a time, on its own thread (closing a camera can take a moment). false = busy right now. */
+    private interface Job {
+        void run() throws Exception;
+    }
+
+    private boolean runExclusive(final Job r) {
+        if (!switching.compareAndSet(false, true)) return false;
+        new Thread(() -> {
+            try {
+                r.run();
+            } catch (Throwable e) {
+                if (!stopped) stopSelf();
+            } finally {
+                switching.set(false);
+                JSONObject lc = lastCfg;
+                if (lc != null && !stopped) applyCfg(lc);       // a change that came while this one ran
+            }
+        }, "cc-mode").start();
+        return true;
+    }
+
+    /** The owner picked the other way of sharing: WebRTC video <-> JPEG pictures. Same service, same notification. */
+    private void switchMode(boolean toRtc) throws Exception {
+        if (stopped || toRtc == rtcMode) return;
+        boolean f = front;
+        if (rtcMode) {
+            RtcCamera rc = rtcCam;
+            rtcCam = null;
+            if (rc != null) {
+                f = rc.isFront();
+                rc.stop();
+            }
+        } else {
+            stopJpeg();
+        }
+        front = f;
+        rtcMode = toRtc;
+        torch = false;
+        postOff(port);                                           // the server forgets the old stream at once (watchers reconnect)
+        sleepQuietly(700);                                       // let the camera hardware settle
+        if (stopped) return;
+        if (toRtc) {
+            if (!startRtc()) stopSelf();
+        } else {
+            startJpeg();
+        }
+    }
+
+    /** Tells the chat server the camera is off / changed (blocks a moment: call it from a background thread). */
+    private static void postOff(int p) {
+        if (p <= 0) return;
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/off").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(1500);
+            c.setDoOutput(true);
+            c.setRequestMethod("POST");
+            c.setFixedLengthStreamingMode(0);
+            c.getResponseCode();
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.disconnect();
         }
     }
 
@@ -353,8 +602,8 @@ public class CameraService extends Service {
     }
 
     /** One streaming upload to the local chat server; frames are [u32 length][u16 rotation][u8 side][jpeg]. Reconnects by itself. */
-    private void sendLoop() {
-        while (!stopped) {
+    private void sendLoop(final int g) {
+        while (!stopped && gen == g) {
             HttpURLConnection c = null;
             OutputStream o = null;
             try {
@@ -366,11 +615,11 @@ public class CameraService extends Service {
                 c.setChunkedStreamingMode(0);
                 o = c.getOutputStream();
                 byte[] last = null;
-                while (!stopped) {
+                while (!stopped && gen == g) {
                     byte[] jpg;
                     synchronized (lock) {
-                        while (!stopped && latest == last) lock.wait(2000);
-                        if (stopped) break;
+                        while (!stopped && gen == g && latest == last) lock.wait(2000);
+                        if (stopped || gen != g) break;
                         jpg = latest;
                     }
                     last = jpg;
@@ -381,7 +630,7 @@ public class CameraService extends Service {
                     o.flush();
                 }
             } catch (Throwable e) {
-                if (!stopped) {
+                if (!stopped && gen == g) {
                     try { Thread.sleep(700); } catch (InterruptedException ie) { return; }
                 }
             } finally {
@@ -403,8 +652,8 @@ public class CameraService extends Service {
     }
 
     /** Asks the server now and then how many phones are watching (nobody watching = almost no pictures). */
-    private void viewerLoop() {
-        while (!stopped) {
+    private void viewerLoop(final int g) {
+        while (!stopped && gen == g) {
             try {
                 Thread.sleep(2000);
             } catch (InterruptedException e) {
@@ -450,7 +699,9 @@ public class CameraService extends Service {
         synchronized (lock) {
             lock.notifyAll();
         }
+        gen++;
         try { if (viewerThread != null) viewerThread.interrupt(); } catch (Throwable ignored) { }
+        try { if (cfgThread != null) cfgThread.interrupt(); } catch (Throwable ignored) { }
         final RtcCamera rc = rtcCam;
         rtcCam = null;
         if (rc != null) new Thread(rc::stop, "cc-rtc-stop").start();       // closing the camera can take a moment

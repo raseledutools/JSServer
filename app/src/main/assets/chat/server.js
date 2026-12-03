@@ -456,7 +456,8 @@ function initTel() {
   hasFile: (stored) => fs.existsSync(path.join(UPLOAD_DIR, stored)),
   drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive,
     session: driveSession, finalize: driveFinalize } : null,
-  ice: () => ICE
+  ice: () => ICE,
+  streamDrive: DRIVE ? (req, res, id, headers) => streamFromDrive(req, res, id, headers) : null
   });
 }
 

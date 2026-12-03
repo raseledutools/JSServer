@@ -1,9 +1,15 @@
 package com.rasel.jsserver;
 
 import android.content.Context;
+import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
 import android.media.AudioManager;
+import android.os.Handler;
+import android.util.Range;
+import android.view.Surface;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -57,6 +63,7 @@ final class RtcCamera {
     private final boolean wantFront;
     private volatile boolean stopped = false;
     private volatile boolean front = false;
+    boolean isFront() { return front; }
 
     private EglBase egl;
     private PeerConnectionFactory factory;
@@ -66,7 +73,7 @@ final class RtcCamera {
     private VideoTrack track;
     private CctvRecorder recorder;
     private JavaAudioDeviceModule adm;                     // plays the intercom voice (remote audio); the mic is never opened
-    private Thread poller, cfgThread;
+    private Thread poller;
     private volatile String quality = "mid";
     private volatile boolean torchOn = false;
     private final Set<String> audioPeers = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
@@ -136,8 +143,6 @@ final class RtcCamera {
 
             poller = new Thread(this::pollLoop, "cc-rtc-poll");
             poller.start();
-            cfgThread = new Thread(this::cfgLoop, "cc-rtc-cfg");
-            cfgThread.start();
             return true;
         } catch (Throwable e) {
             stop();
@@ -150,7 +155,6 @@ final class RtcCamera {
         if (stopped && factory == null) return;
         stopped = true;
         try { if (poller != null) poller.interrupt(); } catch (Throwable ignored) { }
-        try { if (cfgThread != null) cfgThread.interrupt(); } catch (Throwable ignored) { }
         if (torchOn) setTorch(false);
         routeSpeaker(false);
         try { if (track != null && recorder != null) track.removeSink(recorder); } catch (Throwable ignored) { }
@@ -180,38 +184,13 @@ final class RtcCamera {
     }
 
     // ---------------------------------------------------------------- settings from the server (owner controls)
+    // CameraService polls the settings and hands them over here (also the ones that arrived before the camera was ready).
 
-    /** Long poll: the server answers at once when the settings changed, otherwise after ~20 s. */
-    private void cfgLoop() {
-        long rev = 0;
-        while (!stopped) {
-            HttpURLConnection c = null;
-            try {
-                c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/cfg?rev=" + rev).openConnection();
-                c.setConnectTimeout(2500);
-                c.setReadTimeout(30000);
-                if (c.getResponseCode() == 200) {
-                    JSONObject j = new JSONObject(readAll(c.getInputStream()));
-                    rev = j.optLong("rev", rev);
-                    applyCfg(j);
-                } else {
-                    Thread.sleep(2000);
-                }
-            } catch (InterruptedException ie) {
-                return;
-            } catch (Throwable e) {
-                if (!stopped) {
-                    try { Thread.sleep(2000); } catch (InterruptedException ie) { return; }
-                }
-            } finally {
-                if (c != null) c.disconnect();
-            }
-        }
-    }
-
-    private void applyCfg(JSONObject j) {
+    void applyCfg(JSONObject j) {
+        if (stopped) return;
         CctvRecorder r = recorder;
         if (r != null) r.setCfg(j);                                  // recording on/off, schedule, upload conditions
+        boolean restarted = false;                                    // the camera session restarts: the light goes out
         String q = j.optString("quality", "mid");
         if (!q.equals(quality)) {
             quality = q;
@@ -221,6 +200,7 @@ final class RtcCamera {
                     if ("low".equals(q)) cap.changeCaptureFormat(640, 360, 15);
                     else if ("high".equals(q)) cap.changeCaptureFormat(1920, 1080, 30);
                     else cap.changeCaptureFormat(1280, 720, 30);
+                    restarted = true;
                 }
             } catch (Throwable ignored) {
             }
@@ -230,23 +210,85 @@ final class RtcCamera {
             try {
                 CameraVideoCapturer cap = capturer;
                 if (cap != null) {
-                    if (torchOn) setTorch(false);
                     cap.switchCamera(new CameraVideoCapturer.CameraSwitchHandler() {
                         @Override public void onCameraSwitchDone(boolean isFront) { front = isFront; }
                         @Override public void onCameraSwitchError(String e) { }
                     });
+                    restarted = true;
                 }
             } catch (Throwable ignored) {
             }
         }
         boolean torch = j.optBoolean("torch", false);
-        if (torch != torchOn) setTorch(torch);
+        if (torch != torchOn || (torch && restarted)) applyTorch(torch, restarted ? 2200 : 0);
     }
 
-    /** Best effort: many phones do not allow the torch while the camera is open, then nothing happens. */
-    private void setTorch(boolean on) {
+    private void applyTorch(final boolean on, final long delayMs) {
+        new Thread(() -> {
+            try { if (delayMs > 0) Thread.sleep(delayMs); } catch (InterruptedException e) { return; }
+            if (stopped) return;
+            boolean ok = setTorch(on);
+            CameraService.postState(port, torchOn, ok || !on);       // the viewer shows whether the light really came on
+        }, "cc-torch").start();
+    }
+
+    private static Object fld(Object o, String name) throws Exception {
+        Class<?> c = o.getClass();
+        while (c != null) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(o);
+            } catch (NoSuchFieldException e) {
+                c = c.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    /**
+     * The light while WebRTC owns the camera: the running capture session gets a new repeating request with the torch flag.
+     * (CameraManager.setTorchMode does not work on most phones while the camera is open.) Looks into WebRTC's Camera2 session
+     * by name; if that ever changes it just returns false and the other way is tried.
+     */
+    private boolean torchViaSession(boolean on) {
         try {
-            if (front) return;
+            CameraVideoCapturer cap = capturer;
+            if (cap == null) return false;
+            Object sess = fld(cap, "currentSession");
+            if (sess == null) return false;
+            CameraDevice dev = (CameraDevice) fld(sess, "cameraDevice");
+            CameraCaptureSession cs = (CameraCaptureSession) fld(sess, "captureSession");
+            Surface surf = (Surface) fld(sess, "surface");
+            Handler hd = (Handler) fld(sess, "cameraThreadHandler");
+            CameraCharacteristics cc = (CameraCharacteristics) fld(sess, "cameraCharacteristics");
+            if (dev == null || cs == null || surf == null) return false;
+            CaptureRequest.Builder rb = dev.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+            rb.addTarget(surf);
+            int fps = "low".equals(quality) ? 15 : 30;
+            Range<Integer>[] rs = cc == null ? null : cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            if (rs != null && rs.length > 0) {
+                Range<Integer> best = rs[0];
+                int bestScore = Integer.MAX_VALUE;
+                for (Range<Integer> r : rs) {
+                    int sc = Math.abs(r.getUpper() - fps) * 100 + Math.abs(r.getLower() - fps);
+                    if (sc < bestScore) { bestScore = sc; best = r; }
+                }
+                rb.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best);
+            }
+            rb.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+            rb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+            rb.set(CaptureRequest.FLASH_MODE, on ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            cs.setRepeatingRequest(rb.build(), null, hd);
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** Second way: the system torch switch (works only when the phone lets the torch run next to an open camera). */
+    private boolean torchViaManager(boolean on) {
+        try {
             CameraManager cm = (CameraManager) app.getSystemService(Context.CAMERA_SERVICE);
             for (String id : cm.getCameraIdList()) {
                 CameraCharacteristics cc = cm.getCameraCharacteristics(id);
@@ -254,12 +296,26 @@ final class RtcCamera {
                 Boolean flash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
                 if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK && Boolean.TRUE.equals(flash)) {
                     cm.setTorchMode(id, on);
-                    torchOn = on;
-                    return;
+                    return true;
                 }
             }
         } catch (Throwable ignored) {
         }
+        return false;
+    }
+
+    /** true = the light now is as asked. The front camera has no light. */
+    private boolean setTorch(boolean on) {
+        if (front) {
+            torchOn = false;
+            return !on;
+        }
+        if (torchViaSession(on) || torchViaManager(on)) {
+            torchOn = on;
+            return true;
+        }
+        if (!on) torchOn = false;
+        return !on;
     }
 
     /** Intercom voice should come out of the loudspeaker, not the earpiece. */
@@ -480,10 +536,10 @@ final class RtcCamera {
                         conn.setLocalDescription(new Sdp() {
                             @Override
                             public void onSetSuccess() {
-                                // normally gathering finishes in well under a second; do not wait forever
+                                // gathering (with the TURN relay) finishes in a second or two; do not wait forever
                                 try {
                                     io.execute(() -> {
-                                        try { Thread.sleep(3500); } catch (InterruptedException ie) { return; }
+                                        try { Thread.sleep(6000); } catch (InterruptedException ie) { return; }
                                         sendAnswer.run();
                                     });
                                 } catch (Throwable ignored) {

@@ -244,7 +244,7 @@ module.exports = function createTelephone(opt) {
     });
     const sig = (signals.get(me) || []).filter((s) => s.seq > sigAfter && now - s.ts < 60000 && (!s.toDev || s.toDev === dev));
     return { epoch: db.epoch, rev: db.rev, full, now, msgs, users, groups, stories, typing: ty,
-      signals: sig, ice: opt.ice(), maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive };
+      signals: sig, ice: iceList(), maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive };
   }
 
   // ---- HTTP -----------------------------------------------------------------
@@ -667,7 +667,7 @@ module.exports = function createTelephone(opt) {
   function camInfo(res, me, req) {
     const kind = rtcOn() ? 'rtc' : camOn() ? 'jpeg' : '';
     const o = { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side, owner: isOwner(me, req), hint: ownerHint() };
-    if (o.owner) o.cfg = camCfg;
+    if (o.owner) { o.cfg = camCfg; o.state = camState; }
     json(res, 200, o);
   }
   function rtcOffer(res, me, d, req) {
@@ -691,7 +691,7 @@ module.exports = function createTelephone(opt) {
     const send = () => {
       const p = rtc.q.shift();
       if (!p) { res.writeHead(204, { 'Cache-Control': 'no-store' }); return res.end(); }
-      json(res, 200, { id: p.id, sdp: p.sdp, ice: opt.ice() });
+      json(res, 200, { id: p.id, sdp: p.sdp, ice: iceList() });
     };
     if (rtc.q.length) return send();
     const w = () => { if (!rtc.waiters.delete(w)) return; clearTimeout(w.timer); rtc.at = Date.now(); send(); };
@@ -713,9 +713,19 @@ module.exports = function createTelephone(opt) {
   // ---- CC camera settings. The owner (first registered user) changes them from the viewer; the app on this phone follows them
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom'];
-  const camCfg = { rev: Date.now(), side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
-    upWifi: true, upCharging: false, intercom: true };
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnUrls', 'turnUser', 'turnPass'];
+  const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
+    upWifi: true, upCharging: false, intercom: true, turnUrls: '', turnUser: '', turnPass: '' };
+  const camState = { torch: false, torchOk: true };            // what the camera phone really did (reported by the app)
+  // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
+  // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
+  const DEFAULT_TURN = { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp',
+    'turns:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject' };
+  function iceList() {
+    const urls = String(camCfg.turnUrls || '').split(/[\s,]+/).filter((u) => /^(turns?|stun):/i.test(u));
+    const turn = urls.length ? { urls, username: camCfg.turnUser || undefined, credential: camCfg.turnPass || undefined } : DEFAULT_TURN;
+    return opt.ice().concat([turn]);
+  }
   try {
     const sv = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'));
     CFG_SAVED.forEach((k) => { if (has(sv, k) && typeof sv[k] === typeof camCfg[k]) camCfg[k] = sv[k]; });
@@ -745,6 +755,8 @@ module.exports = function createTelephone(opt) {
     ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom'].forEach(flag);
     ['from', 'to'].forEach((k) => { if (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(d[k]))) camCfg[k] = String(d[k]); });
     if (['low', 'mid', 'high'].indexOf(d.quality) >= 0) camCfg.quality = d.quality;
+    if (d.mode === 'rtc' || d.mode === 'jpeg') camCfg.mode = d.mode;
+    ['turnUrls', 'turnUser', 'turnPass'].forEach((k) => { if (typeof d[k] === 'string') camCfg[k] = d[k].trim().slice(0, k === 'turnUrls' ? 400 : 120); });
     if (d.side === 'front' || d.side === 'back') camCfg.side = d.side;
     cfgChanged();
     json(res, 200, { ok: true, cfg: camCfg });
@@ -762,6 +774,24 @@ module.exports = function createTelephone(opt) {
     if (!db.groups[CCTV]) { db.groups[CCTV] = { id: CCTV, name: 'CCTV', members: [real[0]], admin: real[0], createdAt: Date.now() }; ch = true; }
     if (ch) changed();
     return true;
+  }
+  function camStateSet(req, res) {
+    if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
+    readJson(req, res, (d) => {
+      if (typeof d.torch === 'boolean') camState.torch = d.torch;
+      if (typeof d.torchOk === 'boolean') camState.torchOk = d.torchOk;
+      json(res, 200, { ok: true });
+    });
+  }
+  // A video that lives on Drive, read through this phone (the browser cannot read Drive links itself: no CORS). Only files of
+  // messages the caller may see; byte ranges work, so the viewer can download it in parallel pieces and then play it.
+  function dlf(req, res, me, id) {
+    if (!opt.streamDrive) { res.writeHead(404); return res.end(); }
+    const x = withFile().find((y) => y.file.driveId === id && (!y.to || canSee(y, me)));
+    if (!x) { res.writeHead(404); return res.end(); }
+    const headers = { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'private, max-age=3600', 'Accept-Ranges': 'bytes',
+      'X-Content-Type-Options': 'nosniff' };
+    opt.streamDrive(req, res, id, headers).catch(() => { if (!res.headersSent) { res.writeHead(502); res.end(); } });
   }
   function camRec(req, res, u) {
     if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
@@ -819,7 +849,8 @@ module.exports = function createTelephone(opt) {
   function camOff(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
     cam.jpg = null; cam.at = 0; camWake(); camEndStreams(); rtcReset();
-    if (camCfg.side || camCfg.torch) { camCfg.side = ''; camCfg.torch = false; cfgChanged(); }
+    camState.torch = false; camState.torchOk = true;
+    if (camCfg.side || camCfg.torch || camCfg.mode) { camCfg.side = ''; camCfg.torch = false; camCfg.mode = ''; cfgChanged(); }
     json(res, 200, { ok: true });
   }
   function camStream(req, res, me) {
@@ -864,12 +895,14 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/rec') { camRec(req, res, u); return true; }
     if (req.method === 'GET' && op === 'cam/cfg') { cfgGet(req, res, u); return true; }
+    if (req.method === 'POST' && op === 'cam/state') { camStateSet(req, res); return true; }
     if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
     if (req.method === 'GET' && op === 'cam/rtc/next') { rtcNext(req, res, u); return true; }
     if (req.method === 'POST' && op === 'cam/rtc/answer') { rtcAnswer(req, res); return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
     if (req.method === 'GET' && op === 'cam/info') { camInfo(res, me, req); return true; }
+    if ((req.method === 'GET' || req.method === 'HEAD') && op.startsWith('dlf/')) { dlf(req, res, me, decodeURIComponent(op.slice(4))); return true; }
     if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/rtc') { readJson(req, res, (d) => rtcOffer(res, me, d, req)); return true; }
     if (req.method === 'GET' && op === 'cam/frame') { camFrame(req, res, me, u); return true; }
