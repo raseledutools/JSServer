@@ -92,6 +92,7 @@ public class NodeService extends Service {
             }
         }, "node-main", 4 * 1024 * 1024);
         t.start();
+        CamWake.start(this, port);              // lets the controller switch the CC camera on
 
         if (tunnel) {
             final File urlFile = urlFileOf(name);

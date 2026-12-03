@@ -178,6 +178,20 @@ public class ChatActivity extends Activity {
         @JavascriptInterface
         public void camStop() { runOnUiThread(() -> stopService(new Intent(ChatActivity.this, CameraService.class))); }
 
+        /** CCTV alert siren on this phone: on / off. */
+        @JavascriptInterface
+        public boolean sirenOn() { return Siren.enabled(ChatActivity.this); }
+
+        @JavascriptInterface
+        public void setSiren(boolean on) { Siren.setEnabled(ChatActivity.this, on); }
+
+        /** True when this (camera) phone has what is needed to switch the camera on from the controller. */
+        @JavascriptInterface
+        public boolean remoteCamReady() { return CamStartActivity.ready(ChatActivity.this); }
+
+        @JavascriptInterface
+        public void remoteCamSetup() { runOnUiThread(() -> startActivity(new Intent(ChatActivity.this, CamStartActivity.class).putExtra("setup", true))); }
+
         @JavascriptInterface
         public void openServer() {
             runOnUiThread(ChatActivity.this::askServerPassword);

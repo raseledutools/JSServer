@@ -29,6 +29,7 @@ public class AlertActivity extends Activity {
     private TextView txt;
     private Button stop;
     private String chat = "";
+    private final Runnable hideStop = () -> { if (!Siren.isOn()) stop.setVisibility(View.GONE); };
 
     @Override
     protected void onCreate(Bundle b) {
@@ -102,6 +103,8 @@ public class AlertActivity extends Activity {
         chat = i.getStringExtra("chat") == null ? "" : i.getStringExtra("chat");
         txt.setText(i.getStringExtra("text") == null ? "" : i.getStringExtra("text"));
         stop.setVisibility(Siren.isOn() ? View.VISIBLE : View.GONE);
+        stop.removeCallbacks(hideStop);
+        stop.postDelayed(hideStop, 5500);              // the siren ends by itself after 5 s
         pic.setImageBitmap(null);
         String path = i.getStringExtra("img");
         if (path != null) {

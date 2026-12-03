@@ -908,9 +908,27 @@ module.exports = function createTelephone(opt) {
       setImmediate(pump);                                                          // the normal Drive queue moves it off the phone
     });
   }
+  // The controller asks for the camera: the app on this phone polls /tel/cam/wake (127.0.0.1 only) and starts it.
+  const camReq = { at: 0, front: false, rtc: true, polled: 0 };
+  function camStartAsk(res, me, d, req) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    camReq.at = Date.now(); camReq.front = !!d.front; camReq.rtc = d.rtc !== false;
+    camState.startErr = '';
+    if (camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }
+    json(res, 200, { ok: true, app: Date.now() - camReq.polled < 15000 });
+  }
+  function camWakePoll(req, res) {
+    if (!isLocal(req)) return fail(res, 403, 'local only');
+    camReq.polled = Date.now();
+    const go = camReq.at > 0 && Date.now() - camReq.at < 30000;
+    camReq.at = 0;
+    json(res, 200, go ? { start: true, front: camReq.front, rtc: camReq.rtc } : { start: false });
+  }
   function camStateSet(req, res) {
     if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
     readJson(req, res, (d) => {
+      if (typeof d.startErr === 'string') camState.startErr = d.startErr.slice(0, 20);
+      if (d.reset === true) camState.startErr = '';
       if (typeof d.torch === 'boolean') camState.torch = d.torch;
       if (typeof d.torchOk === 'boolean') camState.torchOk = d.torchOk;
       if (d.reset === true && camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }       // a fresh camera start is never 'paused'
@@ -1042,6 +1060,7 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'cam/rec') { camRec(req, res, u); return true; }
     if (req.method === 'GET' && op === 'cam/cfg') { cfgGet(req, res, u); return true; }
     if (req.method === 'POST' && op === 'cam/motion') { camMotion(req, res, u); return true; }
+    if (req.method === 'GET' && op === 'cam/wake') { camWakePoll(req, res); return true; }
     if (req.method === 'GET' && op === 'cam/people') { peopleGet(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/state') { camStateSet(req, res); return true; }
     if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
@@ -1053,6 +1072,7 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'GET' && op.startsWith('dltoken/')) { dltoken(req, res, me, decodeURIComponent(op.slice(8))); return true; }
     if ((req.method === 'GET' || req.method === 'HEAD') && op.startsWith('dlf/')) { dlf(req, res, me, decodeURIComponent(op.slice(4))); return true; }
     if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d, req)); return true; }
+    if (req.method === 'POST' && op === 'cam/start') { readJson(req, res, (d) => camStartAsk(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/person') { readJson(req, res, (d) => personSet(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/person-del') { readJson(req, res, (d) => personDel(res, me, d, req)); return true; }
     if (req.method === 'GET' && op === 'cam/who') { personWho(res, me, u, req); return true; }

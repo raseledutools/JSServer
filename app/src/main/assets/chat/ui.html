@@ -972,11 +972,20 @@ function homeMenu() {
   d.btn('👥  New group', 'ghost', newGroup);
   d.btn('⭐  Starred messages', 'ghost', starredMenu);
   d.btn('📹  CC Camera (লাইভ দেখুন)', 'ghost', openCamera);
+  var camOk = false, camOn = false;
   if (window.JSApp && JSApp.camAvail) {
-    var camOk = false, camOn = false;
     try { camOk = JSApp.camAvail(); camOn = JSApp.camRunning(); } catch (e) {}
     if (camOn) d.btn('⏹  এই ফোনের CC Camera বন্ধ করুন', 'ghost', function () { JSApp.camStop(); toast('CC Camera বন্ধ হয়েছে'); });
     else if (camOk) d.btn('📷  এই ফোনকে CC Camera বানান', 'ghost', chooseCam);
+  }
+  if (window.JSApp && JSApp.sirenOn) {
+    var sOn = !!JSApp.sirenOn();
+    d.btn('🚨  CCTV সাইরেন: ' + (sOn ? 'চালু ✅ (বন্ধ করতে চাপুন)' : 'বন্ধ ❌ (চালু করতে চাপুন)'), 'ghost', function () {
+      JSApp.setSiren(!sOn); toast(sOn ? 'এই ফোনে সাইরেন বন্ধ' : 'এই ফোনে সাইরেন চালু (৫ সেকেন্ড, media volume)');
+    });
+  }
+  if (window.JSApp && JSApp.remoteCamSetup && camOk) {
+    d.btn('🔓  দূর থেকে ক্যামেরা চালুর অনুমতি' + (JSApp.remoteCamReady() ? ' ✅' : ' (দিতে হবে)'), 'ghost', function () { JSApp.remoteCamSetup(); });
   }
   if (S.owner || window.JSApp) d.btn('📦  ফাইল সেভ মোড', 'ghost', storageMenu);
   d.btn('✏  Change my name', 'ghost', function () {
@@ -1094,7 +1103,7 @@ function openCamera() {
       if (old) setTimeout(function () { URL.revokeObjectURL(old); }, 1500);
     });
   }
-  var offText = 'CC Camera এখন বন্ধ আছে।\nসার্ভার ফোনে মেনু থেকে "এই ফোনকে CC Camera বানান" চাপলে চালু হবে।';
+  var offText = 'CC Camera এখন বন্ধ আছে।\nমালিক নিচের বাটন থেকে, অথবা সার্ভার ফোনের মেনু থেকে চালু করতে পারবেন।';
   function next(ms) { if (alive) setTimeout(run, ms); }
   function run() {
     if (!alive) return;
@@ -1263,13 +1272,35 @@ function openCamera() {
       else { paused = true; kind = ''; closeRtc(); got = 0; say('CC Camera বন্ধ করা আছে।\nনিচের বাটনে চাপলে আবার চালু হবে।'); refreshCtl(); }
     });
   }
+  /* owner: start the camera on the server phone from here (nobody has to touch that phone) */
+  function remoteStart(front) {
+    fetch(base + '/tel/cam/start', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ front: front, rtc: true }), cache: 'no-store' })
+      .then(function (r) { if (r.status === 401) { loggedOut(); throw 'stop'; } if (!r.ok) throw r.status; return r.json(); })
+      .then(function (j) {
+        if (!j.app) return toast('সার্ভার ফোনের অ্যাপ আপডেট করে সার্ভার একবার বন্ধ-চালু করুন');
+        resumeAt = Date.now(); say('ক্যামেরা চালু হচ্ছে…');
+        setTimeout(function () {
+          if (!alive || kind) return;
+          infoRefresh(function () {
+            if (kind) return;
+            var e = st && st.startErr;
+            toast(e === 'perm' ? 'সার্ভার ফোনে ক্যামেরার অনুমতি দেওয়া নেই' : e === 'overlay' ? 'সার্ভার ফোনে "Display over other apps" অনুমতি দিন' : 'ক্যামেরা চালু হয়নি। সার্ভার ফোনের অনুমতি দেখুন');
+          });
+        }, 15000);
+      })
+      .catch(function (e) { if (e !== 'stop') toast(e === 404 ? 'সার্ভার ফোনে সার্ভার একবার বন্ধ করে আবার চালু করুন' : 'চালু করা যায়নি'); });
+  }
   var QL = { low: '360p', mid: '720p', high: '1080p' }, QJ = { low: 'কম', mid: 'মাঝারি', high: 'ভালো' }, QNEXT = { low: 'mid', mid: 'high', high: 'low' };
   function cbtn(text, on, fn) { return h('button', { type: 'button', class: on ? 'on' : '', text: text, onclick: fn }); }
   function refreshCtl() {
     ctlbar.textContent = '';
     if (!kind) {
       if (paused && owner && cfg) { ctlbar.appendChild(cbtn('▶ ক্যামেরা চালু করুন', true, camSwitch)); ctlbar.hidden = false; }
-      else ctlbar.hidden = true;
+      else if (owner && cfg) {
+        ctlbar.appendChild(cbtn('▶ পেছনের ক্যামেরা চালু', true, function () { remoteStart(false); }));
+        ctlbar.appendChild(cbtn('▶ সামনের ক্যামেরা চালু', false, function () { remoteStart(true); }));
+        ctlbar.hidden = false;
+      } else ctlbar.hidden = true;
       return;
     }
     var rtc = kind === 'rtc', ZS = [1, 1.5, 2, 3];
@@ -1324,6 +1355,11 @@ function openCamera() {
       seg('কোয়ালিটি', rtc ? 'WebRTC: ভিডিওর সাইজ' : 'JPEG: ছবির সাইজ', [['low', 'কম'], ['mid', 'মাঝারি'], ['high', 'ভালো']], cfg.quality || 'mid',
         function (q) { setCfg({ quality: q }).then(buildPanel); }),
       sec('🚨 মোশন অ্যালার্ম'),
+      window.JSApp && JSApp.sirenOn ? (function () {
+        var inp = h('input', { type: 'checkbox' }); inp.checked = !!JSApp.sirenOn();
+        inp.onchange = function () { JSApp.setSiren(inp.checked); };
+        return h('label', { class: 'prow' }, h('span', { class: 'pl' }, h('b', { text: 'এই ফোনে সাইরেন' }), h('small', { text: 'অ্যালার্মে ৫ সেকেন্ড বাজবে, ফোনের media volume অনুযায়ী' })), h('span', { class: 'sw' }, inp, h('i')));
+      })() : null,
       sw('নড়াচড়া ধরুন (ডিটেক্ট)', 'motion', 'ক্যামেরার সামনে কিছু নড়লে CCTV গ্রুপে মেসেজ যাবে ও আপনার ফোনে নোটিফিকেশন বাজবে'),
       sw('শুধু মানুষ ধরলে অ্যালার্ম', 'motionPerson', 'বিড়াল, ছায়া, পর্দার নড়াচড়ায় অ্যালার্ম হবে না। বন্ধ থাকলে যেকোনো নড়াচড়ায়'),
       sw('অ্যালার্মের সাথে ছবি পাঠান', 'motionPhoto', 'ধরা পড়ার মুহূর্তের ছবি CCTV গ্রুপে যাবে (জমা হয়ে ফোন থেকে মুছে যায়)'),

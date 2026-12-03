@@ -1,0 +1,114 @@
+package com.rasel.jsserver;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.provider.Settings;
+
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
+/**
+ * Runs beside the chat server (server process): asks it every few seconds whether the controller wants the CC camera
+ * switched on, and then opens {@link CamStartActivity}.
+ */
+final class CamWake {
+    private static final String CHANNEL = "cam_start";
+
+    private CamWake() { }
+
+    static void start(Context c, int port) {
+        final Context app = c.getApplicationContext();
+        Thread t = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(3000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                try {
+                    JSONObject j = ask(port);
+                    if (j != null && j.optBoolean("start", false)) open(app, port, j.optBoolean("front", false), j.optBoolean("rtc", true));
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "cam-wake");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static JSONObject ask(int port) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/wake").openConnection();
+        try {
+            c.setConnectTimeout(1000);
+            c.setReadTimeout(3000);
+            if (c.getResponseCode() != 200) return null;
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[256];
+                int n;
+                while ((n = in.read(buf)) > 0 && bo.size() < 2048) bo.write(buf, 0, n);
+                return new JSONObject(bo.toString("UTF-8"));
+            }
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    /** Tells the controller why the camera may not come on. Network call. */
+    static void report(int port, String err) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/state").openConnection();
+            c.setConnectTimeout(1000);
+            c.setReadTimeout(3000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream o = c.getOutputStream()) {
+                o.write(new JSONObject().put("startErr", err).toString().getBytes("UTF-8"));
+            }
+            c.getResponseCode();
+            c.disconnect();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void open(Context c, int port, boolean front, boolean rtc) {
+        Intent i = new Intent(c, CamStartActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .putExtra("port", port).putExtra("front", front).putExtra("rtc", rtc);
+        // full-screen notification: opens the screen on a locked phone, or can be tapped by hand
+        try {
+            NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+            Notification.Builder b;
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(CHANNEL, "CC Camera চালুর অনুরোধ", NotificationManager.IMPORTANCE_HIGH);
+                ch.setSound(null, null);
+                nm.createNotificationChannel(ch);
+                b = new Notification.Builder(c, CHANNEL);
+            } else {
+                b = new Notification.Builder(c).setPriority(Notification.PRIORITY_MAX);
+            }
+            PendingIntent pi = PendingIntent.getActivity(c, 61, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            b.setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle("CC Camera চালুর অনুরোধ")
+                    .setContentText("চালু না হলে এখানে চাপুন").setContentIntent(pi).setFullScreenIntent(pi, true).setAutoCancel(true);
+            if (Build.VERSION.SDK_INT >= 26) b.setTimeoutAfter(60000);
+            nm.notify(CamStartActivity.NOTE_ID, b.build());
+        } catch (Throwable ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(c)) report(port, "overlay");
+        try {
+            c.startActivity(i);
+        } catch (Throwable ignored) {
+        }
+    }
+}

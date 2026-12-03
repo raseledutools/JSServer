@@ -349,6 +349,7 @@ public class PushService extends Service {
             // CCTV alert on the controller phone: siren + full-screen picture (over the lock screen, app closed or not).
             // The camera phone itself only gets the normal notification.
             final boolean loud = alert && !CameraService.running;
+            final boolean siren = loud && Siren.enabled(this);          // owner may switch the siren off on this phone
             Bitmap bm = alert && "image".equals(m.optString("type")) ? alertPicture(m) : null;
             Intent ai = new Intent(this, AlertActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .putExtra("text", m.optString("text", "")).putExtra("chat", chat);
@@ -366,8 +367,8 @@ public class PushService extends Service {
             if (loud) {
                 Intent st = new Intent(this, PushService.class).setAction(ACT_SIREN_STOP);
                 PendingIntent stPi = PendingIntent.getService(this, 41, st, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                b.setFullScreenIntent(alertPi, true).setPriority(Notification.PRIORITY_MAX)
-                        .setDeleteIntent(stPi).addAction(new Notification.Action.Builder(null, "🔇 সাইরেন বন্ধ", stPi).build());
+                b.setFullScreenIntent(alertPi, true).setPriority(Notification.PRIORITY_MAX).setDeleteIntent(stPi);
+                if (siren) b.addAction(new Notification.Action.Builder(null, "🔇 সাইরেন বন্ধ", stPi).build());
             }
             if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_HIGH).setDefaults(Notification.DEFAULT_ALL);
             nm.notify(1000 + Math.abs(chat.hashCode() % 5000), b.build());
