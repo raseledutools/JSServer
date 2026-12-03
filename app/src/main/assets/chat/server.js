@@ -145,25 +145,38 @@ async function removeFromDrive(id) {
 }
 // pass a private Drive file (photo / status) through to the viewer, byte ranges included
 async function streamFromDrive(req, res, driveId, headers) {
-  const tok = await driveToken();
-  const h = { Authorization: 'Bearer ' + tok };
-  if (req.headers.range) h.Range = req.headers.range;
-  const r = https.request({ method: 'GET', hostname: 'www.googleapis.com',
-    path: '/drive/v3/files/' + encodeURIComponent(driveId) + '?alt=media', headers: h }, (d) => {
-    if (d.statusCode !== 200 && d.statusCode !== 206) {
-      if (d.statusCode === 401) gTok = null;
-      d.resume(); res.writeHead(d.statusCode === 404 ? 404 : 502); return res.end();
-    }
-    ['content-length', 'content-range'].forEach((k) => { if (d.headers[k]) headers[k] = d.headers[k]; });
-    res.writeHead(d.statusCode, headers);
-    if (req.method === 'HEAD') { d.destroy(); return res.end(); }
-    d.on('error', () => res.destroy());
-    d.pipe(res);
-    res.on('close', () => d.destroy());
-  });
-  r.setTimeout(60000, () => r.destroy(new Error('drive timeout')));
-  r.on('error', () => { if (!res.headersSent) { res.writeHead(502); res.end(); } else res.destroy(); });
-  r.end();
+  // Drive sometimes answers 429 / 5xx or drops the connection for a moment: try again (up to 3 times) before the viewer sees an error
+  for (let t = 0; t < 3; t++) {
+    const tok = await driveToken();
+    const h = { Authorization: 'Bearer ' + tok };
+    if (req.headers.range) h.Range = req.headers.range;
+    const done = await new Promise((resolve) => {
+      let settled = false;
+      const fin = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const r = https.request({ method: 'GET', hostname: 'www.googleapis.com',
+        path: '/drive/v3/files/' + encodeURIComponent(driveId) + '?alt=media', headers: h }, (d) => {
+        if (d.statusCode !== 200 && d.statusCode !== 206) {
+          if (d.statusCode === 401) gTok = null;
+          d.resume();
+          if (d.statusCode === 401 || d.statusCode === 429 || d.statusCode >= 500) return fin(false);
+          res.writeHead(d.statusCode === 404 ? 404 : 502); res.end(); return fin(true);
+        }
+        ['content-length', 'content-range'].forEach((k) => { if (d.headers[k]) headers[k] = d.headers[k]; });
+        res.writeHead(d.statusCode, headers);
+        if (req.method === 'HEAD') { d.destroy(); res.end(); return fin(true); }
+        d.on('error', () => res.destroy());
+        d.pipe(res);
+        res.on('close', () => d.destroy());
+        fin(true);
+      });
+      r.setTimeout(60000, () => r.destroy(new Error('drive timeout')));
+      r.on('error', () => { if (!res.headersSent) fin(false); else { res.destroy(); fin(true); } });
+      r.end();
+    });
+    if (done || res.headersSent || res.destroyed) return;
+    await new Promise((ok) => setTimeout(ok, 600 * (t + 1)));
+  }
+  if (!res.headersSent) { res.writeHead(502); res.end(); }
 }
 if (DRIVE) console.log('Google Drive storage ON');
 

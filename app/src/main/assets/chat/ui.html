@@ -1621,53 +1621,112 @@ function vmime(f) {
   var e = (/\.([a-z0-9]{1,5})$/i.exec(f.name || f.stored || '') || [])[1];
   return { mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', '3gp': 'video/3gpp', mkv: 'video/x-matroska' }[(e || '').toLowerCase()] || 'video/mp4';
 }
+var VP = {};                                                  // half downloaded videos: key -> { total, chunks, live } (a tap again goes on from there)
+function vpct(key) { var p = VP[key]; if (!p || !p.total) return 0; var s = 0; p.chunks.forEach(function (c) { s += c.size; }); return Math.min(99, Math.floor(s * 100 / p.total)); }
 function vfetch(f, onProg, ctl) {
-  var url = vsrc(f), head = token ? { Authorization: 'Bearer ' + token } : {}, total = +f.size || 0, got = 0;
-  function read(r) {
-    if (!r.body || !r.body.getReader) return r.blob().then(function (b) { got += b.size; onProg(got, total); return b; });
-    var rd = r.body.getReader(), chunks = [];
+  /* The file comes in small 1 MB pieces, 4 at a time. A piece that fails is asked for again (up to 6 times, with a pause), the pieces
+     already there are kept, and it never switches to "play while loading" - the video plays only when every byte is here. */
+  var url = vsrc(f), key = vkey(f), head = token ? { Authorization: 'Bearer ' + token } : {}, total = +f.size || 0, CH = 1048576;
+  var NORANGE = { norange: true }, halted = false;
+  function isAbort(e) { return !!e && e.name === 'AbortError'; }
+  function abortErr() { var e = new Error('abort'); e.name = 'AbortError'; return e; }
+  function wait(ms) {
+    return new Promise(function (ok, no) {
+      if (ctl.signal.aborted) return no(abortErr());
+      var t = setTimeout(ok, ms);
+      ctl.signal.addEventListener('abort', function () { clearTimeout(t); no(abortErr()); });
+    });
+  }
+  function readBody(r, cb) {
+    if (!r.body || !r.body.getReader) return r.blob().then(function (b) { cb(b.size); return b; });
+    var rd = r.body.getReader(), parts = [], g = 0;
     return (function pump() {
       return rd.read().then(function (x) {
-        if (x.done) return new Blob(chunks);
-        chunks.push(x.value); got += x.value.length; onProg(got, total);
+        if (x.done) return new Blob(parts);
+        parts.push(x.value); g += x.value.length; cb(g);
         return pump();
       });
     })();
   }
-  function whole() {
-    got = 0;
-    return fetch(url, { headers: head, signal: ctl.signal, cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return read(r); });
-  }
-  function part(a, b) {
-    var hd = { Range: 'bytes=' + a + '-' + b };
+  function hdrs(range) {
+    var hd = {};
     Object.keys(head).forEach(function (k) { hd[k] = head[k]; });
-    return fetch(url, { headers: hd, signal: ctl.signal, cache: 'no-store' }).then(function (r) { if (r.status !== 206) throw new Error('no range'); return read(r); });
+    if (range) hd.Range = range;
+    return hd;
   }
-  var n = total > 6 * 1048576 ? 4 : 0, job;
-  if (n) {                                                    // parallel pieces: much faster than one stream through the phone
-    var size = Math.ceil(total / n), jobs = [];
-    for (var i = 0; i < n; i++) jobs.push(part(i * size, Math.min(total - 1, (i + 1) * size - 1)));
-    job = Promise.all(jobs).catch(function (e) { if (e && e.name === 'AbortError') throw e; return whole(); });
-  } else job = whole();
-  return job.then(function (parts) { return new Blob([].concat(parts), { type: vmime(f) }); });
+  function whole() {                                          // the server gives no byte ranges (or the size is unknown): one stream, 3 tries
+    var tries = 0;
+    function go() {
+      return fetch(url, { headers: hdrs(''), signal: ctl.signal, cache: 'no-store' })
+        .then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return readBody(r, function (g) { onProg(g, total); }); })
+        .catch(function (e) { if (isAbort(e) || ++tries >= 3) throw e; return wait(1500 * tries).then(go); });
+    }
+    return go().then(function (blob) { return new Blob([blob], { type: vmime(f) }); });
+  }
+  if (!total) return whole();
+  var st = VP[key] && VP[key].total === total ? VP[key] : (VP[key] = { total: total, chunks: [], live: {} });
+  var n = Math.ceil(total / CH), next = 0;
+  function sofar() {
+    var s = 0;
+    st.chunks.forEach(function (c) { s += c.size; });
+    Object.keys(st.live).forEach(function (k) { s += st.live[k]; });
+    return Math.min(s, total);
+  }
+  function one(i) {
+    var a = i * CH, b = Math.min(total - 1, a + CH - 1), want = b - a + 1, tries = 0;
+    function go() {
+      st.live[i] = 0;
+      return fetch(url, { headers: hdrs('bytes=' + a + '-' + b), signal: ctl.signal, cache: 'no-store' }).then(function (r) {
+        if (r.status === 200) throw NORANGE;
+        if (r.status !== 206) throw new Error('http ' + r.status);
+        return readBody(r, function (g) { st.live[i] = g; onProg(sofar(), total); });
+      }).then(function (blob) {
+        if (blob.size !== want) throw new Error('short piece');
+        delete st.live[i]; st.chunks[i] = blob; onProg(sofar(), total);
+      }).catch(function (e) {
+        delete st.live[i];
+        if (isAbort(e) || e === NORANGE || halted || ++tries >= 6) throw e;
+        return wait(Math.min(8000, 700 * tries)).then(go);
+      });
+    }
+    return go();
+  }
+  function worker() {
+    if (halted) return Promise.resolve();
+    while (next < n && st.chunks[next]) next++;
+    if (next >= n) return Promise.resolve();
+    var i = next++;
+    return one(i).then(worker);
+  }
+  var ws = [];
+  for (var w = 0; w < Math.min(4, n); w++) ws.push(worker());
+  return Promise.all(ws).then(function () {
+    var blob = new Blob(st.chunks, { type: vmime(f) });
+    delete VP[key];
+    return blob;
+  }).catch(function (e) {
+    halted = true;
+    if (e === NORANGE) { delete VP[key]; return whole(); }
+    throw e;
+  });
 }
 function dlVideoCard(f) {
   var key = vkey(f), busy = null;
-  var dur = h('span', { class: 'dur', text: (VB[key] ? '▶ ' : '⬇ ') + fmtSize(f.size) });
+  function label() { return VB[key] ? '▶ ' + fmtSize(f.size) : VP[key] ? '⏸ ' + vpct(key) + '% · ' + fmtSize(f.size) : '⬇ ' + fmtSize(f.size); }
+  var dur = h('span', { class: 'dur', text: label() });
   var card = h('div', { class: 'vcard', role: 'button', tabindex: 0, 'aria-label': 'Play video' });
-  function idle() { busy = null; card.classList.remove('ld'); dur.textContent = (VB[key] ? '▶ ' : '⬇ ') + fmtSize(f.size); }
+  function idle() { busy = null; card.classList.remove('ld'); dur.textContent = label(); }
   function open() {
     if (VB[key]) return playVideo(VB[key], f.name);
-    if (busy) { busy.abort(); return idle(); }                // a second tap cancels the download
+    if (busy) { busy.abort(); return idle(); }                // a second tap pauses the download (what is already here stays)
     var ctl = busy = new AbortController();
     card.classList.add('ld');
-    dur.textContent = '⬇ 0%';
+    dur.textContent = '⬇ ' + (VP[key] ? vpct(key) : 0) + '%';
     vfetch(f, function (g, t) { dur.textContent = '⬇ ' + (t ? Math.min(99, Math.floor(g * 100 / t)) + '% · ' : '') + fmtSize(g) + (t ? ' / ' + fmtSize(t) : ''); }, ctl)
       .then(function (blob) { VB[key] = URL.createObjectURL(blob); idle(); playVideo(VB[key], f.name); })
       .catch(function (e) {
         if (e && e.name === 'AbortError') return idle();
-        idle(); toast('ডাউনলোড হয়নি, সরাসরি চালানোর চেষ্টা হচ্ছে…');
-        playVideo(f.stored ? fileUrl(f) : driveDl(f), f.name);
+        idle(); toast('নেট ধীর, ডাউনলোড থেমেছে। আবার চাপলে বাকি অংশ থেকে চলবে');
       });
   }
   card.onclick = open;
