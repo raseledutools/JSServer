@@ -82,6 +82,8 @@ public class CameraService extends Service {
     private volatile JSONObject lastCfg;
     private String reqSide = "", reqQ = "mid", reqMode = "";
     private final AtomicBoolean switching = new AtomicBoolean(false);
+    private volatile boolean paused = false;              // owner switched the camera off from the controller (the service stays, the camera is released)
+    private int jpegRetries = 0;
 
     /** True if a Telephone chat server answers on this port. Network call: never on the main thread. */
     private static boolean pingTel(int port) {
@@ -196,6 +198,7 @@ public class CameraService extends Service {
                 stopSelf();
                 return;
             }
+            postJson(port, "/tel/cam/state", "{\"reset\":true}");        // a fresh start is never 'paused' (the owner may have left it so)
             cfgThread = new Thread(this::cfgLoop, "cc-cfg");
             cfgThread.start();
             if (rtcMode) {                              // WebRTC does its own camera handling (RtcCamera)
@@ -270,13 +273,13 @@ public class CameraService extends Service {
             @Override
             public void onDisconnected(CameraDevice d) {
                 d.close();
-                if (!stopped && gen == g) stopSelf();
+                if (!stopped && gen == g) jpegFail(g);
             }
 
             @Override
             public void onError(CameraDevice d, int e) {
                 d.close();
-                if (!stopped && gen == g) stopSelf();
+                if (!stopped && gen == g) jpegFail(g);
             }
         }, handler);
     }
@@ -313,19 +316,37 @@ public class CameraService extends Service {
                     session = s;
                     try {
                         s.setRepeatingRequest(rb.build(), null, handler);
+                        jpegRetries = 0;
                         if (torch) postState(port, jpegFlash, jpegFlash);
                     } catch (Throwable e) {
-                        stopSelf();
+                        jpegFail(g);
                     }
                 }
 
                 @Override
                 public void onConfigureFailed(CameraCaptureSession s) {
-                    if (!stopped && gen == g) stopSelf();
+                    if (!stopped && gen == g) jpegFail(g);
                 }
             }, handler);
         } catch (Throwable e) {
-            if (!stopped && gen == g) stopSelf();
+            if (!stopped && gen == g) jpegFail(g);
+        }
+    }
+
+    /** The JPEG camera broke (busy right after a mode switch, lost, ...): reopen it a few times before giving up. Never kills the service at the first error. */
+    private void jpegFail(final int g) {
+        if (stopped || gen != g || paused) return;
+        if (jpegRetries >= 3) { stopSelf(); return; }
+        jpegRetries++;
+        if (!runExclusive(() -> {
+            stopJpeg();
+            sleepQuietly(1200L * jpegRetries);
+            if (!stopped && !paused && !rtcMode && !openMode(false)) {
+                final int gg = gen;
+                handler.postDelayed(() -> jpegFail(gg), 500);       // still no camera: next try (3 at most, then the service ends)
+            }
+        })) {
+            handler.postDelayed(() -> jpegFail(g), 1500);         // another change is running: look again in a moment
         }
     }
 
@@ -391,6 +412,12 @@ public class CameraService extends Service {
 
     private void applyCfg(JSONObject j) {
         if (stopped) return;
+        final boolean wantOn = j.optBoolean("camOn", true);
+        if (wantOn == paused) {                                   // the owner switched the camera off / on from the controller
+            runExclusive(() -> { if (wantOn) resumeCam(); else pauseCam(); });
+            return;                                               // (busy: asked again when the running change is over)
+        }
+        if (paused) return;
         RtcCamera rc = rtcCam;
         if (rc != null) rc.applyCfg(j);                          // WebRTC: recording, schedule, side, size, light ...
         String mode = j.optString("mode", "");
@@ -482,11 +509,60 @@ public class CameraService extends Service {
         return true;
     }
 
+    /** Releases the camera (WebRTC or JPEG) but keeps the service, the notification and the settings poll: the owner can switch it on again. */
+    private void pauseCam() {
+        if (stopped || paused) return;
+        if (rtcMode) {
+            RtcCamera rc = rtcCam;
+            rtcCam = null;
+            if (rc != null) {
+                front = rc.isFront();
+                rc.stop();
+            }
+        } else {
+            stopJpeg();
+        }
+        torch = false;
+        paused = true;
+        postOff(port);                                           // watchers see "camera off" at once
+    }
+
+    private void resumeCam() throws Exception {
+        if (stopped || !paused) return;
+        sleepQuietly(600);                                       // let the camera hardware settle
+        if (stopped) return;
+        paused = false;
+        jpegRetries = 0;
+        boolean ok;
+        try {
+            if (rtcMode) ok = startRtc();
+            else { startJpeg(); ok = true; }
+        } catch (Throwable e) {
+            ok = false;
+        }
+        if (!ok && !stopped) {                                   // could not reopen: stay paused (the owner can try again) instead of dying
+            paused = true;
+            postOff(port);
+        }
+    }
+
+    /** One try of a sharing mode: true = running. Never throws. */
+    private boolean openMode(boolean rtc) {
+        try {
+            if (rtc) return startRtc();
+            startJpeg();
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
     /** The owner picked the other way of sharing: WebRTC video <-> JPEG pictures. Same service, same notification. */
     private void switchMode(boolean toRtc) throws Exception {
-        if (stopped || toRtc == rtcMode) return;
+        if (stopped || paused || toRtc == rtcMode) return;
+        final boolean wasRtc = rtcMode;
         boolean f = front;
-        if (rtcMode) {
+        if (wasRtc) {
             RtcCamera rc = rtcCam;
             rtcCam = null;
             if (rc != null) {
@@ -497,15 +573,57 @@ public class CameraService extends Service {
             stopJpeg();
         }
         front = f;
-        rtcMode = toRtc;
         torch = false;
         postOff(port);                                           // the server forgets the old stream at once (watchers reconnect)
-        sleepQuietly(700);                                       // let the camera hardware settle
+        sleepQuietly(900);                                       // let the camera hardware settle
         if (stopped) return;
-        if (toRtc) {
-            if (!startRtc()) stopSelf();
-        } else {
-            startJpeg();
+        rtcMode = toRtc;
+        jpegRetries = 0;
+        boolean ok = false;
+        for (int i = 0; i < 2 && !ok && !stopped; i++) {         // the camera can still be busy for a moment: try twice
+            if (i > 0) { teardownMode(toRtc); sleepQuietly(1200); }
+            ok = openMode(toRtc);
+        }
+        if (!ok && !stopped) {                                   // the new mode will not start: go back to the old one, the service keeps living
+            teardownMode(toRtc);
+            sleepQuietly(1200);
+            rtcMode = wasRtc;
+            ok = openMode(wasRtc);
+        }
+        if (!ok && !stopped) stopSelf();                         // not even the old mode comes back: nothing left to run
+    }
+
+    /** Closes whatever a failed start left open, so the next try begins clean. */
+    private void teardownMode(boolean rtc) {
+        try {
+            if (rtc) {
+                RtcCamera rc = rtcCam;
+                rtcCam = null;
+                if (rc != null) rc.stop();
+            } else {
+                stopJpeg();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void postJson(int p, String path, String body) {
+        if (p <= 0) return;
+        HttpURLConnection c = null;
+        try {
+            byte[] b = body.getBytes("UTF-8");
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + path).openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(1500);
+            c.setDoOutput(true);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setFixedLengthStreamingMode(b.length);
+            c.getOutputStream().write(b);
+            c.getResponseCode();
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.disconnect();
         }
     }
 
@@ -715,7 +833,7 @@ public class CameraService extends Service {
             Thread t = new Thread(() -> {                    // tell the server right away, so watchers see "camera off"
                 HttpURLConnection c = null;
                 try {
-                    c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/off").openConnection();
+                    c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/off?end=1").openConnection();
                     c.setConnectTimeout(1500);
                     c.setReadTimeout(1500);
                     c.setDoOutput(true);

@@ -666,7 +666,7 @@ module.exports = function createTelephone(opt) {
   }
   function camInfo(res, me, req) {
     const kind = rtcOn() ? 'rtc' : camOn() ? 'jpeg' : '';
-    const o = { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side, owner: isOwner(me, req), hint: ownerHint() };
+    const o = { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side, owner: isOwner(me, req), hint: ownerHint(), paused: camCfg.camOn === false };
     if (o.owner) { o.cfg = camCfg; o.state = camState; }
     json(res, 200, o);
   }
@@ -713,15 +713,16 @@ module.exports = function createTelephone(opt) {
   // ---- CC camera settings. The owner (first registered user) changes them from the viewer; the app on this phone follows them
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnUrls', 'turnUser', 'turnPass'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'turnUrls', 'turnUser', 'turnPass'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
-    upWifi: true, upCharging: false, intercom: true, turnUrls: '', turnUser: '', turnPass: '' };
+    upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '' };
   const camState = { torch: false, torchOk: true };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
   const DEFAULT_TURN = { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp',
     'turns:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject' };
   function iceList() {
+    if (!camCfg.turnOn) return opt.ice();                 // owner switched the TURN relay off: direct / STUN only
     const urls = String(camCfg.turnUrls || '').split(/[\s,]+/).filter((u) => /^(turns?|stun):/i.test(u));
     const turn = urls.length ? { urls, username: camCfg.turnUser || undefined, credential: camCfg.turnPass || undefined } : DEFAULT_TURN;
     return opt.ice().concat([turn]);
@@ -752,7 +753,7 @@ module.exports = function createTelephone(opt) {
   function cfgSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
-    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom'].forEach(flag);
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn'].forEach(flag);
     ['from', 'to'].forEach((k) => { if (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(d[k]))) camCfg[k] = String(d[k]); });
     if (['low', 'mid', 'high'].indexOf(d.quality) >= 0) camCfg.quality = d.quality;
     if (d.mode === 'rtc' || d.mode === 'jpeg') camCfg.mode = d.mode;
@@ -780,6 +781,7 @@ module.exports = function createTelephone(opt) {
     readJson(req, res, (d) => {
       if (typeof d.torch === 'boolean') camState.torch = d.torch;
       if (typeof d.torchOk === 'boolean') camState.torchOk = d.torchOk;
+      if (d.reset === true && camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }       // a fresh camera start is never 'paused'
       json(res, 200, { ok: true });
     });
   }
@@ -850,6 +852,7 @@ module.exports = function createTelephone(opt) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
     cam.jpg = null; cam.at = 0; camWake(); camEndStreams(); rtcReset();
     camState.torch = false; camState.torchOk = true;
+    if (new URL(req.url, 'http://x').searchParams.get('end') === '1' && camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }   // the camera service ended: no 'paused' left behind
     if (camCfg.side || camCfg.torch || camCfg.mode) { camCfg.side = ''; camCfg.torch = false; camCfg.mode = ''; cfgChanged(); }
     json(res, 200, { ok: true });
   }

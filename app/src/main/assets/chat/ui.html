@@ -937,6 +937,7 @@ function homeMenu() {
   d.btn('✏  Change my name', 'ghost', function () {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
   });
+  if (REMOTE && base) d.btn('⏻  সার্ভার বন্ধ করুন', 'ghost', stopRemote);
   d.btn('🔄  Refresh', 'ghost', function () { S.rev = 0; if (REMOTE) check(); kick(); });
   if (window.JSApp && JSApp.checkUpdate) d.btn('⬆  আপডেট খুঁজুন (' + (JSApp.appVersion ? JSApp.appVersion() : '') + ')', 'ghost', function () { toast('নতুন সংস্করণ খোঁজা হচ্ছে…'); JSApp.checkUpdate(); });
   var hide = lsGet('tel_hide_' + me) === '1';
@@ -976,7 +977,7 @@ function iceDone(p, ms) {
 }
 function openCamera() {
   var alive = true, seq = 0, ctl = null, lastUrl = '', rot = 0, extra = 0, got = 0, side = '', kind = '', tag = '', pc = null, rtcTimer = 0, rtcTries = 0, rtcFrames = 0;
-  var owner = false, hint = '', cfg = null, st = null, zoomK = 1, mic = null, micOn = false, panel = null, modeT = 0;
+  var owner = false, hint = '', cfg = null, st = null, zoomK = 1, mic = null, micOn = false, panel = null, modeT = 0, paused = false, resumeAt = 0;
   var img = h('img', { class: 'camimg', alt: 'CC Camera' });
   var msg = h('div', { class: 'cammsg', text: 'ক্যামেরা খোঁজা হচ্ছে…' });
   var vid = h('video', { class: 'camimg', playsinline: true, autoplay: true, muted: true });
@@ -1047,7 +1048,12 @@ function openCamera() {
       })
       .then(function (j) {
         if (!alive) return;
-        if (!j || !j.on) { say(offText); got = 0; return next(3000); }
+        if (!j || !j.on) {
+          paused = !!(j && j.paused);                                  // the owner switched the camera off from the controller
+          if (j && j.owner && j.cfg) { owner = true; cfg = j.cfg; hint = j.hint || ''; }
+          kind = ''; say(paused ? 'CC Camera বন্ধ করা আছে।' + (owner ? '\nনিচের বাটনে চাপলে আবার চালু হবে।' : '') : (Date.now() - resumeAt < 15000 ? 'ক্যামেরা চালু হচ্ছে…' : offText)); got = 0; refreshCtl(); return next(3000);
+        }
+        paused = false;
         if (j.side) side = j.side;
         owner = !!j.owner; hint = j.hint || ''; cfg = j.cfg || null; st = j.state || null;
         setKind(j.kind === 'rtc' ? 'rtc' : 'jpeg');
@@ -1175,14 +1181,28 @@ function openCamera() {
       }
     });
   }
+  /* owner: camera off / on from the controller (the phone releases the camera; the service and its notification stay) */
+  function camSwitch() {
+    var wantOn = !!paused;
+    setCfg({ camOn: wantOn }).then(function (j) {
+      if (!j) return;
+      if (wantOn) { paused = false; resumeAt = Date.now(); say('ক্যামেরা চালু হচ্ছে…'); got = 0; clearTimeout(modeT); modeT = setTimeout(function () { if (alive && !kind) probe(); }, 3500); }
+      else { paused = true; kind = ''; closeRtc(); got = 0; say('CC Camera বন্ধ করা আছে।\nনিচের বাটনে চাপলে আবার চালু হবে।'); refreshCtl(); }
+    });
+  }
   var QL = { low: '360p', mid: '720p', high: '1080p' }, QJ = { low: 'কম', mid: 'মাঝারি', high: 'ভালো' }, QNEXT = { low: 'mid', mid: 'high', high: 'low' };
   function cbtn(text, on, fn) { return h('button', { type: 'button', class: on ? 'on' : '', text: text, onclick: fn }); }
   function refreshCtl() {
     ctlbar.textContent = '';
-    if (!kind) { ctlbar.hidden = true; return; }
+    if (!kind) {
+      if (paused && owner && cfg) { ctlbar.appendChild(cbtn('▶ ক্যামেরা চালু করুন', true, camSwitch)); ctlbar.hidden = false; }
+      else ctlbar.hidden = true;
+      return;
+    }
     var rtc = kind === 'rtc', ZS = [1, 1.5, 2, 3];
     ctlbar.appendChild(cbtn('🔍 ' + zoomK + '×', zoomK > 1, function () { zoomK = ZS[(ZS.indexOf(zoomK) + 1) % ZS.length]; place(); refreshCtl(); }));
     if (owner && cfg) {
+      ctlbar.appendChild(cbtn('⏹ ক্যামেরা বন্ধ', false, camSwitch));
       ctlbar.appendChild(cbtn('🔄 ক্যামেরা', false, function () { var w = side === 'front' ? 'back' : 'front'; side = w; setCfg({ side: w }); lightCheck(3500); }));
       ctlbar.appendChild(cbtn('💡 লাইট', !!cfg.torch, function () { setCfg({ torch: !cfg.torch }); lightCheck(2500); }));
       ctlbar.appendChild(cbtn('🎞 ' + (rtc ? QL : QJ)[cfg.quality || 'mid'], false, function () { setCfg({ quality: QNEXT[cfg.quality] || 'high' }); }));
@@ -1246,6 +1266,7 @@ function openCamera() {
     var tp = field('TURN পাসওয়ার্ড', 'turnPass', 'password', 'password');
     add(panel, [
       sec('মোবাইল ডাটায় WebRTC (TURN)'),
+      sw('TURN সার্ভার চালু', 'turnOn', 'মোবাইল ডাটায় WebRTC চলার জন্য। বন্ধ থাকলে শুধু সরাসরি সংযোগ (কাজ নাও করতে পারে)'),
       h('div', { class: 'pnote', text: 'খালি রাখলে ফ্রি পাবলিক সার্ভার (Open Relay) ব্যবহার হয়। না চললে নিজের TURN (metered.ca, Cloudflare, coturn) এখানে দিন। ভিডিও এনক্রিপ্টেড থাকে, রিলে শুধু পার করে দেয়।' }),
       tu.row, tn.row, tp.row,
       h('div', { class: 'seg' },
@@ -2586,7 +2607,7 @@ window.addEventListener('pagehide', function () { if (call) endCall(true); });
 var DB = 'https://rasfocus-c746d-default-rtdb.firebaseio.com';
 var KEY = 'AIzaSyBcsyn2COOfawUn0MVvQsM08_FUdlDd8Mw';
 var idToken = null, refreshToken = null, tokenExp = 0, es = null, srv = {}, waitingAfter = null, waitTimer = null, probing = false;
-var srvSeen = false, lastAsk = 0, ASK_GAP = 45000;      // phone state received; start request already sent by itself
+var srvSeen = false, lastAsk = 0, ASK_GAP = 45000, userStopped = false;   // userStopped: the server was switched off on purpose, do not start it again by itself      // phone state received; start request already sent by itself
 function post(url, body, type) { return fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: body }).then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); }); }
 function ensureToken() {
   if (idToken && Date.now() < tokenExp - 120000) return Promise.resolve();
@@ -2646,6 +2667,7 @@ function goOffline() {
   if (waitingAfter !== null) return;
   $('go').disabled = false;
   // PIN already saved on this device: ask the phone to start by itself, once per visit
+  if (userStopped || srv.state === 'stopped') { setStatus('off', 'সার্ভার বন্ধ করা আছে'); return; }      // off on purpose: only the controller's start button turns it on
   if (srvSeen && (srv.state !== 'starting' || Date.now() - (+srv.at || 0) > 120000) && navigator.onLine !== false && Date.now() - lastAsk > ASK_GAP && (lsGet('tel_pin') || '').length >= 4) askStart();
   else if (srvSeen && me && token && !pinAsked && navigator.onLine !== false && (lsGet('tel_pin') || '').length < 4) { pinAsked = true; promptPin(); }   // PIN is asked once, then it is automatic
 }
@@ -2663,6 +2685,8 @@ function fastCheck(n) {
 }
 function onSrv() {
   srvSeen = true;
+  if (srv.state === 'online' || srv.state === 'starting') userStopped = false;
+  if (srv.state === 'stopped' && waitingAfter === null) return goOffline();
   if (waitingAfter === null) return check();
   var s = srv.state, at = +srv.at || 0;
   if (s === 'starting' && at > waitingAfter) { setStatus('', 'ফোনে সার্ভার চালু হচ্ছে…'); $('msgline').textContent = 'লিংক তৈরি হতে ১৫–৪০ সেকেন্ড লাগতে পারে…'; }
@@ -2698,8 +2722,33 @@ function promptPin() {
   }, true).btn('Cancel', 'outline', function () {});
   inp.focus();
 }
-function askStart() {                                  // sent ONLY when the server is not running
+function pinDialog(title, label, cb) {
+  var d = dialog(title), inp = h('input', { type: 'password', maxlength: 40, 'aria-label': 'PIN', placeholder: 'ফোনে দেওয়া PIN' });
+  d.add(inp).btn(label, 'primary', function () {
+    var v = inp.value.trim(); if (v.length < 4) return toast('কমপক্ষে ৪ অক্ষর দিন');
+    d.close(); cb(v);
+  }, true).btn('Cancel', 'outline', function () {});
+  inp.focus();
+}
+function stopRemote() {                                // the controller switches the server (chat + CC camera) off; the phone must hear it through Firebase
+  var send = function (pin) {
+    userStopped = true; setStatus('', 'সার্ভার বন্ধ করা হচ্ছে…');
+    Promise.all([ensureToken(), sha256(pin)]).then(function (a) {
+      return fetch(DB + '/jsserver/control.json' + authQ(), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1], cmd: 'stop' }) });
+    }).then(function (r) {
+      if (!r.ok) throw new Error('http ' + r.status);
+      lsSet('tel_pin', pin); toast('ফোনকে সার্ভার বন্ধ করতে বলা হয়েছে');
+    }).catch(function (e) { userStopped = false; setStatus(base ? 'on' : 'off', base ? 'সার্ভার চালু আছে' : 'সার্ভার বন্ধ'); toast('অনুরোধ পাঠানো যায়নি (' + e.message + ')'); });
+  };
+  var d = dialog('সার্ভার বন্ধ করবেন?', 'চ্যাট আর CC Camera সব বন্ধ হয়ে যাবে। আবার চালু করতে এই পেজের উপরের ডটে চাপুন।');
+  d.btn('⏻  সার্ভার বন্ধ করুন', 'primary', function () {
+    var pin = (lsGet('tel_pin') || '').trim();
+    if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'বন্ধ করুন', send);
+  }).btn('Cancel', 'outline', function () {});
+}
+function askStart(manual) {                           // sent ONLY when the server is not running
   if (waitingAfter !== null || $('go').disabled) return;
+  if (manual === true) userStopped = false;
   lastAsk = Date.now();
   var pin = $('rpin').value.trim(), line = $('msgline');
   if (pin.length < 4) { promptPin(); return; }
@@ -2725,8 +2774,8 @@ render();
 if (REMOTE) {
   $('srv').classList.add('show');
   $('rpin').value = lsGet('tel_pin') || ''; refreshToken = lsGet('tel_rt');
-  $('go').onclick = askStart;
-  $('srv').onclick = function () { if (base) return toast('সার্ভার চালু আছে'); lastAsk = 0; askStart(); };
+  $('go').onclick = function () { askStart(true); };
+  $('srv').onclick = function () { if (base) return toast('সার্ভার চালু আছে'); lastAsk = 0; askStart(true); };
   $('rpin').onkeydown = function (e) { if (e.key === 'Enter') askStart(); };
   listen(); setInterval(check, 6000);
   /* instant connect: the last working link is tried at once, in parallel with Firebase (no waiting for it) */

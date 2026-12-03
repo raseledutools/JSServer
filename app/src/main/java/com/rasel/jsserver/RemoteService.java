@@ -183,12 +183,37 @@ public class RemoteService extends Service {
         String pin = prefs.getString("remote_pin", "");
         if (pin.isEmpty()) return;
         if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) return; // wrong PIN: ignore
+        final boolean off = "stop".equals(cur.optString("cmd", ""));
         new Thread(new Runnable() {
             @Override
             public void run() {
-                startServer(false);   // the page only asks when it could not reach the server: always restart
+                if (off) stopServer();          // the controller switched the server off (same PIN as for starting)
+                else startServer(false);        // the page only asks when it could not reach the server: always restart
             }
-        }, "remote-start").start();
+        }, off ? "remote-stop" : "remote-start").start();
+    }
+
+    /** Switches the chat server (and the CC camera that depends on it) off on purpose. The watchdog leaves it off; the controller can start it again. */
+    private synchronized void stopServer() {
+        try {
+            try {
+                startService(new Intent(this, CameraService.class).setAction(CameraService.ACTION_STOP));   // the camera needs the chat server: stop it first
+            } catch (Throwable ignored) {
+            }
+            String nm = prefs.getString("remote_name", "chat");
+            lastUrl = null;
+            lastStart = 0;
+            Slots.stop(this, nm);
+            if (nm.equals(prefs.getString("running", ""))) prefs.edit().putString("running", "").apply();
+            try {
+                new File(new File(getFilesDir(), "tunnel"), nm + ".url").delete();      // never publish the link of a stopped run
+            } catch (Throwable ignored) {
+            }
+            putServer("stopped", null);
+            notifyText("সার্ভার বন্ধ (দূর থেকে বন্ধ করা হয়েছে)");
+        } catch (Throwable e) {
+            putServer("error", null);
+        }
     }
 
     // ---- start the server and publish the new link --------------------------------------
