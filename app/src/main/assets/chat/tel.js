@@ -872,7 +872,7 @@ module.exports = function createTelephone(opt) {
       addMsg(m);
       json(res, 200, { ok: true, id: m.id });
       setImmediate(pump);
-    });
+    }, 300 * 1024 * 1024);
   }
   function camPush(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }

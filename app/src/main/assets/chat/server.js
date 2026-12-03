@@ -358,9 +358,10 @@ function indexMessage(m) {
 }
 
 // Stream one uploaded file to disk, then hand { stored, name, size, image } to done().
-function receive(req, res, origName, done) {
+function receive(req, res, origName, done, cap) {
+  const limit = cap || maxLocalNow();                 // CCTV recordings pass their own cap (they always land on this phone first)
   const declared = parseInt(req.headers['content-length']) || 0;
-  if (declared > maxLocalNow()) { res.writeHead(413, { Connection: 'close' }); return res.end('too big'); }
+  if (declared > limit) { res.writeHead(413, { Connection: 'close' }); return res.end('too big'); }
 
   const id = crypto.randomBytes(8).toString('hex');
   const tmp = path.join(UPLOAD_DIR, id + '.part');
@@ -376,7 +377,7 @@ function receive(req, res, origName, done) {
   req.on('data', (c) => {
     if (failed) return;
     size += c.length;
-    if (size > maxLocalNow()) { fail(413); return req.destroy(); }
+    if (size > limit) { fail(413); return req.destroy(); }
     if (head.length < 16) head = Buffer.concat([head, c]).slice(0, 16);
     if (!out.write(c)) { req.pause(); out.once('drain', () => req.resume()); }
   });
