@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * CCTV recording. Hooked on the WebRTC camera track (RtcCamera): every frame is scaled down to ~640 wide, ~10 fps and
  * written by the hardware H.264 encoder into 15 minute mp4 segments in the app's private folder.
- * Every 4 hours (and when the camera stops, and at the next start for leftovers) the finished segments are posted one by one
+ * Each finished segment (schedule window over, 15 min full, camera stopped, or leftovers at the next start) is posted at once
  * to the local chat server (POST 127.0.0.1 /tel/cam/rec). The server puts each one into the "CCTV" group and moves it to
  * Drive; the phone copy is deleted as soon as the server has accepted it.
  */
@@ -52,7 +52,7 @@ final class CctvRecorder implements VideoSink {
     private static final int FPS = 10;
     private static final int BITRATE = 450000;                         // ~50 MB per 15 min
     private static final long SEGMENT_MS = 15L * 60 * 1000;
-    private static final long UPLOAD_EVERY_MS = 4L * 60 * 60 * 1000;    // batch upload every 4 hours
+    private static final long UPLOAD_EVERY_MS = 30L * 60 * 1000;         // safety look-around; every finished segment wakes the uploader at once
     private static final long RETRY_MS = 10L * 60 * 1000;               // server / network not ready: try again later
     private static final long MIN_FREE_BYTES = 500L * 1024 * 1024;      // below this the oldest recordings on the phone are deleted
     private static final Object UP_LOCK = new Object();
@@ -64,6 +64,9 @@ final class CctvRecorder implements VideoSink {
 
     // settings, followed from the server (RtcCamera passes them in setCfg)
     private volatile boolean cfgRec = true, cfgSched = false, cfgWifi = true, cfgCharging = false;
+    private volatile boolean cfgReady = false;                          // no recording until the owner's settings (schedule!) have arrived
+    private final Object upWake = new Object();
+    private boolean kick = false;
     private volatile int schedFrom = 22 * 60, schedTo = 6 * 60;         // minutes after midnight, phone time
     private volatile boolean open = false;                               // a segment is being written
     private final AtomicBoolean closing = new AtomicBoolean(false);
@@ -105,6 +108,7 @@ final class CctvRecorder implements VideoSink {
     /** New settings from the server: recording on/off, time window, upload conditions. */
     void setCfg(JSONObject j) {
         cfgRec = j.optBoolean("rec", true);
+        cfgReady = true;
         cfgSched = j.optBoolean("sched", false);
         schedFrom = minutes(j.optString("from", "22:00"), 22 * 60);
         schedTo = minutes(j.optString("to", "06:00"), 6 * 60);
@@ -114,7 +118,7 @@ final class CctvRecorder implements VideoSink {
 
     /** Recording is on, and (when a schedule is set) the phone clock is inside the window. */
     private boolean shouldRecord() {
-        if (!cfgRec) return false;
+        if (!cfgReady || !cfgRec) return false;
         if (!cfgSched) return true;
         Calendar c = Calendar.getInstance();
         int m = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE);
@@ -365,7 +369,8 @@ final class CctvRecorder implements VideoSink {
         }
         boolean good = release();
         if (good && part != null && part.length() > 0) {
-            if (!part.renameTo(new File(dir, name))) part.delete();
+            if (part.renameTo(new File(dir, name))) kickUpload();          // finished: send it to the CCTV group right away
+            else part.delete();
         } else if (part != null) {
             part.delete();
         }
@@ -406,9 +411,21 @@ final class CctvRecorder implements VideoSink {
     private void uploadLoop() {
         long wait = 30000;                        // leftovers of an earlier run go first
         while (!stopped) {
-            try { Thread.sleep(wait); } catch (InterruptedException ie) { return; }
+            synchronized (upWake) {
+                if (!kick) {
+                    try { upWake.wait(wait); } catch (InterruptedException ie) { return; }
+                }
+                kick = false;
+            }
             if (stopped) return;
             wait = uploadAll() ? UPLOAD_EVERY_MS : RETRY_MS;
+        }
+    }
+
+    private void kickUpload() {
+        synchronized (upWake) {
+            kick = true;
+            upWake.notifyAll();
         }
     }
 
