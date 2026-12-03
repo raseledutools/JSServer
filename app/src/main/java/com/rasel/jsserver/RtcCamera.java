@@ -76,6 +76,9 @@ final class RtcCamera {
     private Thread poller;
     private volatile String quality = "mid";
     private volatile boolean torchOn = false;
+    volatile boolean snapWanted = false;                   // CameraService asks for one colour picture (for the motion alert photo)
+    volatile byte[] snapJpeg;
+    volatile int snapRot;
     volatile MotionDetector motion;                        // set by CameraService before start(): looks at the live pictures for movement
     private final Set<String> audioPeers = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private boolean routed = false, oldSpeaker = false;
@@ -144,6 +147,18 @@ final class RtcCamera {
 
             try {                                       // motion detection: a few pictures a second, never in the way of the video
                 track.addSink(frame -> {
+                    if (snapWanted && !stopped) {
+                        snapWanted = false;
+                        org.webrtc.VideoFrame.I420Buffer sb = null;
+                        try {
+                            sb = frame.getBuffer().toI420();
+                            snapRot = frame.getRotation();
+                            snapJpeg = i420ToJpeg(sb);
+                        } catch (Throwable ignored) {
+                        } finally {
+                            if (sb != null) sb.release();
+                        }
+                    }
                     MotionDetector d = motion;
                     if (d == null || stopped || !d.wantFrame()) return;
                     org.webrtc.VideoFrame.I420Buffer b = null;
@@ -165,6 +180,27 @@ final class RtcCamera {
             stop();
             return false;
         }
+    }
+
+    /** One colour picture as JPEG (not yet rotated upright; see snapRot). */
+    private static byte[] i420ToJpeg(org.webrtc.VideoFrame.I420Buffer b) {
+        int w = b.getWidth(), h = b.getHeight();
+        byte[] nv = new byte[w * h * 3 / 2];
+        java.nio.ByteBuffer y = b.getDataY(), u = b.getDataU(), v = b.getDataV();
+        int ys = b.getStrideY(), us = b.getStrideU(), vs = b.getStrideV(), pos = 0;
+        for (int row = 0; row < h; row++) {
+            for (int col = 0; col < w; col++) nv[pos++] = y.get(row * ys + col);
+        }
+        for (int row = 0; row < h / 2; row++) {
+            for (int col = 0; col < w / 2; col++) {
+                nv[pos++] = v.get(row * vs + col);
+                nv[pos++] = u.get(row * us + col);
+            }
+        }
+        android.graphics.YuvImage yi = new android.graphics.YuvImage(nv, android.graphics.ImageFormat.NV21, w, h, null);
+        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(96 * 1024);
+        yi.compressToJpeg(new android.graphics.Rect(0, 0, w, h), 85, bo);
+        return bo.toByteArray();
     }
 
     /** Stops everything. Blocks while the camera closes: call it from a background thread. */

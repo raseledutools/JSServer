@@ -8,7 +8,10 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.ImageFormat;
+import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.YuvImage;
 import android.hardware.camera2.CameraAccessException;
@@ -35,6 +38,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.json.JSONObject;
@@ -99,6 +104,12 @@ public class CameraService extends Service {
     private volatile boolean torchWantedNow = false;
     private long lastMotionPost = 0;
     private Thread motionThread;
+    private volatile boolean motionPerson = true;          // owner: alarm only when a person is seen (else any movement)
+    private volatile boolean motionPhoto = true;           // owner: send a photo with the alert
+    private final ExecutorService motionExec = Executors.newSingleThreadExecutor();   // person check + photo upload, never on the camera thread
+    private final AtomicBoolean checking = new AtomicBoolean(false);
+    private PersonDetector personDet;
+    private long lastCheck = 0;
 
     /** True if a Telephone chat server answers on this port. Network call: never on the main thread. */
     private static boolean pingTel(int port) {
@@ -409,6 +420,8 @@ public class CameraService extends Service {
         motionDet.setEnabled(on);
         motionTorchWanted = j.optBoolean("motionTorch", true);
         motionHold = Math.max(5, Math.min(300, j.optInt("motionHold", 20)));
+        motionPerson = j.optBoolean("motionPerson", true);
+        motionPhoto = j.optBoolean("motionPhoto", true);
         if ((!on || !motionTorchWanted) && motionTorchActive) {          // switched off from the controller while the light is on
             motionTorchActive = false;
             JSONObject lc = lastCfg;
@@ -416,20 +429,103 @@ public class CameraService extends Service {
         }
     }
 
-    /** Called from the camera thread when something moved (two pictures in a row). Must be quick. */
+    /** Called from the camera thread when something moved (two pictures in a row). Must be quick: the real work runs on motionExec. */
     private void onMotion() {
         if (stopped || paused) return;
         long now = SystemClock.elapsedRealtime();
-        lastMotionAt = now;
-        if (now - lastMotionPost > 4000) {                               // the server sends one message per few minutes anyway
+        if (now - lastCheck < 1500) return;                              // look at most every 1.5 s while things keep moving
+        if (!checking.compareAndSet(false, true)) return;
+        lastCheck = now;
+        try {
+            motionExec.execute(() -> {
+                try { checkMotion(); } catch (Throwable ignored) { } finally { checking.set(false); }
+            });
+        } catch (Throwable e) {
+            checking.set(false);
+        }
+    }
+
+    /** Something moved: is it a person (if the owner wants that)? If so: photo + alert message + light. */
+    private void checkMotion() {
+        if (stopped || paused) return;
+        Bitmap bmp = null;
+        int people = 0;                                                  // 0 = unknown (plain motion)
+        if (motionPerson || motionPhoto) bmp = snapshot();
+        if (motionPerson) {
+            if (personDet == null) personDet = new PersonDetector(this);
+            int n = bmp != null ? personDet.count(bmp) : -1;
+            if (n == 0) return;                                          // a cat, a shadow, a curtain ...: no alarm
+            if (n > 0) people = n;                                       // -1 (no model / no picture): plain motion alarm as before
+        }
+        final long now = SystemClock.elapsedRealtime();
+        lastMotionAt = now;                                              // keeps the light on while the person is there
+        if (now - lastMotionPost > 4000) {                               // the server sends one message per motionGap anyway
             lastMotionPost = now;
-            final int pp = port;
-            new Thread(() -> postJson(pp, "/tel/cam/motion", "{}"), "cc-motion-post").start();   // never network on the camera thread
+            byte[] jpg = null;
+            if (motionPhoto && bmp != null) {
+                try {
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(96 * 1024);
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, bo);
+                    jpg = bo.toByteArray();
+                } catch (Throwable ignored) {
+                }
+            }
+            postAlert(port, people, jpg);
         }
         if (motionTorchWanted && !motionTorchActive) {
             motionTorchActive = true;
             final JSONObject lc = lastCfg;
-            if (lc != null) new Thread(() -> applyCfg(lc), "cc-motion-on").start();
+            if (lc != null) applyCfg(lc);
+        }
+    }
+
+    /** One colour picture of the camera right now, upright. Null when none is available. */
+    private Bitmap snapshot() {
+        try {
+            byte[] jpg;
+            int rot;
+            if (rtcMode) {
+                RtcCamera rc = rtcCam;
+                if (rc == null) return null;
+                rc.snapJpeg = null;
+                rc.snapWanted = true;
+                long end = SystemClock.elapsedRealtime() + 1500;
+                while (rc.snapJpeg == null && SystemClock.elapsedRealtime() < end) Thread.sleep(40);
+                jpg = rc.snapJpeg;
+                rot = rc.snapRot;
+            } else {
+                synchronized (lock) { jpg = latest; }
+                rot = rotation;
+            }
+            if (jpg == null) return null;
+            Bitmap b = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+            if (b == null || rot % 360 == 0) return b;
+            Matrix m = new Matrix();
+            m.postRotate(rot);
+            return Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** Tells the chat server (this phone) about the alert: with a JPEG body it becomes a photo message in the CCTV group. Blocking: not on the main thread. */
+    private static void postAlert(int p, int people, byte[] jpg) {
+        if (p <= 0) return;
+        HttpURLConnection c = null;
+        try {
+            byte[] b = jpg != null ? jpg : "{}".getBytes("UTF-8");
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/motion?n=" + Math.max(0, people)).openConnection();
+            c.setConnectTimeout(2000);
+            c.setReadTimeout(15000);
+            c.setDoOutput(true);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Content-Type", jpg != null ? "image/jpeg" : "application/json");
+            c.setFixedLengthStreamingMode(b.length);
+            c.getOutputStream().write(b);
+            c.getResponseCode();
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.disconnect();
         }
     }
 
@@ -978,6 +1074,8 @@ public class CameraService extends Service {
         try { if (cfgThread != null) cfgThread.interrupt(); } catch (Throwable ignored) { }
         try { if (watchThread != null) watchThread.interrupt(); } catch (Throwable ignored) { }
         try { if (motionThread != null) motionThread.interrupt(); } catch (Throwable ignored) { }
+        try { motionExec.shutdownNow(); } catch (Throwable ignored) { }
+        try { if (personDet != null) personDet.close(); } catch (Throwable ignored) { }
         final RtcCamera rc = rtcCam;
         rtcCam = null;
         if (rc != null) new Thread(rc::stop, "cc-rtc-stop").start();       // closing the camera can take a moment

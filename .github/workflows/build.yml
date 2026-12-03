@@ -26,6 +26,13 @@ jobs:
           mkdir -p app/libnode
           unzip -q nm.zip -d app/libnode
 
+      - name: Download person detection model (CCTV motion alarm)
+        run: |
+          mkdir -p app/src/main/assets/models
+          curl -fL --retry 4 --retry-delay 3 -o app/src/main/assets/models/person.tflite \
+            https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite
+          test "$(stat -c %s app/src/main/assets/models/person.tflite)" -gt 1000000
+
       - name: Install NDK + CMake
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"

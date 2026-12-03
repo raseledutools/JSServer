@@ -68,7 +68,12 @@ android {
         jniLibs {
             useLegacyPackaging = true      // compress .so files -> much smaller APK
             pickFirsts += '**/libnode.so'
+            pickFirsts += '**/libc++_shared.so'
         }
+    }
+
+    androidResources {
+        noCompress += 'tflite'          // the person model is memory-mapped
     }
 
     compileOptions {
@@ -82,4 +87,6 @@ dependencies {
     implementation 'com.github.mwiede:jsch:0.2.17'
     // WebRTC (org.webrtc): smooth CC Camera video, hardware H.264/VP8 encoding
     implementation 'io.github.webrtc-sdk:android:125.6422.06'
+    // on-device person detection for the CCTV motion alarm (model file: assets/models/person.tflite, downloaded by CI)
+    implementation 'com.google.mediapipe:tasks-vision:0.10.14'
 }
