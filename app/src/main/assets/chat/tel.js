@@ -795,15 +795,93 @@ module.exports = function createTelephone(opt) {
   // Motion seen by the camera phone (127.0.0.1 only): one alert message in the CCTV group (members' phones get a notification from it),
   // at most one per motionGap seconds. The torch itself is switched by the app on the camera phone.
   let lastMotionMsg = 0;
-  function alertText(n) {
+  function alertText(n, names) {
     const t = new Date(Date.now() + 6 * 3600000);          // Bangladesh time (UTC+6), whatever the phone's zone is
     const pad = (x) => String(x).padStart(2, '0');
     const hh = t.getUTCHours(), ap = hh >= 12 ? 'PM' : 'AM';
-    return '🚨 CCTV: ' + (n > 0 ? 'মানুষ ধরা পড়েছে' + (n > 1 ? ' (' + n + ' জন)' : '') : 'সামনে নড়াচড়া ধরা পড়েছে')
+    const who = names
+      ? names + ' ধরা পড়েছেন' + (n > 0 && n > names.split(', ').length ? ' (সাথে আরও ' + (n - names.split(', ').length) + ' জন)' : '')
+      : n > 0 ? 'মানুষ ধরা পড়েছে' + (n > 1 ? ' (' + n + ' জন)' : '') : 'সামনে নড়াচড়া ধরা পড়েছে';
+    return '🚨 CCTV: ' + who
       + ' (' + pad(hh % 12 || 12) + ':' + pad(t.getUTCMinutes()) + ':' + pad(t.getUTCSeconds()) + ' ' + ap + ')'
       + (camCfg.motionTorch ? ' · লাইট জ্বলেছে' : '');
   }
-  // POST /tel/cam/motion?n=<people seen, 0 = unknown>: body is either a JPEG (photo of the moment, sent as an image message) or JSON / empty (text only).
+
+  // ---- Named / allowed people. The camera phone sends the appearance (embedding) of every person in an alert photo (header X-Emb,
+  // base64 int8 vectors, biggest person first); we keep them per photo message for a while. When the owner long-presses that photo in
+  // the CCTV group and gives it a name, or allows it, that person's embedding is saved here. The camera app reads the list
+  // (GET /tel/cam/people, 127.0.0.1 only) and matches every person it sees: allowed -> no photo / no alarm, named -> alert uses the name.
+  const PEOPLE_FILE = path.join(DIR, 'cctv_people.json');
+  const EMB_FILE = path.join(DIR, 'cctv_emb.json');
+  const MATCH = 0.80;                                       // same threshold as the app (cosine similarity)
+  let people = [];                                          // { id, name, allow, e: [base64 ...], ts }
+  let embByMsg = {};                                        // message id -> [base64 ...]
+  try { const a = JSON.parse(fs.readFileSync(PEOPLE_FILE, 'utf8')); if (Array.isArray(a)) people = a; } catch (e) {}
+  try { const o = JSON.parse(fs.readFileSync(EMB_FILE, 'utf8')); if (o && typeof o === 'object') embByMsg = o; } catch (e) {}
+  const savePeople = () => fs.writeFile(PEOPLE_FILE, JSON.stringify(people), () => {});
+  const saveEmb = () => fs.writeFile(EMB_FILE, JSON.stringify(embByMsg), () => {});
+  const unpackEmb = (s) => { const b = Buffer.from(String(s), 'base64'); const v = new Float64Array(b.length); for (let i = 0; i < b.length; i++) v[i] = (b[i] << 24 >> 24) / 127; return v; };
+  function cosine(a, b) {
+    if (a.length !== b.length || !a.length) return 0;
+    let d = 0, na = 0, nb = 0;
+    for (let i = 0; i < a.length; i++) { d += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+    return na && nb ? d / Math.sqrt(na * nb) : 0;
+  }
+  function findPerson(b64) {
+    const v = unpackEmb(b64); let best = null, bs = MATCH;
+    people.forEach((p) => p.e.forEach((x) => { const s = cosine(v, unpackEmb(x)); if (s >= bs) { bs = s; best = p; } }));
+    return best;
+  }
+  function rememberEmb(id, list) {
+    embByMsg[id] = list;
+    const ids = Object.keys(embByMsg);
+    if (ids.length > 80) ids.slice(0, ids.length - 80).forEach((k) => { delete embByMsg[k]; });
+    saveEmb();
+  }
+  function parseEmbHeader(req) {
+    const h = String(req.headers['x-emb'] || '');
+    return h.split(',').map((s) => s.trim()).filter((s) => /^[A-Za-z0-9+/=]{200,3000}$/.test(s)).slice(0, 3);
+  }
+  // POST /tel/cam/person { id: <photo message id>, name: '...', allow: bool } (owner only). Saves the biggest person of that photo.
+  function personSet(res, me, d, req) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    const list = embByMsg[String(d.id || '')];
+    if (!list || !list.length) return fail(res, 404, 'no person data');
+    const name = clean(d.name, 40), allow = d.allow === true;
+    if (!name && !allow) return fail(res, 400, 'name or allow');
+    const ex = findPerson(list[0]);
+    if (ex) {
+      ex.name = name || ex.name; ex.allow = allow;
+      if (ex.e.indexOf(list[0]) < 0) ex.e = ex.e.concat([list[0]]).slice(-8);
+    } else {
+      people.push({ id: newId(), name, allow, e: [list[0]], ts: Date.now() });
+    }
+    savePeople();
+    json(res, 200, { ok: true, name: name || (ex && ex.name) || '', allow, known: !!ex });
+  }
+  // GET /tel/cam/people (127.0.0.1 only): what the camera app matches against.
+  function peopleGet(req, res) {
+    if (!isLocal(req)) return fail(res, 403, 'local only');
+    json(res, 200, people.map((p) => ({ n: p.name, a: !!p.allow, e: p.e })));
+  }
+  // POST /tel/cam/person-del { id: <photo message id> } (owner only): forget the person that photo shows.
+  function personDel(res, me, d, req) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    const list = embByMsg[String(d.id || '')];
+    const ex = list && list.length ? findPerson(list[0]) : null;
+    if (!ex) return fail(res, 404, 'unknown person');
+    people = people.filter((p) => p !== ex);
+    savePeople();
+    json(res, 200, { ok: true });
+  }
+  // GET /tel/cam/who?id=<photo message id> (owner only): is the person of this photo already named / allowed?
+  function personWho(res, me, u, req) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    const list = embByMsg[clean(u.searchParams.get('id'), 40)];
+    const ex = list && list.length ? findPerson(list[0]) : null;
+    json(res, 200, { has: !!(list && list.length), name: ex ? ex.name : '', allow: ex ? !!ex.allow : false, known: !!ex });
+  }
+  // POST /tel/cam/motion?n=<people seen, 0 = unknown>&names=<named people>: body is either a JPEG (photo of the moment, sent as an image message) or JSON / empty (text only).
   function camMotion(req, res, u) {
     if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
     const now = Date.now();
@@ -813,7 +891,8 @@ module.exports = function createTelephone(opt) {
     if (!ensureCctv()) { req.resume(); return fail(res, 409, 'no users yet'); }
     lastMotionMsg = now;
     const n = Math.max(0, Math.min(30, parseInt(u.searchParams.get('n'), 10) || 0));
-    const text = alertText(n);
+    const text = alertText(n, clean(u.searchParams.get('names'), 120));
+    const embs = parseEmbHeader(req);
     const sendText = () => { const m = { from: CCTV_USER, to: CCTV, type: 'text', text, alert: true }; addMsg(m); json(res, 200, { ok: true, id: m.id }); };
     if (String(req.headers['content-type'] || '').indexOf('image/') !== 0) {
       return readJson(req, res, () => sendText());
@@ -822,7 +901,9 @@ module.exports = function createTelephone(opt) {
       if (!file.image) { opt.removeFile(file.stored); return sendText(); }        // not a picture after all: text only
       delete file.image;
       const m = { from: CCTV_USER, to: CCTV, type: 'image', text, file, alert: true };
+      if (embs.length) m.person = true;                                           // the photo can be named / allowed (long press)
       addMsg(m);
+      if (embs.length) rememberEmb(m.id, embs);
       json(res, 200, { ok: true, id: m.id });
       setImmediate(pump);                                                          // the normal Drive queue moves it off the phone
     });
@@ -961,6 +1042,7 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'cam/rec') { camRec(req, res, u); return true; }
     if (req.method === 'GET' && op === 'cam/cfg') { cfgGet(req, res, u); return true; }
     if (req.method === 'POST' && op === 'cam/motion') { camMotion(req, res, u); return true; }
+    if (req.method === 'GET' && op === 'cam/people') { peopleGet(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/state') { camStateSet(req, res); return true; }
     if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
     if (req.method === 'GET' && op === 'cam/rtc/next') { rtcNext(req, res, u); return true; }
@@ -971,6 +1053,9 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'GET' && op.startsWith('dltoken/')) { dltoken(req, res, me, decodeURIComponent(op.slice(8))); return true; }
     if ((req.method === 'GET' || req.method === 'HEAD') && op.startsWith('dlf/')) { dlf(req, res, me, decodeURIComponent(op.slice(4))); return true; }
     if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d, req)); return true; }
+    if (req.method === 'POST' && op === 'cam/person') { readJson(req, res, (d) => personSet(res, me, d, req)); return true; }
+    if (req.method === 'POST' && op === 'cam/person-del') { readJson(req, res, (d) => personDel(res, me, d, req)); return true; }
+    if (req.method === 'GET' && op === 'cam/who') { personWho(res, me, u, req); return true; }
     if (req.method === 'POST' && op === 'cam/rtc') { readJson(req, res, (d) => rtcOffer(res, me, d, req)); return true; }
     if (req.method === 'GET' && op === 'cam/frame') { camFrame(req, res, me, u); return true; }
     if (req.method === 'GET' && op === 'cam/stream') { camStream(req, res, me); return true; }

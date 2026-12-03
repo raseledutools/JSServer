@@ -9,6 +9,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.net.Uri;
@@ -37,7 +39,8 @@ import java.util.Set;
  */
 public class PushService extends Service {
     static final String ACT_DECLINE = "com.rasel.jsserver.PUSH_DECLINE";
-    private static final String CH_SERVICE = "push_service", CH_MSG = "push_msg", CH_CALL = "push_call", CH_ALERT = "push_alert";
+    static final String ACT_SIREN_STOP = "com.rasel.jsserver.SIREN_STOP";
+    private static final String CH_SERVICE = "push_service", CH_MSG = "push_msg", CH_CALL = "push_call", CH_ALERT = "push_alert2";
     private static final int ID_SERVICE = 90, ID_CALL = 91;
 
     /** true while the chat screen is on top: the page itself shows messages and the call screen then */
@@ -84,6 +87,7 @@ public class PushService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         startAsForeground();
+        if (intent != null && ACT_SIREN_STOP.equals(intent.getAction())) Siren.stop();
         if (intent != null && ACT_DECLINE.equals(intent.getAction())) {
             final String id = intent.getStringExtra("id");
             cancelCall();
@@ -337,20 +341,67 @@ public class PushService extends Service {
                 if (alert) {
                     ch.setVibrationPattern(new long[]{0, 500, 250, 500, 250, 800});
                     ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                    ch.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
-                            new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
+                    ch.setSound(null, null);                             // the siren (Siren.java) is the sound
+                    ch.setBypassDnd(true);
                 }
                 nm.createNotificationChannel(ch);
             }
+            // CCTV alert on the controller phone: siren + full-screen picture (over the lock screen, app closed or not).
+            // The camera phone itself only gets the normal notification.
+            final boolean loud = alert && !CameraService.running;
+            Bitmap bm = alert && "image".equals(m.optString("type")) ? alertPicture(m) : null;
+            Intent ai = new Intent(this, AlertActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra("text", m.optString("text", "")).putExtra("chat", chat);
+            if (bm != null) ai.putExtra("img", new java.io.File(getCacheDir(), "alert.jpg").getAbsolutePath());
+            PendingIntent alertPi = PendingIntent.getActivity(this, 40, ai, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, chId) : new Notification.Builder(this);
             b.setSmallIcon(android.R.drawable.stat_notify_chat).setContentTitle(title).setContentText(preview(m))
                     .setStyle(new Notification.BigTextStyle().bigText(preview(m)))
                     .setAutoCancel(true).setCategory(alert ? Notification.CATEGORY_ALARM : Notification.CATEGORY_MESSAGE)
                     .setVisibility(alert ? Notification.VISIBILITY_PUBLIC : Notification.VISIBILITY_PRIVATE)
-                    .setContentIntent(openApp(false, chat)).setWhen(m.optLong("ts", System.currentTimeMillis())).setShowWhen(true);
+                    .setContentIntent(alert ? alertPi : openApp(false, chat)).setWhen(m.optLong("ts", System.currentTimeMillis())).setShowWhen(true);
+            if (bm != null) {                                            // expanded notification = the whole photo
+                b.setLargeIcon(bm).setStyle(new Notification.BigPictureStyle().bigPicture(bm).setSummaryText(preview(m)));
+            }
+            if (loud) {
+                Intent st = new Intent(this, PushService.class).setAction(ACT_SIREN_STOP);
+                PendingIntent stPi = PendingIntent.getService(this, 41, st, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                b.setFullScreenIntent(alertPi, true).setPriority(Notification.PRIORITY_MAX)
+                        .setDeleteIntent(stPi).addAction(new Notification.Action.Builder(null, "🔇 সাইরেন বন্ধ", stPi).build());
+            }
             if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_HIGH).setDefaults(Notification.DEFAULT_ALL);
             nm.notify(1000 + Math.abs(chat.hashCode() % 5000), b.build());
+            if (loud) {
+                Siren.start(this);
+                if (Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this)) {   // phone in use: open the full screen right away
+                    try { startActivity(ai); } catch (Throwable ignored) { }
+                }
+            }
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** The photo of an alert (still on the server phone for the first minutes): downloaded, kept as cache/alert.jpg for the full-screen page. Null if not reachable. */
+    private Bitmap alertPicture(JSONObject m) {
+        try {
+            JSONObject f = m.optJSONObject("file"), s = session();
+            if (f == null || s == null) return null;
+            String stored = f.optString("stored", "");
+            if (stored.isEmpty()) return null;
+            HttpURLConnection c = (HttpURLConnection) new URL(s.optString("base", "") + "/files/" + URLEncoder.encode(stored, "UTF-8").replace("+", "%20")).openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(12000);
+            if (c.getResponseCode() != 200) return null;
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int r;
+            try (java.io.InputStream in = c.getInputStream()) { while ((r = in.read(buf)) > 0) bo.write(buf, 0, r); }
+            c.disconnect();
+            byte[] jpg = bo.toByteArray();
+            try (java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(getCacheDir(), "alert.jpg"))) { fo.write(jpg); }
+            return BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+        } catch (Throwable e) {
+            return null;
         }
     }
 

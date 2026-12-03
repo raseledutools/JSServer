@@ -470,6 +470,8 @@ public class CameraService extends Service {
         }
         Bitmap bmp = null;
         int people = 0;                                                  // 0 = unknown (plain motion)
+        java.util.List<float[]> embs = new java.util.ArrayList<>();      // who is in the picture (for naming / allowing it later)
+        String names = "";                                               // people the owner has named
         if (motionPerson || motionPhoto) bmp = snapshot();
         if (motionPerson) {
             if (personDet == null) personDet = new PersonDetector(this);
@@ -491,6 +493,35 @@ public class CameraService extends Service {
                 }
             }
             if (n > 0) people = n;                                       // -1 (no model / no picture): plain motion alarm as before
+            if (n > 0) {
+                embs = personDet.lastEmbeddings();
+                if (!embs.isEmpty()) {
+                    // named / allowed people (set by the owner from the CCTV group photo): allowed ones raise no alarm, named ones are called by name
+                    int allowed = 0;
+                    java.util.LinkedHashSet<String> nm = new java.util.LinkedHashSet<>();
+                    org.json.JSONArray known = fetchPeople(port);
+                    for (float[] e : embs) {
+                        org.json.JSONObject best = null; double bs = PersonDetector.MATCH;
+                        for (int i = 0; known != null && i < known.length(); i++) {
+                            org.json.JSONObject k = known.optJSONObject(i);
+                            org.json.JSONArray ks = k == null ? null : k.optJSONArray("e");
+                            for (int j = 0; ks != null && j < ks.length(); j++) {
+                                double s = PersonDetector.cosine(e, PersonDetector.unpack(ks.optString(j)));
+                                if (s >= bs) { bs = s; best = k; }
+                            }
+                        }
+                        if (best == null) continue;
+                        if (best.optBoolean("a", false)) allowed++;
+                        else if (best.optString("n", "").length() > 0) nm.add(best.optString("n"));
+                    }
+                    if (allowed >= n) {                                  // only allowed people in front of the camera: no photo, no alarm
+                        if (lightJustOn) lastMotionAt = SystemClock.elapsedRealtime() - motionHold * 1000L + 3000;
+                        return;
+                    }
+                    people = n - allowed;
+                    names = android.text.TextUtils.join(", ", nm);
+                }
+            }
         }
         final long now = SystemClock.elapsedRealtime();
         lastMotionAt = now;                                              // keeps the light on while the person is there
@@ -507,7 +538,7 @@ public class CameraService extends Service {
                 } catch (Throwable ignored) {
                 }
             }
-            postAlert(port, people, jpg);
+            postAlert(port, people, jpg, names, jpg != null ? embs : null);
         }
         if (motionTorchWanted && !motionTorchActive) {
             motionTorchActive = true;
@@ -603,13 +634,43 @@ public class CameraService extends Service {
         }
     }
 
-    /** Tells the chat server (this phone) about the alert: with a JPEG body it becomes a photo message in the CCTV group. Blocking: not on the main thread. */
-    private static void postAlert(int p, int people, byte[] jpg) {
+    /** Named / allowed people kept by the chat server (this phone): [{n: name, a: allowed, e: [base64 embeddings]}], null when unavailable. Blocking. */
+    private static org.json.JSONArray fetchPeople(int p) {
+        if (p <= 0) return null;
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/people").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(3000);
+            if (c.getResponseCode() != 200) return null;
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            java.io.InputStream in = c.getInputStream();
+            while ((r = in.read(buf)) > 0) bo.write(buf, 0, r);
+            return new org.json.JSONArray(bo.toString("UTF-8"));
+        } catch (Throwable e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Tells the chat server (this phone) about the alert: with a JPEG body it becomes a photo message in the CCTV group.
+     *  names = people the owner named (shown in the text); embs = appearance of the people in the photo, so the owner can name / allow them. Blocking: not on the main thread. */
+    private static void postAlert(int p, int people, byte[] jpg, String names, java.util.List<float[]> embs) {
         if (p <= 0) return;
         HttpURLConnection c = null;
         try {
             byte[] b = jpg != null ? jpg : "{}".getBytes("UTF-8");
-            c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/motion?n=" + Math.max(0, people)).openConnection();
+            String q = "n=" + Math.max(0, people);
+            if (names != null && names.length() > 0) q += "&names=" + java.net.URLEncoder.encode(names, "UTF-8");
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/motion?" + q).openConnection();
+            if (embs != null && !embs.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                for (float[] e : embs) { if (sb.length() > 0) sb.append(','); sb.append(PersonDetector.pack(e)); }
+                c.setRequestProperty("X-Emb", sb.toString());
+            }
             c.setConnectTimeout(2000);
             c.setReadTimeout(15000);
             c.setDoOutput(true);

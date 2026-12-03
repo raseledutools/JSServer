@@ -32,6 +32,10 @@ jobs:
           curl -fL --retry 4 --retry-delay 3 -o app/src/main/assets/models/person.tflite \
             https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite
           test "$(stat -c %s app/src/main/assets/models/person.tflite)" -gt 1000000
+          # appearance embedding of a person crop: lets the camera tell a named / allowed person from a stranger
+          curl -fL --retry 4 --retry-delay 3 -o app/src/main/assets/models/embedder.tflite \
+            https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/1/mobilenet_v3_small.tflite
+          test "$(stat -c %s app/src/main/assets/models/embedder.tflite)" -gt 500000
 
       - name: Install NDK + CMake
         run: |

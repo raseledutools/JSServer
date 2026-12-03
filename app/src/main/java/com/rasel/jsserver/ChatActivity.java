@@ -379,6 +379,7 @@ public class ChatActivity extends Activity {
     protected void onResume() {
         super.onResume();
         PushService.appVisible = true;
+        Siren.stop();                                  // opening the chat = the alert has been seen
         PushService.ensure(this);
         try {
             ((android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancelAll();   // what you just opened is no longer news

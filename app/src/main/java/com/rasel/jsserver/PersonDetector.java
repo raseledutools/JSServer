@@ -16,7 +16,14 @@ import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetectorResult;
 
 import com.google.mediapipe.tasks.components.containers.Detection;
 
+import com.google.mediapipe.tasks.vision.imageembedder.ImageEmbedder;
+import com.google.mediapipe.tasks.vision.imageembedder.ImageEmbedderResult;
+
+import android.graphics.RectF;
+
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 /**
  * Finds people in a picture, on the phone itself (no internet, nothing leaves the phone). Uses the small EfficientDet-Lite0 model
@@ -25,6 +32,7 @@ import java.util.Collections;
  */
 final class PersonDetector {
     private static final String MODEL = "models/person.tflite";
+    private static final String EMB_MODEL = "models/embedder.tflite";
     private static final int MAX_SIDE = 640;
 
     private final Context app;
@@ -74,6 +82,7 @@ final class PersonDetector {
      *  dark = the scene is dark: the picture is brightened first and a lower score is accepted (people seen from behind or in shadow score low). */
     synchronized int count(Bitmap src, boolean dark) {
         if (failed || src == null) return -1;
+        lastEmbs = new ArrayList<>();
         try {
             if (det == null) {
                 BaseOptions base = BaseOptions.builder().setModelAssetPath(MODEL).build();
@@ -98,13 +107,22 @@ final class PersonDetector {
             }
             MPImage img = new BitmapImageBuilder(b).build();
             ObjectDetectorResult r = det.detect(img);
-            if (b != src) b.recycle();
-            if (r == null) return 0;
+            lastEmbs = new ArrayList<>();
+            if (r == null) { if (b != src) b.recycle(); return 0; }
             float min = dark ? 0.30f : 0.40f;
             int n = 0;
+            List<Detection> hits = new ArrayList<>();
             for (Detection d : r.detections()) {
-                if (!d.categories().isEmpty() && d.categories().get(0).score() >= min) n++;
+                if (!d.categories().isEmpty() && d.categories().get(0).score() >= min) { n++; hits.add(d); }
             }
+            // biggest (= closest) person first; the owner names / allows that one from the photo
+            Collections.sort(hits, (x, y) -> Float.compare(area(y.boundingBox()), area(x.boundingBox())));
+            for (int i = 0; i < hits.size() && i < MAX_EMB; i++) {
+                float[] e = embedCrop(b, hits.get(i).boundingBox());
+                if (e == null) break;                                  // embedder not available: plain person count only
+                lastEmbs.add(e);
+            }
+            if (b != src) b.recycle();
             return n;
         } catch (Throwable e) {                 // missing model file, unsupported phone, out of memory ...
             failed = true;
@@ -113,8 +131,74 @@ final class PersonDetector {
         }
     }
 
+    // ---- who is it: appearance embedding of each person's crop (MobileNetV3, 1024 numbers, L2-normalised) ----
+
+    static final int MAX_EMB = 3;
+    static final float MATCH = 0.80f;                  // cosine similarity at or above this = same person
+    private ImageEmbedder emb;
+    private boolean embFailed = false;
+    private List<float[]> lastEmbs = new ArrayList<>();
+
+    private static float area(RectF r) { return Math.max(0f, r.width()) * Math.max(0f, r.height()); }
+
+    /** Embeddings of the people found by the last count(), biggest first (may be shorter than the count, or empty). */
+    synchronized List<float[]> lastEmbeddings() { return new ArrayList<>(lastEmbs); }
+
+    private float[] embedCrop(Bitmap b, RectF r) {
+        if (embFailed) return null;
+        Bitmap crop = null;
+        try {
+            if (emb == null) {
+                BaseOptions base = BaseOptions.builder().setModelAssetPath(EMB_MODEL).build();
+                emb = ImageEmbedder.createFromOptions(app, ImageEmbedder.ImageEmbedderOptions.builder()
+                        .setBaseOptions(base).setRunningMode(RunningMode.IMAGE).setL2Normalize(true).build());
+            }
+            int x = Math.max(0, Math.round(r.left)), y = Math.max(0, Math.round(r.top));
+            int w = Math.min(b.getWidth() - x, Math.round(r.width())), h = Math.min(b.getHeight() - y, Math.round(r.height()));
+            if (w < 24 || h < 24) return null;
+            crop = Bitmap.createBitmap(b, x, y, w, h);
+            ImageEmbedderResult er = emb.embed(new BitmapImageBuilder(crop).build());
+            float[] v = er.embeddingResult().embeddings().get(0).floatEmbedding();
+            return v == null || v.length == 0 ? null : v;
+        } catch (Throwable e) {
+            embFailed = true;                          // no model / unsupported phone: alarms keep working without names
+            try { if (emb != null) emb.close(); } catch (Throwable ignored) { }
+            emb = null;
+            return null;
+        } finally {
+            if (crop != null && crop != b) crop.recycle();
+        }
+    }
+
+    static double cosine(float[] a, float[] b) {
+        if (a == null || b == null || a.length != b.length) return 0;
+        double d = 0, na = 0, nb = 0;
+        for (int i = 0; i < a.length; i++) { d += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+        return na == 0 || nb == 0 ? 0 : d / Math.sqrt(na * nb);
+    }
+
+    /** float embedding -> int8 (x127) -> Base64, ~1.4 KB. */
+    static String pack(float[] v) {
+        byte[] q = new byte[v.length];
+        for (int i = 0; i < v.length; i++) q[i] = (byte) Math.max(-127, Math.min(127, Math.round(v[i] * 127f)));
+        return android.util.Base64.encodeToString(q, android.util.Base64.NO_WRAP);
+    }
+
+    static float[] unpack(String s) {
+        try {
+            byte[] q = android.util.Base64.decode(s, android.util.Base64.NO_WRAP);
+            float[] v = new float[q.length];
+            for (int i = 0; i < q.length; i++) v[i] = q[i] / 127f;
+            return v;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
     synchronized void close() {
         try { if (det != null) det.close(); } catch (Throwable ignored) { }
         det = null;
+        try { if (emb != null) emb.close(); } catch (Throwable ignored) { }
+        emb = null;
     }
 }

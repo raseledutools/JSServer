@@ -2121,12 +2121,36 @@ function msgMenu(m) {
   });
   d.add(er);
   d.btn('↩  Reply', 'primary', function () { setReply(m); });
+  if (m.person && m.type === 'image') {                       // CCTV alert photo: name the person / allow him (no more photos of him)
+    d.btn('🏷  নাম দিন (পরে এই নামে নোটিফিকেশন)', 'primary', function () { personDialog(m, false); });
+    d.btn('✅  Allow (এই ব্যক্তির ছবি আর পাঠাবে না)', 'outline', function () { personDialog(m, true); });
+    d.btn('↩️  চেনা তালিকা থেকে বাদ দিন', 'outline', function () {
+      api('cam/person-del', { id: m.id }).then(function () { toast('বাদ দেওয়া হয়েছে'); })
+        .catch(function (e) { toast(e && e.message === 'unknown person' ? 'এই ব্যক্তি তালিকায় নেই' : e && e.message === 'owner only' ? 'শুধু মালিক পারবেন' : 'হয়নি। আবার চেষ্টা করুন।'); });
+    });
+  }
   if (m.text) d.btn('⧉  Copy', 'outline', function () { copyText(m.text); });
   d.btn('➡  Forward', 'outline', function () { forwardPicker(m); });
   d.btn(inSet(L.starred, m.id) ? '☆  Unstar' : '⭐  Star', 'outline', function () { toggleSet(L.starred, m.id); refresh(); });
   d.btn('🗑  Delete for me', 'outline', function () { L.hidden.push(m.id); saveLocal(); refresh(); });
   if (m.from === me) d.btn('🚫  Delete for everyone', 'red', function () { act('delete', { id: m.id }); });
   d.btn('Cancel', 'ghost', function () {});
+}
+function personDialog(m, allow) {
+  var d = dialog(allow ? '✅ Allow করুন' : '🏷 ছবির নাম দিন', allow
+    ? 'এই ব্যক্তি ক্যামেরার সামনে এলে আর ছবি তুলে পাঠানো হবে না। নাম দিতে পারেন (ঐচ্ছিক)।'
+    : 'এই ব্যক্তিকে ক্যামেরার সামনে দেখলেই এই নামে নোটিফিকেশন যাবে।');
+  var inp = h('input', { type: 'text', placeholder: 'নাম', maxlength: 40, autocomplete: 'off', 'aria-label': 'নাম' });
+  d.add(inp);
+  d.btn('সেভ করুন', 'primary', function () {
+    var n = inp.value.trim();
+    if (!allow && !n) { toast('নাম লিখুন'); return; }
+    d.close();
+    api('cam/person', { id: m.id, name: n, allow: !!allow }).then(function () { toast(allow ? 'Allow করা হয়েছে' : 'নাম সেভ হয়েছে'); })
+      .catch(function (e) { toast(e && e.message === 'owner only' ? 'শুধু মালিক পারবেন' : e && e.message === 'no person data' ? 'এই ছবিতে ব্যক্তির তথ্য নেই (পুরনো ছবি)' : 'হয়নি। আবার চেষ্টা করুন।'); });
+  }, true);
+  d.btn('Cancel', 'ghost', function () {});
+  setTimeout(function () { try { inp.focus(); } catch (e) {} }, 50);
 }
 function copyText(t) {
   var fallback = function () { var a = h('textarea'); a.value = t; document.body.appendChild(a); a.select(); try { document.execCommand('copy'); toast('Copied'); } catch (e) {} a.remove(); };
