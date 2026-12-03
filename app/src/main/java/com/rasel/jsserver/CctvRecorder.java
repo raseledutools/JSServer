@@ -3,6 +3,11 @@ package com.rasel.jsserver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Typeface;
 import android.media.Image;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -38,8 +43,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * CCTV recording. Hooked on the WebRTC camera track (RtcCamera): every frame is scaled down to ~640 wide, ~10 fps and
- * written by the hardware H.264 encoder into 15 minute mp4 segments in the app's private folder.
+ * CCTV recording. Hooked on the WebRTC camera track (RtcCamera): every frame is scaled down to ~640 wide, ~10 fps, stamped with the
+ * exact date and time, and written by the hardware H.264 encoder into 60 minute mp4 segments in the app's private folder.
  * Each finished segment (schedule window over, 15 min full, camera stopped, or leftovers at the next start) is posted at once
  * to the local chat server (POST 127.0.0.1 /tel/cam/rec). The server puts each one into the "CCTV" group and moves it to
  * Drive; the phone copy is deleted as soon as the server has accepted it.
@@ -50,8 +55,8 @@ final class CctvRecorder implements VideoSink {
 
     private static final int MAX_W = 640;
     private static final int FPS = 10;
-    private static final int BITRATE = 450000;                         // ~50 MB per 15 min
-    private static final long SEGMENT_MS = 15L * 60 * 1000;
+    private static final int BITRATE = 450000;                         // ~200 MB per hour
+    private static final long SEGMENT_MS = 60L * 60 * 1000;            // one file per hour; a schedule shorter than that gives one file as long as the schedule
     private static final long UPLOAD_EVERY_MS = 30L * 60 * 1000;         // safety look-around; every finished segment wakes the uploader at once
     private static final long RETRY_MS = 10L * 60 * 1000;               // server / network not ready: try again later
     private static final long MIN_FREE_BYTES = 500L * 1024 * 1024;      // below this the oldest recordings on the phone are deleted
@@ -89,6 +94,12 @@ final class CctvRecorder implements VideoSink {
     private int segW, segH, rot;
     private double segAspect;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+
+    // the exact date and time written into the picture (phone clock), redrawn once a second
+    private final SimpleDateFormat stampFmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
+    private long stampSec = -1;
+    private int stampW, stampH, stampDispW;
+    private byte[] stampA, stampY;
 
     CctvRecorder(Context ctx, int port) {
         this.app = ctx.getApplicationContext();
@@ -267,6 +278,7 @@ final class CctvRecorder implements VideoSink {
                 copyPlane(i420.getDataY(), i420.getStrideY(), p[0], segW, segH);
                 copyPlane(i420.getDataU(), i420.getStrideU(), p[1], segW / 2, segH / 2);
                 copyPlane(i420.getDataV(), i420.getStrideV(), p[2], segW / 2, segH / 2);
+                try { stampTime(p, nowMs); } catch (Throwable ignored) { }      // never lose the picture because of the clock text
                 long us = Math.max(0, (frame.getTimestampNs() - firstNs) / 1000);
                 lastPtsUs = us;
                 codec.queueInputBuffer(idx, 0, segW * segH * 3 / 2, us, 0);
@@ -276,6 +288,77 @@ final class CctvRecorder implements VideoSink {
             scaled.release();
         }
         drain(false);
+    }
+
+    /** Renders the clock text once a second: upright text, white with a black edge (alpha + luma per pixel). */
+    private void buildStamp(long nowMs, int dispW) {
+        String text = stampFmt.format(new Date(nowMs));
+        float size = Math.max(12f, dispW / 26f);
+        Paint pt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        pt.setTypeface(Typeface.MONOSPACE);
+        pt.setTextSize(size);
+        Paint.FontMetrics fm = pt.getFontMetrics();
+        int w = (int) Math.ceil(pt.measureText(text)) + 6, h = (int) Math.ceil(fm.descent - fm.ascent) + 4;
+        Bitmap bm = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas cv = new Canvas(bm);
+        pt.setStyle(Paint.Style.STROKE);
+        pt.setStrokeWidth(Math.max(2f, size / 8f));
+        pt.setColor(Color.BLACK);
+        cv.drawText(text, 3, 2 - fm.ascent, pt);
+        pt.setStyle(Paint.Style.FILL);
+        pt.setColor(Color.WHITE);
+        cv.drawText(text, 3, 2 - fm.ascent, pt);
+        int[] px = new int[w * h];
+        bm.getPixels(px, 0, w, 0, 0, w, h);
+        bm.recycle();
+        byte[] a = new byte[w * h], y = new byte[w * h];
+        for (int i = 0; i < px.length; i++) {
+            a[i] = (byte) (px[i] >>> 24);
+            y[i] = (byte) (16 + ((px[i] >> 16) & 255) * 219 / 255);
+        }
+        stampA = a;
+        stampY = y;
+        stampW = w;
+        stampH = h;
+    }
+
+    /** Writes the clock into the top-left corner of the picture as the viewer will see it (the file is stored unrotated, players rotate it). */
+    private void stampTime(Image.Plane[] p, long nowMs) {
+        boolean side = rot == 90 || rot == 270;
+        int dispW = side ? segH : segW, dispH = side ? segW : segH;
+        long sec = nowMs / 1000;
+        if (sec != stampSec || dispW != stampDispW || stampA == null) {
+            buildStamp(nowMs, dispW);
+            stampSec = sec;
+            stampDispW = dispW;
+        }
+        ByteBuffer yb = p[0].getBuffer(), ub = p[1].getBuffer(), vb = p[2].getBuffer();
+        int yrs = p[0].getRowStride(), yps = p[0].getPixelStride();
+        int urs = p[1].getRowStride(), ups = p[1].getPixelStride();
+        int vrs = p[2].getRowStride(), vps = p[2].getPixelStride();
+        for (int oy = 0; oy < stampH; oy++) {
+            int dy = 6 + oy;
+            if (dy >= dispH) break;
+            for (int ox = 0; ox < stampW; ox++) {
+                int dx = 6 + ox;
+                if (dx >= dispW) break;
+                int i = oy * stampW + ox, a = stampA[i] & 255;
+                if (a == 0) continue;
+                int sx, sy;                                          // where this displayed pixel sits in the stored picture
+                if (rot == 90) { sx = dy; sy = segH - 1 - dx; }
+                else if (rot == 180) { sx = segW - 1 - dx; sy = segH - 1 - dy; }
+                else if (rot == 270) { sx = segW - 1 - dy; sy = dx; }
+                else { sx = dx; sy = dy; }
+                if (sx < 0 || sy < 0 || sx >= segW || sy >= segH) continue;
+                int yi = sy * yrs + sx * yps;
+                int d = yb.get(yi) & 255;
+                yb.put(yi, (byte) ((d * (255 - a) + (stampY[i] & 255) * a) / 255));
+                if (a > 96 && (sx & 1) == 0 && (sy & 1) == 0) {      // grey chroma under the letters: no colour fringes
+                    ub.put((sy / 2) * urs + (sx / 2) * ups, (byte) 128);
+                    vb.put((sy / 2) * vrs + (sx / 2) * vps, (byte) 128);
+                }
+            }
+        }
     }
 
     private static void copyPlane(ByteBuffer srcBuf, int srcStride, Image.Plane dstPlane, int w, int h) {
@@ -443,12 +526,13 @@ final class CctvRecorder implements VideoSink {
         }
     }
 
-    private static String caption(String name) {
-        // cctv_20261202_141500.mp4 -> "CCTV 2026-12-02 14:15"
+    private static String caption(String name, long endMs) {
+        // cctv_20261202_141500.mp4 (last written 15:15) -> "CCTV 2026-12-02 14:15 – 15:15"
         try {
             String d = name.substring(5, 13), t = name.substring(14, 20);
+            String end = endMs > 0 ? " – " + new SimpleDateFormat("HH:mm", Locale.US).format(new Date(endMs)) : "";
             return "CCTV " + d.substring(0, 4) + "-" + d.substring(4, 6) + "-" + d.substring(6, 8)
-                    + " " + t.substring(0, 2) + ":" + t.substring(2, 4);
+                    + " " + t.substring(0, 2) + ":" + t.substring(2, 4) + end;
         } catch (Throwable e) {
             return "CCTV";
         }
@@ -461,7 +545,7 @@ final class CctvRecorder implements VideoSink {
             uploadingName = name;
             String cid = "rec_" + name.substring(0, name.length() - 4);       // same file sent twice is posted once
             URL url = new URL("http://127.0.0.1:" + CameraService.portOr(port) + "/tel/cam/rec?name=" + URLEncoder.encode(name, "UTF-8")
-                    + "&cid=" + cid + "&caption=" + URLEncoder.encode(caption(name), "UTF-8"));
+                    + "&cid=" + cid + "&caption=" + URLEncoder.encode(caption(name, f.lastModified()), "UTF-8"));
             c = (HttpURLConnection) url.openConnection();
             c.setConnectTimeout(3000);
             c.setReadTimeout(120000);
