@@ -193,13 +193,12 @@ public class RemoteService extends Service {
         }, off ? "remote-stop" : "remote-start").start();
     }
 
-    /** Switches the chat server (and the CC camera that depends on it) off on purpose. The watchdog leaves it off; the controller can start it again. */
+    /** Switches the chat server off on purpose (the CC camera releases itself and comes back with the server). The watchdog leaves it off; the controller can start it again. */
     private synchronized void stopServer() {
         try {
-            try {
-                startService(new Intent(this, CameraService.class).setAction(CameraService.ACTION_STOP));   // the camera needs the chat server: stop it first
-            } catch (Throwable ignored) {
-            }
+            // The CC camera service is NOT stopped here: Android only lets a camera service start while the app is on screen, so a
+            // stopped one could not come back by itself. It notices the missing server (CameraService.serverWatch), releases the
+            // camera, and starts it again as soon as the server is back.
             String nm = prefs.getString("remote_name", "chat");
             lastUrl = null;
             lastStart = 0;

@@ -82,6 +82,11 @@ public class CameraService extends Service {
     private volatile JSONObject lastCfg;
     private String reqSide = "", reqQ = "mid", reqMode = "";
     private final AtomicBoolean switching = new AtomicBoolean(false);
+    private volatile boolean autoPaused = false;          // paused by us because the chat server is gone (resumes by itself when it is back)
+    private Thread watchThread;
+    /** Port of the chat server right now (it may be restarted on another port; everything that talks to it reads this). */
+    static volatile int livePort = 0;
+    static int portOr(int fallback) { return livePort > 0 ? livePort : fallback; }
     private volatile boolean paused = false;              // owner switched the camera off from the controller (the service stays, the camera is released)
     private int jpegRetries = 0;
 
@@ -102,6 +107,31 @@ public class CameraService extends Service {
             }
         } catch (Throwable e) {
             return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Start id of the chat server process (changes when it is restarted), empty for an older server, null = no answer. */
+    private static String pingBoot(int port) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/ping").openConnection();
+            c.setConnectTimeout(800);
+            c.setReadTimeout(1500);
+            if (c.getResponseCode() != 200) return null;
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[256];
+                int n;
+                while ((n = in.read(buf)) > 0 && bo.size() < 2048) bo.write(buf, 0, n);
+                String t = bo.toString("UTF-8");
+                if (!t.contains("\"tel\":1")) return null;
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"boot\":\"([^\"]*)\"").matcher(t);
+                return m.find() ? m.group(1) : "";
+            }
+        } catch (Throwable e) {
+            return null;
         } finally {
             if (c != null) c.disconnect();
         }
@@ -168,8 +198,10 @@ public class CameraService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 1,
                 new Intent(this, CameraService.class).setAction(ACTION_STOP), pf);
         b.setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentTitle("CC Camera চালু")
-                .setContentText("এই ফোনের ক্যামেরা অন্য ফোনে লাইভ দেখা যাচ্ছে")
+                .setContentTitle(paused ? "CC Camera বন্ধ (অপেক্ষায়)" : "CC Camera চালু")
+                .setContentText(paused ? (autoPaused ? "সার্ভার বন্ধ। সার্ভার চালু হলে ক্যামেরা নিজে থেকে চালু হবে"
+                        : "ক্যামেরা বন্ধ আছে। কন্ট্রোলার থেকে আবার চালু করা যাবে")
+                        : "এই ফোনের ক্যামেরা অন্য ফোনে লাইভ দেখা যাচ্ছে")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "বন্ধ করুন", stop);
@@ -198,6 +230,9 @@ public class CameraService extends Service {
                 stopSelf();
                 return;
             }
+            livePort = port;
+            watchThread = new Thread(this::serverWatch, "cc-watch");
+            watchThread.start();
             postJson(port, "/tel/cam/state", "{\"reset\":true}");        // a fresh start is never 'paused' (the owner may have left it so)
             cfgThread = new Thread(this::cfgLoop, "cc-cfg");
             cfgThread.start();
@@ -484,6 +519,42 @@ public class CameraService extends Service {
         });
     }
 
+    /**
+     * Follows the chat server. When it is turned off (from the controller or the app) nobody can watch: the camera is released and the
+     * service waits. When the server is back (maybe on another port, always with fresh settings) the camera starts again by itself,
+     * unless the owner had switched it off. The service itself is never stopped, because Android only lets a camera service
+     * be started while the app is on screen.
+     */
+    private void serverWatch() {
+        int misses = 0;
+        while (!stopped) {
+            try { Thread.sleep(4000); } catch (InterruptedException e) { return; }
+            if (pingBoot(port) == null) {
+                misses++;
+                if (misses >= 2) {                                   // gone for ~8 s
+                    int p = chatPort(this);                          // maybe it came back on another port
+                    if (p > 0) {
+                        if (p != port) { port = p; livePort = p; }
+                        misses = 0;
+                    } else if (!paused && !autoPaused) {
+                        autoPaused = true;
+                        if (!runExclusive(() -> pauseCam())) autoPaused = false;      // busy: the next round asks again
+                    }
+                }
+                continue;
+            }
+            misses = 0;
+            if (autoPaused && paused) {                               // the server is back
+                sleepQuietly(1800);                                   // its own settings (camera on / off) arrive first
+                JSONObject lc = lastCfg;
+                autoPaused = false;
+                if (lc != null && !stopped) applyCfg(lc);             // camOn decides: on = resume, off = stay paused
+            } else if (autoPaused) {
+                autoPaused = false;
+            }
+        }
+    }
+
     private static void sleepQuietly(long ms) {
         try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
     }
@@ -524,6 +595,7 @@ public class CameraService extends Service {
         }
         torch = false;
         paused = true;
+        try { startForegroundNow(); } catch (Throwable ignored) { }
         postOff(port);                                           // watchers see "camera off" at once
     }
 
@@ -532,6 +604,8 @@ public class CameraService extends Service {
         sleepQuietly(600);                                       // let the camera hardware settle
         if (stopped) return;
         paused = false;
+        autoPaused = false;
+        try { startForegroundNow(); } catch (Throwable ignored) { }
         jpegRetries = 0;
         boolean ok;
         try {
@@ -818,8 +892,10 @@ public class CameraService extends Service {
             lock.notifyAll();
         }
         gen++;
+        livePort = 0;
         try { if (viewerThread != null) viewerThread.interrupt(); } catch (Throwable ignored) { }
         try { if (cfgThread != null) cfgThread.interrupt(); } catch (Throwable ignored) { }
+        try { if (watchThread != null) watchThread.interrupt(); } catch (Throwable ignored) { }
         final RtcCamera rc = rtcCam;
         rtcCam = null;
         if (rc != null) new Thread(rc::stop, "cc-rtc-stop").start();       // closing the camera can take a moment

@@ -712,8 +712,9 @@ module.exports = function createTelephone(opt) {
   }
   // ---- CC camera settings. The owner (first registered user) changes them from the viewer; the app on this phone follows them
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
+  const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'turnUrls', 'turnUser', 'turnPass'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '' };
   const camState = { torch: false, torchOk: true };            // what the camera phone really did (reported by the app)
@@ -892,7 +893,7 @@ module.exports = function createTelephone(opt) {
     const u = new URL(req.url, 'http://x');
     if (!u.pathname.startsWith('/tel/')) return false;
     const op = u.pathname.slice(5);
-    if (req.method === 'GET' && op === 'ping') { json(res, 200, { tel: 1, maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive }); return true; }
+    if (req.method === 'GET' && op === 'ping') { json(res, 200, { tel: 1, boot: BOOT, maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive }); return true; }
     if (req.method === 'POST' && op === 'login') { readJson(req, res, (d) => login(req, res, d)); return true; }
     if (req.method === 'POST' && op === 'cam/push') { camPush(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }

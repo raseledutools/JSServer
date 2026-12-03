@@ -228,7 +228,7 @@ final class RtcCamera {
             try { if (delayMs > 0) Thread.sleep(delayMs); } catch (InterruptedException e) { return; }
             if (stopped) return;
             boolean ok = setTorch(on);
-            CameraService.postState(port, torchOn, ok || !on);       // the viewer shows whether the light really came on
+            CameraService.postState(CameraService.portOr(port), torchOn, ok || !on);       // the viewer shows whether the light really came on
         }, "cc-torch").start();
     }
 
@@ -343,7 +343,7 @@ final class RtcCamera {
         while (!stopped) {
             HttpURLConnection c = null;
             try {
-                c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/rtc/next?side="
+                c = (HttpURLConnection) new URL("http://127.0.0.1:" + CameraService.portOr(port) + "/tel/cam/rtc/next?side="
                         + (front ? "front" : "back")).openConnection();
                 c.setConnectTimeout(2500);
                 c.setReadTimeout(15000);
@@ -386,7 +386,7 @@ final class RtcCamera {
                     o.put("id", id);
                     if (sdp != null) o.put("sdp", sdp); else o.put("error", "fail");
                     byte[] body = o.toString().getBytes("UTF-8");
-                    c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/rtc/answer").openConnection();
+                    c = (HttpURLConnection) new URL("http://127.0.0.1:" + CameraService.portOr(port) + "/tel/cam/rtc/answer").openConnection();
                     c.setConnectTimeout(2500);
                     c.setReadTimeout(4000);
                     c.setDoOutput(true);

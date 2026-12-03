@@ -443,7 +443,7 @@ final class CctvRecorder implements VideoSink {
             String name = f.getName();
             uploadingName = name;
             String cid = "rec_" + name.substring(0, name.length() - 4);       // same file sent twice is posted once
-            URL url = new URL("http://127.0.0.1:" + port + "/tel/cam/rec?name=" + URLEncoder.encode(name, "UTF-8")
+            URL url = new URL("http://127.0.0.1:" + CameraService.portOr(port) + "/tel/cam/rec?name=" + URLEncoder.encode(name, "UTF-8")
                     + "&cid=" + cid + "&caption=" + URLEncoder.encode(caption(name), "UTF-8"));
             c = (HttpURLConnection) url.openConnection();
             c.setConnectTimeout(3000);
