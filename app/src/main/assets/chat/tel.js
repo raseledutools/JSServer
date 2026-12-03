@@ -429,11 +429,14 @@ module.exports = function createTelephone(opt) {
     if (!p || !/^[A-Za-z0-9_-]{10,120}$/.test(id)) return fail(res, 400, 'unknown upload');
     if (p.busy) return fail(res, 429, 'busy');
     p.busy = true;
-    opt.drive.finalize(id, p.fname, p.size, true).then(() => {
+    // photos stay private on the storage (read only through this app's token); other files are opened by link
+    const isImg = p.kind === 'image' || /\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i.test(p.fname);
+    opt.drive.finalize(id, p.fname, p.size, !isImg).then(() => {
       if (db.msgs.some((x) => x.cid === cid && x.from === me)) return json(res, 200, { ok: true, done: true });
       const file = { driveId: id, name: p.fname, size: p.size };
       let type = opt.kindOf(file);
       if (p.kind === 'audio') type = 'audio';
+      if (isImg && p.kind !== 'audio') type = 'image';
       const m = { from: me, to: p.to, type, text: p.caption, file, cid };
       if (p.dur > 0) m.dur = Math.min(p.dur, DAY);
       reply(m, { rt: p.rt, rn: p.rn });

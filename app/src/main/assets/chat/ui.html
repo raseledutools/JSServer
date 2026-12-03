@@ -485,9 +485,42 @@ function cacheMedia(f) {
     idbDo('readwrite', function (st) { return st.put({ key: key, blob: b, size: b.size, ts: Date.now() }); }, 'media').catch(function () {});
   }).catch(function () {}).then(function () { delete MPEND[key]; });
 }
-function mediaSrc(f) { var c = MEDIA[f.stored]; if (c) return c.url; cacheMedia(f); return fileUrl(f); }
+/* photos that live in the storage: read straight from it (short token), else through the server; kept in memory + IndexedDB */
+var DIMG = {}, DPH = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+function imgMime(n) { var e = String(n || '').split('.').pop().toLowerCase(); return { png: 'image/png', webp: 'image/webp', gif: 'image/gif', heic: 'image/heic', heif: 'image/heif', bmp: 'image/bmp' }[e] || 'image/jpeg'; }
+function loadDriveImg(f) {
+  var id = f.driveId, key = 'd_' + id, head = token ? { Authorization: 'Bearer ' + token } : {};
+  if (MEDIA[key]) return Promise.resolve(MEDIA[key].url);
+  if (DIMG[id]) return DIMG[id];
+  function viaServer() {
+    return fetch((base || '') + '/tel/dlf/' + encodeURIComponent(id), { headers: head }).then(function (r) { if (!r.ok) throw 0; return r.blob(); });
+  }
+  function direct() {
+    if (DIRECT_OFF) return Promise.reject(0);
+    var tk = DTOK && DTOK.exp - Date.now() > 120000 ? Promise.resolve(DTOK)
+      : fetch((base || '') + '/tel/dltoken/' + encodeURIComponent(id), { headers: head, cache: 'no-store' }).then(function (r) { if (!r.ok) throw 0; return r.json(); })
+        .then(function (j) { if (!j || !j.token) throw 0; DTOK = { token: j.token, exp: j.exp }; return DTOK; });
+    return tk.then(function (t) {
+      return fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?alt=media', { headers: { Authorization: 'Bearer ' + t.token } });
+    }).then(function (r) { if (!r.ok) throw 0; return r.blob(); });
+  }
+  DIMG[id] = direct().catch(function () { return viaServer(); }).then(function (b) {
+    if (!b || !b.size) throw 0;
+    b = new Blob([b], { type: imgMime(f.name) });
+    MEDIA[key] = { url: URL.createObjectURL(b) };
+    if (b.size <= MMAX) idbDo('readwrite', function (st) { return st.put({ key: key, blob: b, size: b.size, ts: Date.now() }); }, 'media').catch(function () { });
+    return MEDIA[key].url;
+  }).catch(function (e) { delete DIMG[id]; throw e; });
+  return DIMG[id];
+}
+function dImg(f) {
+  var im = h('img', { class: 'pic', alt: f.name, src: MEDIA['d_' + f.driveId] ? MEDIA['d_' + f.driveId].url : DPH });
+  loadDriveImg(f).then(function (u) { im.src = u; im.onclick = function () { showImage(u); }; }).catch(function () { im.alt = '⚠ ' + f.name; im.onclick = function () { dImgRetry(im, f); }; });
+  return im;
+}
+function dImgRetry(im, f) { loadDriveImg(f).then(function (u) { im.src = u; im.onclick = function () { showImage(u); }; }).catch(function () { }); }
+function mediaSrc(f) { if (!f.stored && f.driveId) { var d = MEDIA['d_' + f.driveId]; if (d) return d.url; loadDriveImg(f).catch(function () { }); return DPH; } var c = MEDIA[f.stored]; if (c) return c.url; cacheMedia(f); return fileUrl(f); }
 function fileUrl(f) { return (base || '') + '/files/' + encodeURIComponent(f.stored || ''); }
-function driveUrl(f) { return 'https://drive.google.com/file/d/' + encodeURIComponent(f.driveId); }
 /* direct file address on Drive (public link): plays in the chat and downloads at once, no Drive app / viewer */
 /* WhatsApp-style: inside the app a Drive file is downloaded once into the phone's JSChat folder and plays / opens from there, offline.
    Deleted from the folder -> the chat shows the download button again. */
@@ -923,7 +956,7 @@ function renderPicker() {
 }
 function homeMenu() {
   var u = S.users[me] || {};
-  var d = dialog('Telephone', 'Your number: ' + me + (u.name ? '\nName: ' + u.name : '') + '\n📱 Server (ফোন) · ☁ Google Drive · ⏳ Drive এ যাচ্ছে');
+  var d = dialog('Telephone', 'Your number: ' + me + (u.name ? '\nName: ' + u.name : '') + '');
   d.btn('✉  New chat', 'ghost', openPicker);
   d.btn('👥  New group', 'ghost', newGroup);
   d.btn('⭐  Starred messages', 'ghost', starredMenu);
@@ -1253,7 +1286,7 @@ function openCamera() {
       sec('🚨 মোশন অ্যালার্ম'),
       sw('নড়াচড়া ধরুন (ডিটেক্ট)', 'motion', 'ক্যামেরার সামনে কিছু নড়লে CCTV গ্রুপে মেসেজ যাবে ও আপনার ফোনে নোটিফিকেশন বাজবে'),
       sw('শুধু মানুষ ধরলে অ্যালার্ম', 'motionPerson', 'বিড়াল, ছায়া, পর্দার নড়াচড়ায় অ্যালার্ম হবে না। বন্ধ থাকলে যেকোনো নড়াচড়ায়'),
-      sw('অ্যালার্মের সাথে ছবি পাঠান', 'motionPhoto', 'ধরা পড়ার মুহূর্তের ছবি CCTV গ্রুপে যাবে (Drive-এ জমা হয়ে ফোন থেকে মুছে যায়)'),
+      sw('অ্যালার্মের সাথে ছবি পাঠান', 'motionPhoto', 'ধরা পড়ার মুহূর্তের ছবি CCTV গ্রুপে যাবে (জমা হয়ে ফোন থেকে মুছে যায়)'),
       sw('নড়াচড়ায় ক্যামেরা ফোনের লাইট জ্বালান', 'motionTorch', 'পেছনের ক্যামেরায় কাজ করে; নড়াচড়া থামলে নিজে নিভে যায়'),
       seg('সংবেদনশীলতা', 'কম = শুধু বড় নড়াচড়া, বেশি = ছোট নড়াচড়াও ধরবে', [['low', 'কম'], ['mid', 'মাঝারি'], ['high', 'বেশি']], cfg.motionSens || 'mid',
         function (v) { setCfg({ motionSens: v }).then(buildPanel); }),
@@ -1266,7 +1299,7 @@ function openCamera() {
       sw('সময়সূচি', 'sched', 'চালু করলে শুধু নিচের সময়ের মধ্যে রেকর্ড হবে (সময় ক্যামেরা ফোনের ঘড়ি অনুযায়ী)। বন্ধ থাকলে সবসময় রেকর্ড হয়'),
       cfg.sched ? timeRow('শুরু', 'from') : null,
       cfg.sched ? timeRow('শেষ', 'to') : null,
-      sec('আপলোড (Drive)'),
+      sec('আপলোড'),
       sw('শুধু Wi-Fi তে আপলোড', 'upWifi', 'মোবাইল ডাটা বাঁচবে'),
       sw('শুধু চার্জে থাকলে আপলোড', 'upCharging', 'ব্যাটারি বাঁচবে'),
       sec('ইন্টারকম'),
@@ -1584,6 +1617,7 @@ function bubble(m) {
   if (m.del) b.appendChild(h('div', { class: 'gone', text: '🚫 This message was deleted' }));
   else if (m.type === 'call') b.appendChild(callRow(m, mine));
   else if (f && sentOf(m)) b.appendChild(sentMedia(m, f, sentOf(m)));
+  else if (f && f.driveId && !f.stored && m.type === 'image') b.appendChild(dImg(f));
   else if (f && f.driveId && !f.stored) {                      // on Drive: play / download from there
     if (NATIVE) b.appendChild(driveBubble(m, f));
     else if (m.type === 'video') b.appendChild(dlVideoCard(f));
@@ -1905,7 +1939,7 @@ function playVideo(url, name) {
   showUi();
 }
 /* where a piece of data lives: on the phone's server, on Google Drive, or on its way to Drive */
-var WHERE = { phone: ['📱', 'Server', 'ফোনের server এ আছে'], drive: ['☁', 'Drive', 'Google Drive এ আছে'], wait: ['⏳', 'Drive এ যাচ্ছে', 'এখন server এ আছে, Drive এ পাঠানো হচ্ছে'] };
+var WHERE = { phone: ['', '', ''], drive: ['', '', ''], wait: ['⏳', 'Sending', 'পাঠানো হচ্ছে'] };
 function whereOf(file) { return file && file.driveId ? 'drive' : file && file.stored && S.drive ? 'wait' : 'phone'; }
 function whereTag(file, withWord) {
   var k = whereOf(file), w = WHERE[k];
@@ -2351,7 +2385,7 @@ function sendNow(it) {
     }
     init();
   }
-  var viaDrive = S.drive && !p.story && p.kind !== 'audio' && !it.noDirect && (blob.type || '').indexOf('image/') !== 0;
+  var viaDrive = S.drive && !p.story && p.kind !== 'audio' && !it.noDirect;
   if (viaDrive) direct(); else ask(0);
 }
 function finish(it, code, d) {

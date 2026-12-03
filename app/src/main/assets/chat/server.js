@@ -426,7 +426,7 @@ function driveDownload(tok, id) {
   return gReq({ method: 'GET', hostname: 'www.googleapis.com', path: '/drive/v3/files/' + encodeURIComponent(id) + '?alt=media', headers: { Authorization: 'Bearer ' + tok } });
 }
 async function restoreFromDrive() {
-  if (!DRIVE) throw new Error('Drive যুক্ত নেই');
+  if (!DRIVE) throw new Error('স্টোরেজ যুক্ত নেই');
   const tok = await driveToken(), folder = await driveFolder(tok);
   const q = "name contains 'backup-' and '" + folder + "' in parents and trashed=false";
   const r = await gReq({ method: 'GET', hostname: 'www.googleapis.com',
@@ -453,7 +453,7 @@ async function restoreFromDrive() {
       return { day, users: Object.keys(j.users).length, msgs: j.msgs.length };
     }
   }
-  throw new Error('Drive এ কোনো কাজের backup পাওয়া যায়নি');
+  throw new Error('কোনো কাজের backup পাওয়া যায়নি');
 }
 function localDbEmpty() {
   try { const j = JSON.parse(fs.readFileSync(path.join(__dirname, 'telephone.json'), 'utf8')); return !j.users || Object.keys(j.users).length === 0; }
@@ -528,7 +528,7 @@ async function runBackup() {
   Object.assign(backupJob, { running: true, step: 'files', total: 0, left: 0, ok: null, msg: '' });
   let timer = null;
   try {
-    if (!DRIVE) throw new Error('Drive যুক্ত নেই');
+    if (!DRIVE) throw new Error('স্টোরেজ যুক্ত নেই');
     backupJob.total = backupJob.left = tel.driveLeft();
     timer = setInterval(() => { backupJob.left = tel.driveLeft(); }, 1000);
     const left = await tel.flushToDrive();
@@ -549,7 +549,7 @@ async function runBackup() {
     } catch (e) {}
     backupJob.left = tel.driveLeft();
     backupJob.ok = backupJob.left === 0;
-    backupJob.msg = backupJob.ok ? '' : backupJob.left + 'টি ফাইল Drive এ যায়নি (নেট/Drive সমস্যা), আবার চাপুন';
+    backupJob.msg = backupJob.ok ? '' : backupJob.left + 'টি ফাইল যায়নি (নেট সমস্যা), আবার চাপুন';
   } catch (e) {
     backupJob.ok = false; backupJob.msg = String(e && e.message || e);
     console.log('Backup button failed: ' + backupJob.msg);
@@ -603,7 +603,7 @@ const server = http.createServer((req, res) => {
     const hdr = { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' };
     if (!/(^|[?&])confirm=1(&|$)/.test(req.url.split('?')[1] || '')) {
       res.writeHead(200, hdr);
-      return res.end('এই ফোনের বর্তমান chat data Drive এর সবচেয়ে নতুন backup দিয়ে বদলে যাবে (পুরনোটা .before-restore ফাইলে থাকবে)।\nচালাতে খুলুন: /restore-now?confirm=1');
+      return res.end('এই ফোনের বর্তমান chat data এর সবচেয়ে নতুন backup দিয়ে বদলে যাবে (পুরনোটা .before-restore ফাইলে থাকবে)।\nচালাতে খুলুন: /restore-now?confirm=1');
     }
     return restoreFromDrive().then((r) => { tel.reloadDb(); mediaIndexLoad(); res.writeHead(200, hdr);
       res.end('✅ Restore হয়েছে: backup ' + r.day + ', ' + r.users + ' জন user, ' + r.msgs + 'টি message। অ্যাপে আবার login করুন।'); })
