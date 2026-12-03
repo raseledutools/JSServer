@@ -1624,11 +1624,11 @@ function vmime(f) {
 var VP = {};                                                  // half downloaded videos: key -> { total, chunks, live } (a tap again goes on from there)
 function vpct(key) { var p = VP[key]; if (!p || !p.total) return 0; var s = 0; p.chunks.forEach(function (c) { s += c.size; }); return Math.min(99, Math.floor(s * 100 / p.total)); }
 function vfetch(f, onProg, ctl) {
-  /* The file comes in small 1 MB pieces, 4 at a time. A piece that fails is asked for again (up to 6 times, with a pause), the pieces
+  /* The file comes in 2 MB pieces, 4 at a time. A piece that fails or stalls for 10 s is asked for again (up to 6 times, with a pause), the pieces
      already there are kept, and it never switches to "play while loading" - the video plays only when every byte is here. */
-  var url = vsrc(f), key = vkey(f), head = token ? { Authorization: 'Bearer ' + token } : {}, total = +f.size || 0, CH = 1048576;
+  var url = vsrc(f), key = vkey(f), head = token ? { Authorization: 'Bearer ' + token } : {}, total = +f.size || 0, CH = 2097152, STALL = 10000;
   var NORANGE = { norange: true }, halted = false;
-  function isAbort(e) { return !!e && e.name === 'AbortError'; }
+  function isAbort(e) { return !!e && e.name === 'AbortError' && ctl.signal.aborted; }       // the person paused it (a stalled piece is aborted by us: that is a retry, not a stop)
   function abortErr() { var e = new Error('abort'); e.name = 'AbortError'; return e; }
   function wait(ms) {
     return new Promise(function (ok, no) {
@@ -1637,13 +1637,13 @@ function vfetch(f, onProg, ctl) {
       ctl.signal.addEventListener('abort', function () { clearTimeout(t); no(abortErr()); });
     });
   }
-  function readBody(r, cb) {
+  function readBody(r, cb, poke) {
     if (!r.body || !r.body.getReader) return r.blob().then(function (b) { cb(b.size); return b; });
     var rd = r.body.getReader(), parts = [], g = 0;
     return (function pump() {
       return rd.read().then(function (x) {
         if (x.done) return new Blob(parts);
-        parts.push(x.value); g += x.value.length; cb(g);
+        parts.push(x.value); g += x.value.length; cb(g); if (poke) poke();
         return pump();
       });
     })();
@@ -1673,20 +1673,35 @@ function vfetch(f, onProg, ctl) {
     return Math.min(s, total);
   }
   function one(i) {
-    var a = i * CH, b = Math.min(total - 1, a + CH - 1), want = b - a + 1, tries = 0;
+    var a = i * CH, b = Math.min(total - 1, a + CH - 1), tries = 0;
     function go() {
       st.live[i] = 0;
-      return fetch(url, { headers: hdrs('bytes=' + a + '-' + b), signal: ctl.signal, cache: 'no-store' }).then(function (r) {
+      var pc = new AbortController(), timer = 0, onUser = function () { pc.abort(); };
+      function poke() { clearTimeout(timer); timer = setTimeout(function () { pc.abort(); }, STALL); }   // 10 s without a single byte: give up on this piece and ask again
+      function done() { clearTimeout(timer); ctl.signal.removeEventListener('abort', onUser); }
+      if (ctl.signal.aborted) return Promise.reject(abortErr());
+      ctl.signal.addEventListener('abort', onUser);
+      poke();
+      return fetch(url, { headers: hdrs('bytes=' + a + '-' + b), signal: pc.signal, cache: 'no-store' }).then(function (r) {
+        poke();
+        if (r.status === 416) return { past: true };                                     // the file is shorter than the size we were told
         if (r.status === 200) throw NORANGE;
         if (r.status !== 206) throw new Error('http ' + r.status);
-        return readBody(r, function (g) { st.live[i] = g; onProg(sofar(), total); });
-      }).then(function (blob) {
-        if (blob.size !== want) throw new Error('short piece');
-        delete st.live[i]; st.chunks[i] = blob; onProg(sofar(), total);
+        var m = /bytes (\d+)-(\d+)\/(\d+|\*)/.exec(r.headers.get('Content-Range') || '');
+        var want = m ? +m[2] - +m[1] + 1 : b - a + 1;
+        return readBody(r, function (g) { st.live[i] = g; onProg(sofar(), total); }, poke).then(function (blob) {
+          if (blob.size !== want) throw new Error('short piece');
+          return { blob: blob };
+        });
+      }).then(function (x) {
+        done();
+        delete st.live[i]; st.chunks[i] = x.past ? new Blob([]) : x.blob; onProg(sofar(), total);
       }).catch(function (e) {
+        done();
         delete st.live[i];
-        if (isAbort(e) || e === NORANGE || halted || ++tries >= 6) throw e;
-        return wait(Math.min(8000, 700 * tries)).then(go);
+        if (ctl.signal.aborted) throw abortErr();
+        if (e === NORANGE || halted || ++tries >= 6) throw e;
+        return wait(Math.min(6000, 600 * tries)).then(go);
       });
     }
     return go();
