@@ -659,6 +659,7 @@ function apply(d) {
   apply.sig = sig;
   S.skew = d.now - Date.now();
   if (d.mode) S.mode = d.mode;
+  S.hasMode = !!d.mode;                      // an old server (not restarted after the update) sends no mode
   S.owner = !!d.owner;
   if (d.full) S.msgs = {};
   d.msgs.forEach(function (m) { S.msgs[m.id] = m; });
@@ -977,7 +978,7 @@ function homeMenu() {
     if (camOn) d.btn('⏹  এই ফোনের CC Camera বন্ধ করুন', 'ghost', function () { JSApp.camStop(); toast('CC Camera বন্ধ হয়েছে'); });
     else if (camOk) d.btn('📷  এই ফোনকে CC Camera বানান', 'ghost', chooseCam);
   }
-  if (S.owner && S.drive) d.btn('📦  ফাইল সেভ মোড', 'ghost', storageMenu);
+  if (S.owner || window.JSApp) d.btn('📦  ফাইল সেভ মোড', 'ghost', storageMenu);
   d.btn('✏  Change my name', 'ghost', function () {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
   });
@@ -998,7 +999,10 @@ function homeMenu() {
 }
 /* where files live - only the owner sees this; the choice is kept on the server phone and applies to everybody */
 function storageMenu() {
-  var d = dialog('📦 ফাইল সেভ মোড', 'একসময়ে একটাই চালু থাকবে। বদল সার্ভার ফোনে জমা থাকে ও সবার জন্য প্রযোজ্য।');
+  var d = dialog('📦 ফাইল সেভ মোড', !S.hasMode ? 'সার্ভার ফোনে JS Server এখনো পুরনো সংস্করণে চলছে। সার্ভার ফোনে অ্যাপ খুলে সার্ভার একবার বন্ধ করে আবার চালু করুন, তারপর এখানে আবার আসুন।'
+    : !S.drive ? 'Drive যুক্ত নেই, তাই এখন শুধু "সব Server" চলবে। Drive যুক্ত করলে বাকি দুটো চালু হবে।'
+    : 'একসময়ে একটাই চালু থাকবে। বদল সার্ভার ফোনে জমা থাকে ও সবার জন্য প্রযোজ্য।');
+  if (!S.hasMode) { d.btn('Close', 'outline', function () {}); return; }
   var OPT = [
     ['server', 'সব Server', 'আপলোড-ডাউনলোড সব সার্ভার ফোন দিয়ে (সর্বোচ্চ ২৫ MB)'],
     ['drive', 'শুধু Drive', 'আপলোড-ডাউনলোড সরাসরি Drive এ, ফোন বাদে (দ্রুত, বড় ফাইল)'],
@@ -1007,6 +1011,7 @@ function storageMenu() {
   function paint() { rows.forEach(function (r) { r.inp.checked = r.key === (S.mode || 'drive'); }); }
   OPT.forEach(function (o) {
     var inp = h('input', { type: 'checkbox', 'aria-label': o[1] });
+    if (!S.drive && o[0] !== 'server') inp.disabled = true;
     d.add(h('label', { class: 'smrow' }, h('span', { class: 'sml' }, h('b', { text: o[1] }), h('small', { text: o[2] })), h('span', { class: 'smsw' }, inp, h('i'))));
     inp.onchange = function () {
       if (!inp.checked || o[0] === (S.mode || 'drive')) return paint();          // one always stays on
