@@ -37,7 +37,7 @@ import java.util.Set;
  */
 public class PushService extends Service {
     static final String ACT_DECLINE = "com.rasel.jsserver.PUSH_DECLINE";
-    private static final String CH_SERVICE = "push_service", CH_MSG = "push_msg", CH_CALL = "push_call";
+    private static final String CH_SERVICE = "push_service", CH_MSG = "push_msg", CH_CALL = "push_call", CH_ALERT = "push_alert";
     private static final int ID_SERVICE = 90, ID_CALL = 91;
 
     /** true while the chat screen is on top: the page itself shows messages and the call screen then */
@@ -277,7 +277,7 @@ public class PushService extends Service {
             }
             if (first || age > 5 * 60000) { seen.add(id + ":0"); continue; }     // history, not news
             seen.add(id + ":0");
-            if (appVisible) continue;
+            if (appVisible && !m.optBoolean("alert", false)) continue;     // a CCTV motion alert always shows
             JSONArray read = m.optJSONArray("read");
             boolean readByMe = false;
             for (int k = 0; read != null && k < read.length(); k++) if (me.equals(read.optString(k))) readByMe = true;
@@ -328,16 +328,25 @@ public class PushService extends Service {
 
     private void showMessage(JSONObject m, String chat, String title) {
         try {
+            final boolean alert = m.optBoolean("alert", false);          // CCTV motion alert: loud, pops up, shows on the lock screen
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            String chId = alert ? CH_ALERT : CH_MSG;
             if (Build.VERSION.SDK_INT >= 26) {
-                NotificationChannel ch = new NotificationChannel(CH_MSG, "Messages", NotificationManager.IMPORTANCE_HIGH);
+                NotificationChannel ch = new NotificationChannel(chId, alert ? "CCTV alerts" : "Messages", NotificationManager.IMPORTANCE_HIGH);
                 ch.enableVibration(true);
+                if (alert) {
+                    ch.setVibrationPattern(new long[]{0, 500, 250, 500, 250, 800});
+                    ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                    ch.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                            new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
+                }
                 nm.createNotificationChannel(ch);
             }
-            Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH_MSG) : new Notification.Builder(this);
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, chId) : new Notification.Builder(this);
             b.setSmallIcon(android.R.drawable.stat_notify_chat).setContentTitle(title).setContentText(preview(m))
                     .setStyle(new Notification.BigTextStyle().bigText(preview(m)))
-                    .setAutoCancel(true).setCategory(Notification.CATEGORY_MESSAGE).setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setAutoCancel(true).setCategory(alert ? Notification.CATEGORY_ALARM : Notification.CATEGORY_MESSAGE)
+                    .setVisibility(alert ? Notification.VISIBILITY_PUBLIC : Notification.VISIBILITY_PRIVATE)
                     .setContentIntent(openApp(false, chat)).setWhen(m.optLong("ts", System.currentTimeMillis())).setShowWhen(true);
             if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_HIGH).setDefaults(Notification.DEFAULT_ALL);
             nm.notify(1000 + Math.abs(chat.hashCode() % 5000), b.build());

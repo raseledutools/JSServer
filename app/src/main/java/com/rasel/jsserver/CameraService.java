@@ -90,6 +90,16 @@ public class CameraService extends Service {
     private volatile boolean paused = false;              // owner switched the camera off from the controller (the service stays, the camera is released)
     private int jpegRetries = 0;
 
+    // --- motion alarm: movement in front of the camera -> alert message in the CCTV group, light on (settings: see applyMotionCfg) ---
+    private final MotionDetector motionDet = new MotionDetector(this::onMotion);
+    private volatile boolean motionTorchWanted = true;    // owner: light on when something moves
+    private volatile boolean motionTorchActive = false;   // the light is on because of movement right now
+    private volatile long lastMotionAt = 0;
+    private volatile int motionHold = 20;                 // seconds the light stays on after the last movement
+    private volatile boolean torchWantedNow = false;
+    private long lastMotionPost = 0;
+    private Thread motionThread;
+
     /** True if a Telephone chat server answers on this port. Network call: never on the main thread. */
     private static boolean pingTel(int port) {
         HttpURLConnection c = null;
@@ -236,6 +246,8 @@ public class CameraService extends Service {
             postJson(port, "/tel/cam/state", "{\"reset\":true}");        // a fresh start is never 'paused' (the owner may have left it so)
             cfgThread = new Thread(this::cfgLoop, "cc-cfg");
             cfgThread.start();
+            motionThread = new Thread(this::motionLoop, "cc-motion");
+            motionThread.start();
             if (rtcMode) {                              // WebRTC does its own camera handling (RtcCamera)
                 if (!startRtc()) stopSelf();
             } else {
@@ -248,6 +260,8 @@ public class CameraService extends Service {
 
     private boolean startRtc() {
         RtcCamera rc = new RtcCamera(this, port, front);
+        rc.motion = motionDet;
+        motionDet.mute(3000);
         if (!rc.start()) return false;
         rtcCam = rc;
         if (stopped) {                              // the service was stopped while the camera was opening
@@ -264,6 +278,7 @@ public class CameraService extends Service {
     @SuppressWarnings("MissingPermission")
     private void startJpeg() throws Exception {
         final int g = ++gen;
+        motionDet.mute(3000);
         latest = null;
         CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
         String id = pickCamera(cm);
@@ -385,6 +400,55 @@ public class CameraService extends Service {
         }
     }
 
+
+    // ---------------------------------------------------------------- motion alarm
+
+    private void applyMotionCfg(JSONObject j) {
+        boolean on = j.optBoolean("motion", true);
+        motionDet.setSensitivity(j.optString("motionSens", "mid"));
+        motionDet.setEnabled(on);
+        motionTorchWanted = j.optBoolean("motionTorch", true);
+        motionHold = Math.max(5, Math.min(300, j.optInt("motionHold", 20)));
+        if ((!on || !motionTorchWanted) && motionTorchActive) {          // switched off from the controller while the light is on
+            motionTorchActive = false;
+            JSONObject lc = lastCfg;
+            if (lc != null) { final JSONObject f = lc; new Thread(() -> applyCfg(f), "cc-motion-off").start(); }
+        }
+    }
+
+    /** Called from the camera thread when something moved (two pictures in a row). Must be quick. */
+    private void onMotion() {
+        if (stopped || paused) return;
+        long now = SystemClock.elapsedRealtime();
+        lastMotionAt = now;
+        if (now - lastMotionPost > 4000) {                               // the server sends one message per few minutes anyway
+            lastMotionPost = now;
+            final int pp = port;
+            new Thread(() -> postJson(pp, "/tel/cam/motion", "{}"), "cc-motion-post").start();   // never network on the camera thread
+        }
+        if (motionTorchWanted && !motionTorchActive) {
+            motionTorchActive = true;
+            final JSONObject lc = lastCfg;
+            if (lc != null) new Thread(() -> applyCfg(lc), "cc-motion-on").start();
+        }
+    }
+
+    /** Switches the light off again when nothing has moved for the hold time. */
+    private void motionLoop() {
+        while (!stopped) {
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (motionTorchActive && SystemClock.elapsedRealtime() - lastMotionAt > motionHold * 1000L) {
+                motionTorchActive = false;
+                JSONObject lc = lastCfg;
+                if (lc != null) applyCfg(lc);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- owner controls
 
     /** Tells the chat server what this phone really did (light on? possible?). The viewer shows it. Never on the main thread. */
@@ -445,8 +509,18 @@ public class CameraService extends Service {
         }
     }
 
-    private void applyCfg(JSONObject j) {
+    private void applyCfg(JSONObject j0) {
         if (stopped) return;
+        applyMotionCfg(j0);
+        JSONObject j = j0;
+        if (motionTorchActive && !j0.optBoolean("torch", false)) {       // the light that movement switched on survives other setting changes
+            try { j = new JSONObject(j0.toString()); j.put("torch", true); } catch (Throwable ignored) { j = j0; }
+        }
+        boolean tw = j.optBoolean("torch", false);
+        if (tw != torchWantedNow) {                                      // the light changes the picture: do not take that for movement
+            torchWantedNow = tw;
+            motionDet.mute(4000);
+        }
         final boolean wantOn = j.optBoolean("camOn", true);
         if (wantOn == paused) {                                   // the owner switched the camera off / on from the controller
             runExclusive(() -> { if (wantOn) resumeCam(); else pauseCam(); });
@@ -724,6 +798,13 @@ public class CameraService extends Service {
         try {
             im = r.acquireLatestImage();
             if (im == null || stopped) return;
+            if (motionDet.wantFrame()) {                    // Y plane = brightness; a few looks a second are enough
+                try {
+                    Image.Plane yp = im.getPlanes()[0];
+                    motionDet.feed(yp.getBuffer(), yp.getRowStride(), yp.getPixelStride(), im.getWidth(), im.getHeight());
+                } catch (Throwable ignored) {
+                }
+            }
             long now = SystemClock.elapsedRealtime();
             long gap = viewers > 0 ? frameGap : 2500;      // up to ~25 pictures/s while someone watches, almost idle otherwise
             if (now - lastSent < gap) return;
@@ -896,6 +977,7 @@ public class CameraService extends Service {
         try { if (viewerThread != null) viewerThread.interrupt(); } catch (Throwable ignored) { }
         try { if (cfgThread != null) cfgThread.interrupt(); } catch (Throwable ignored) { }
         try { if (watchThread != null) watchThread.interrupt(); } catch (Throwable ignored) { }
+        try { if (motionThread != null) motionThread.interrupt(); } catch (Throwable ignored) { }
         final RtcCamera rc = rtcCam;
         rtcCam = null;
         if (rc != null) new Thread(rc::stop, "cc-rtc-stop").start();       // closing the camera can take a moment

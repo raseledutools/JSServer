@@ -76,6 +76,7 @@ final class RtcCamera {
     private Thread poller;
     private volatile String quality = "mid";
     private volatile boolean torchOn = false;
+    volatile MotionDetector motion;                        // set by CameraService before start(): looks at the live pictures for movement
     private final Set<String> audioPeers = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private boolean routed = false, oldSpeaker = false;
     private int oldMode = AudioManager.MODE_NORMAL;
@@ -139,6 +140,22 @@ final class RtcCamera {
                 } catch (Throwable e) {
                     recorder = null;                    // recording must never stop the live view
                 }
+            }
+
+            try {                                       // motion detection: a few pictures a second, never in the way of the video
+                track.addSink(frame -> {
+                    MotionDetector d = motion;
+                    if (d == null || stopped || !d.wantFrame()) return;
+                    org.webrtc.VideoFrame.I420Buffer b = null;
+                    try {
+                        b = frame.getBuffer().toI420();
+                        d.feed(b.getDataY(), b.getStrideY(), 1, b.getWidth(), b.getHeight());
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (b != null) b.release();
+                    }
+                });
+            } catch (Throwable ignored) {
             }
 
             poller = new Thread(this::pollLoop, "cc-rtc-poll");

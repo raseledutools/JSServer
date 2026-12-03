@@ -714,10 +714,11 @@ module.exports = function createTelephone(opt) {
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
-    upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '' };
-  const camState = { torch: false, torchOk: true };            // what the camera phone really did (reported by the app)
+    upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
+    motion: true, motionTorch: true, motionSens: 'mid', motionHold: 20, motionGap: 60 };
+  const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
   const DEFAULT_TURN = { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp',
@@ -754,7 +755,10 @@ module.exports = function createTelephone(opt) {
   function cfgSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
-    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn'].forEach(flag);
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch'].forEach(flag);
+    if (['low', 'mid', 'high'].indexOf(d.motionSens) >= 0) camCfg.motionSens = d.motionSens;
+    if (typeof d.motionHold === 'number' && d.motionHold >= 5 && d.motionHold <= 300) camCfg.motionHold = Math.round(d.motionHold);
+    if (typeof d.motionGap === 'number' && d.motionGap >= 10 && d.motionGap <= 600) camCfg.motionGap = Math.round(d.motionGap);
     ['from', 'to'].forEach((k) => { if (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(d[k]))) camCfg[k] = String(d[k]); });
     if (['low', 'mid', 'high'].indexOf(d.quality) >= 0) camCfg.quality = d.quality;
     if (d.mode === 'rtc' || d.mode === 'jpeg') camCfg.mode = d.mode;
@@ -776,6 +780,28 @@ module.exports = function createTelephone(opt) {
     if (!db.groups[CCTV]) { db.groups[CCTV] = { id: CCTV, name: 'CCTV', members: [real[0]], admin: real[0], createdAt: Date.now() }; ch = true; }
     if (ch) changed();
     return true;
+  }
+  // Motion seen by the camera phone (127.0.0.1 only): one alert message in the CCTV group (members' phones get a notification from it),
+  // at most one per motionGap seconds. The torch itself is switched by the app on the camera phone.
+  let lastMotionMsg = 0;
+  function camMotion(req, res) {
+    if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
+    readJson(req, res, (d) => {
+      const now = Date.now();
+      camState.motionAt = now; camState.motionCount++;
+      if (!camCfg.motion) return json(res, 200, { ok: true, off: true });
+      if (now - lastMotionMsg < camCfg.motionGap * 1000) return json(res, 200, { ok: true, skip: true });
+      if (!ensureCctv()) return fail(res, 409, 'no users yet');
+      lastMotionMsg = now;
+      const t = new Date(now + 6 * 3600000);               // Bangladesh time (UTC+6), whatever the phone's zone is
+      const pad = (x) => String(x).padStart(2, '0');
+      const hh = t.getUTCHours(), ap = hh >= 12 ? 'PM' : 'AM';
+      const text = '🚨 CCTV: সামনে নড়াচড়া ধরা পড়েছে (' + pad(hh % 12 || 12) + ':' + pad(t.getUTCMinutes()) + ':' + pad(t.getUTCSeconds()) + ' ' + ap + ')'
+        + (camCfg.motionTorch ? ' · লাইট জ্বলেছে' : '');
+      const m = { from: CCTV_USER, to: CCTV, type: 'text', text, alert: true };
+      addMsg(m);
+      json(res, 200, { ok: true, id: m.id });
+    });
   }
   function camStateSet(req, res) {
     if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
@@ -899,6 +925,7 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/rec') { camRec(req, res, u); return true; }
     if (req.method === 'GET' && op === 'cam/cfg') { cfgGet(req, res, u); return true; }
+    if (req.method === 'POST' && op === 'cam/motion') { camMotion(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/state') { camStateSet(req, res); return true; }
     if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
     if (req.method === 'GET' && op === 'cam/rtc/next') { rtcNext(req, res, u); return true; }
