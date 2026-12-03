@@ -22,8 +22,21 @@ try {
   if (c.client_id && c.client_secret) DRIVE_CFG = c;
 } catch (e) {}
 const DRIVE = !!(DRIVE_CFG && DRIVE_CFG.refresh_token);
-const MAX_FILE = DRIVE ? 10 * 1024 * 1024 * 1024 : 25 * 1024 * 1024;   // per file: with Drive 10 GB (the file goes straight to Drive)
-const MAX_LOCAL = Math.min(MAX_FILE, 300 * 1024 * 1024);               // a file that has to pass through this phone's storage
+// Storage mode (set from the chat menu by the owner, kept on this phone):
+//   server = every file stays on this phone (25 MB each)   drive = every file goes straight to Drive (10 GB)
+//   fast   = the file reaches this phone first (quick), then moves to Drive in the background
+const MODE_FILE = path.join(__dirname, 'storage-mode.json');
+let MODE = DRIVE ? 'drive' : 'server';
+try { const m = JSON.parse(fs.readFileSync(MODE_FILE, 'utf8')).mode; if (['server', 'drive', 'fast'].indexOf(m) >= 0 && (DRIVE || m === 'server')) MODE = m; } catch (e) {}
+function setMode(m) {
+  if (['server', 'drive', 'fast'].indexOf(m) < 0 || (m !== 'server' && !DRIVE)) return false;
+  MODE = m;
+  try { fs.writeFileSync(MODE_FILE, JSON.stringify({ mode: m })); } catch (e) {}
+  console.log('Storage mode: ' + m);
+  return true;
+}
+const maxFileNow = () => (DRIVE && MODE !== 'server' ? 10 * 1024 * 1024 * 1024 : 25 * 1024 * 1024);   // per file
+const maxLocalNow = () => Math.min(maxFileNow(), 300 * 1024 * 1024);                                  // a file that has to pass through this phone's storage
 
 function gReq(opts, body) {
   return new Promise((resolve, reject) => {
@@ -347,7 +360,7 @@ function indexMessage(m) {
 // Stream one uploaded file to disk, then hand { stored, name, size, image } to done().
 function receive(req, res, origName, done) {
   const declared = parseInt(req.headers['content-length']) || 0;
-  if (declared > MAX_LOCAL) { res.writeHead(413, { Connection: 'close' }); return res.end('too big'); }
+  if (declared > maxLocalNow()) { res.writeHead(413, { Connection: 'close' }); return res.end('too big'); }
 
   const id = crypto.randomBytes(8).toString('hex');
   const tmp = path.join(UPLOAD_DIR, id + '.part');
@@ -363,7 +376,7 @@ function receive(req, res, origName, done) {
   req.on('data', (c) => {
     if (failed) return;
     size += c.length;
-    if (size > MAX_LOCAL) { fail(413); return req.destroy(); }
+    if (size > maxLocalNow()) { fail(413); return req.destroy(); }
     if (head.length < 16) head = Buffer.concat([head, c]).slice(0, 16);
     if (!out.write(c)) { req.pause(); out.once('drain', () => req.resume()); }
   });
@@ -464,7 +477,7 @@ let tel = null;
 function initTel() {
   mediaIndexLoad();
   tel = require('./tel')({
-  dir: __dirname, uploadDir: UPLOAD_DIR, maxFile: MAX_FILE, maxLocal: MAX_LOCAL,
+  dir: __dirname, uploadDir: UPLOAD_DIR, get maxFile() { return maxFileNow(); }, get maxLocal() { return maxLocalNow(); }, mode: () => MODE, setMode,
   clientIp, receive, finish: finishStored, removeFile, kindOf, index: indexMessage, reindex, unindex,
   hasFile: (stored) => fs.existsSync(path.join(UPLOAD_DIR, stored)),
   drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive,

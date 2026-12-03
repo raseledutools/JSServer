@@ -199,6 +199,14 @@
   .campanel input[type=time], .campanel input[type=text], .campanel input[type=password] { background:#ffffff1a; border:0; color:#fff; border-radius:10px; padding:11px 12px; font-size:15px; min-width:0; width:100%; box-sizing:border-box; }
   .campanel .prow:not(.col) input[type=time] { width:auto; }
   .campanel .pgap { height:calc(env(safe-area-inset-bottom) + 30px); }
+  .dlg .smrow { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 2px; border-bottom:1px solid #8883; text-align:left; }
+  .dlg .sml { display:flex; flex-direction:column; gap:3px; flex:1; min-width:0; }
+  .dlg .sml b { font-size:15px; font-weight:600; } .dlg .sml small { opacity:.65; font-size:12.5px; line-height:1.4; }
+  .dlg .smsw { position:relative; flex:none; width:48px; height:28px; }
+  .dlg .smsw input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; z-index:1; }
+  .dlg .smsw i { position:absolute; inset:0; border-radius:14px; background:#8885; transition:background .15s; }
+  .dlg .smsw i:after { content:""; position:absolute; top:3px; left:3px; width:22px; height:22px; border-radius:50%; background:#fff; transition:transform .15s; }
+  .dlg .smsw input:checked + i { background:#1f7aec; } .dlg .smsw input:checked + i:after { transform:translateX(20px); }
   .cam .camctl .camnote { flex-basis:100%; color:#bbb; font-size:12px; }
   .cam .camctl button.on { background:#1f7aec; }
   .cam .camtop { position:absolute; top:calc(env(safe-area-inset-top) + 14px); left:14px; z-index:3; color:#fff; font-weight:600; text-shadow:0 1px 3px #000; }
@@ -650,6 +658,8 @@ function apply(d) {
   var changed = d.full || d.msgs.length > 0 || sig !== apply.sig;
   apply.sig = sig;
   S.skew = d.now - Date.now();
+  if (d.mode) S.mode = d.mode;
+  S.owner = !!d.owner;
   if (d.full) S.msgs = {};
   d.msgs.forEach(function (m) { S.msgs[m.id] = m; });
   S.epoch = d.epoch; S.rev = d.rev; S.users = {}; S.groups = {};
@@ -967,6 +977,7 @@ function homeMenu() {
     if (camOn) d.btn('⏹  এই ফোনের CC Camera বন্ধ করুন', 'ghost', function () { JSApp.camStop(); toast('CC Camera বন্ধ হয়েছে'); });
     else if (camOk) d.btn('📷  এই ফোনকে CC Camera বানান', 'ghost', chooseCam);
   }
+  if (S.owner && S.drive) d.btn('📦  ফাইল সেভ মোড', 'ghost', storageMenu);
   d.btn('✏  Change my name', 'ghost', function () {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
   });
@@ -983,6 +994,29 @@ function homeMenu() {
   if (window.Notification && Notification.permission === 'default') d.btn('🔔  Allow notifications', 'ghost', function () { Notification.requestPermission(); });
   if (window.JSApp) d.btn('🖥  Server', 'ghost', function () { JSApp.openServer(); });
   d.btn('🚪  Log out', 'red', logout);
+  d.btn('Close', 'outline', function () {});
+}
+/* where files live - only the owner sees this; the choice is kept on the server phone and applies to everybody */
+function storageMenu() {
+  var d = dialog('📦 ফাইল সেভ মোড', 'একসময়ে একটাই চালু থাকবে। বদল সার্ভার ফোনে জমা থাকে ও সবার জন্য প্রযোজ্য।');
+  var OPT = [
+    ['server', 'সব Server', 'আপলোড-ডাউনলোড সব সার্ভার ফোন দিয়ে (সর্বোচ্চ ২৫ MB)'],
+    ['drive', 'শুধু Drive', 'আপলোড-ডাউনলোড সরাসরি Drive এ, ফোন বাদে (দ্রুত, বড় ফাইল)'],
+    ['fast', 'আগে Server, পরে Drive', 'আগে সার্ভারে দ্রুত আপলোড, পেছনে Drive এ পাঠানো']
+  ], rows = [];
+  function paint() { rows.forEach(function (r) { r.inp.checked = r.key === (S.mode || 'drive'); }); }
+  OPT.forEach(function (o) {
+    var inp = h('input', { type: 'checkbox', 'aria-label': o[1] });
+    d.add(h('label', { class: 'smrow' }, h('span', { class: 'sml' }, h('b', { text: o[1] }), h('small', { text: o[2] })), h('span', { class: 'smsw' }, inp, h('i'))));
+    inp.onchange = function () {
+      if (!inp.checked || o[0] === (S.mode || 'drive')) return paint();          // one always stays on
+      var prev = S.mode; S.mode = o[0]; paint();
+      api('storage-mode', { mode: o[0] }).then(function (r) { S.mode = r.mode; paint(); toast('সেভ হয়েছে'); })
+        .catch(function () { S.mode = prev; paint(); toast('বদলানো যায়নি'); });
+    };
+    rows.push({ key: o[0], inp: inp });
+  });
+  paint();
   d.btn('Close', 'outline', function () {});
 }
 /* ============================== CC camera ============================== */
@@ -2385,7 +2419,8 @@ function sendNow(it) {
     }
     init();
   }
-  var viaDrive = S.drive && !p.story && p.kind !== 'audio' && !it.noDirect;
+  var md = S.mode || 'drive';                      // set by the owner (menu): server / drive / fast
+  var viaDrive = S.drive && !p.story && !it.noDirect && (md === 'drive' || (md === 'fast' && total > S.maxLocal));
   if (viaDrive) direct(); else ask(0);
 }
 function finish(it, code, d) {
