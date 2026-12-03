@@ -470,7 +470,8 @@ function initTel() {
   drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive,
     session: driveSession, finalize: driveFinalize } : null,
   ice: () => ICE,
-  streamDrive: DRIVE ? (req, res, id, headers) => streamFromDrive(req, res, id, headers) : null
+  streamDrive: DRIVE ? (req, res, id, headers) => streamFromDrive(req, res, id, headers) : null,
+  driveToken: DRIVE ? async () => ({ token: await driveToken(), exp: gTokExp }) : null      // TEST: viewers read a video straight from Google (scope drive.file = only this app's own files, ~1 h)
   });
 }
 

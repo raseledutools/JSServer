@@ -1621,6 +1621,7 @@ function vmime(f) {
   var e = (/\.([a-z0-9]{1,5})$/i.exec(f.name || f.stored || '') || [])[1];
   return { mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', '3gp': 'video/3gpp', mkv: 'video/x-matroska' }[(e || '').toLowerCase()] || 'video/mp4';
 }
+var DTOK = null, DIRECT_OFF = false;                           // TEST: Google token for straight-from-Drive downloads; DIRECT_OFF once Google refused (then the phone / tunnel path is used)
 var VP = {};                                                  // half downloaded videos: key -> { total, chunks, live } (a tap again goes on from there)
 function vpct(key) { var p = VP[key]; if (!p || !p.total) return 0; var s = 0; p.chunks.forEach(function (c) { s += c.size; }); return Math.min(99, Math.floor(s * 100 / p.total)); }
 function vfetch(f, onProg, ctl) {
@@ -1629,6 +1630,17 @@ function vfetch(f, onProg, ctl) {
   var url = vsrc(f), key = vkey(f), head = token ? { Authorization: 'Bearer ' + token } : {}, total = +f.size || 0, CH = 2097152;
   var viaTunnel = /lhr\.life|serveo/i.test(location.hostname + (base || ''));   // free SSH tunnel: one slow shared line, so fewer pieces at once and more patience
   var STALL = viaTunnel ? 25000 : 10000, PAR = viaTunnel ? 2 : 4;
+  var dir = null, useDirect = false;
+  function target() { return useDirect ? 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(f.driveId) + '?alt=media' : url; }
+  function pickDirect() {                                      // ask the server phone for a Google token (a tiny request), then read the file from Google itself
+    if (DIRECT_OFF || !f.driveId || f.stored) return Promise.resolve();
+    if (DTOK && DTOK.exp - Date.now() > 120000) { dir = DTOK; useDirect = true; ctl.direct = true; return Promise.resolve(); }
+    return fetch((base || '') + '/tel/dltoken/' + encodeURIComponent(f.driveId), { headers: head, cache: 'no-store', signal: ctl.signal })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) { if (j && j.token) { DTOK = { token: j.token, exp: j.exp }; dir = DTOK; useDirect = true; ctl.direct = true; } })
+      .catch(function () { });
+  }
+  function lostDirect() { useDirect = false; DIRECT_OFF = true; ctl.direct = false; }   // Google said no (CORS / token): carry on through the server phone
   var NORANGE = { norange: true }, halted = false;
   function isAbort(e) { return !!e && e.name === 'AbortError' && ctl.signal.aborted; }       // the person paused it (a stalled piece is aborted by us: that is a retry, not a stop)
   function abortErr() { var e = new Error('abort'); e.name = 'AbortError'; return e; }
@@ -1651,21 +1663,21 @@ function vfetch(f, onProg, ctl) {
     })();
   }
   function hdrs(range) {
-    var hd = {};
-    Object.keys(head).forEach(function (k) { hd[k] = head[k]; });
+    var hd = {}, src = useDirect ? { Authorization: 'Bearer ' + dir.token } : head;
+    Object.keys(src).forEach(function (k) { hd[k] = src[k]; });
     if (range) hd.Range = range;
     return hd;
   }
   function whole() {                                          // the server gives no byte ranges (or the size is unknown): one stream, 3 tries
     var tries = 0;
     function go() {
-      return fetch(url, { headers: hdrs(''), signal: ctl.signal, cache: 'no-store' })
+      return fetch(target(), { headers: hdrs(''), signal: ctl.signal, cache: 'no-store' })
         .then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return readBody(r, function (g) { onProg(g, total); }); })
-        .catch(function (e) { if (isAbort(e) || ++tries >= 3) throw e; return wait(1500 * tries).then(go); });
+        .catch(function (e) { if (isAbort(e)) throw e; if (useDirect) { lostDirect(); return go(); } if (++tries >= 3) throw e; return wait(1500 * tries).then(go); });
     }
     return go().then(function (blob) { return new Blob([blob], { type: vmime(f) }); });
   }
-  if (!total) return whole();
+  if (!total) return pickDirect().then(whole);
   var st = VP[key] && VP[key].total === total ? VP[key] : (VP[key] = { total: total, chunks: [], live: {} });
   var n = Math.ceil(total / CH), next = 0;
   function sofar() {
@@ -1684,7 +1696,7 @@ function vfetch(f, onProg, ctl) {
       if (ctl.signal.aborted) return Promise.reject(abortErr());
       ctl.signal.addEventListener('abort', onUser);
       poke();
-      return fetch(url, { headers: hdrs('bytes=' + a + '-' + b), signal: pc.signal, cache: 'no-store' }).then(function (r) {
+      return fetch(target(), { headers: hdrs('bytes=' + a + '-' + b), signal: pc.signal, cache: 'no-store' }).then(function (r) {
         poke();
         if (r.status === 416) return { past: true };                                     // the file is shorter than the size we were told
         if (r.status === 200) throw NORANGE;
@@ -1702,6 +1714,7 @@ function vfetch(f, onProg, ctl) {
         done();
         delete st.live[i];
         if (ctl.signal.aborted) throw abortErr();
+        if (useDirect) { lostDirect(); tries = 0; return go(); }   // the straight-from-Google try failed: same piece again, through the phone
         if (e === NORANGE || halted) throw e;
         if (++tries >= 6) throw new Error(e && e.name === 'AbortError' ? 'timeout' : (e && e.message) || 'error');
         return wait(Math.min(6000, 600 * tries)).then(go);
@@ -1716,9 +1729,12 @@ function vfetch(f, onProg, ctl) {
     var i = next++;
     return one(i).then(worker);
   }
-  var ws = [];
-  for (var w = 0; w < Math.min(PAR, n); w++) ws.push(worker());
-  return Promise.all(ws).then(function () {
+  return pickDirect().then(function () {
+    if (useDirect) { PAR = 4; STALL = 10000; }                  // straight from Google: no slow shared line, so full speed
+    var ws = [];
+    for (var w = 0; w < Math.min(PAR, n); w++) ws.push(worker());
+    return Promise.all(ws);
+  }).then(function () {
     var blob = new Blob(st.chunks, { type: vmime(f) });
     delete VP[key];
     return blob;
@@ -1740,7 +1756,7 @@ function dlVideoCard(f) {
     var ctl = busy = new AbortController();
     card.classList.add('ld');
     dur.textContent = '⬇ ' + (VP[key] ? vpct(key) : 0) + '%';
-    vfetch(f, function (g, t) { dur.textContent = '⬇ ' + (t ? Math.min(99, Math.floor(g * 100 / t)) + '% · ' : '') + fmtSize(g) + (t ? ' / ' + fmtSize(t) : ''); }, ctl)
+    vfetch(f, function (g, t) { dur.textContent = '⬇ ' + (ctl.direct ? '⚡ ' : '') + (t ? Math.min(99, Math.floor(g * 100 / t)) + '% · ' : '') + fmtSize(g) + (t ? ' / ' + fmtSize(t) : ''); }, ctl)
       .then(function (blob) { VB[key] = URL.createObjectURL(blob); idle(); playVideo(VB[key], f.name); })
       .catch(function (e) {
         if (e && e.name === 'AbortError') return idle();

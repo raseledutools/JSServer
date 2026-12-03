@@ -840,6 +840,17 @@ module.exports = function createTelephone(opt) {
       'X-Content-Type-Options': 'nosniff' };
     opt.streamDrive(req, res, id, headers).catch(() => { if (!res.headersSent) { res.writeHead(502); res.end(); } });
   }
+  function dltoken(req, res, me, id) {
+    // a short-lived Google token so the viewer's own phone can read the video straight from Drive (no phone / tunnel in between).
+    // Only handed out for a file this person is allowed to see; it can only reach files this app created (drive.file scope).
+    if (!opt.driveToken) { res.writeHead(404); return res.end(); }
+    const x = withFile().find((y) => y.file.driveId === id && (!y.to || canSee(y, me)));
+    if (!x) { res.writeHead(404); return res.end(); }
+    opt.driveToken().then((t) => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ token: t.token, exp: t.exp }));
+    }).catch(() => { if (!res.headersSent) { res.writeHead(502); res.end(); } });
+  }
   function camRec(req, res, u) {
     if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
     if (!ensureCctv()) { req.resume(); return fail(res, 409, 'no users yet'); }
@@ -951,6 +962,7 @@ module.exports = function createTelephone(opt) {
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
     if (req.method === 'GET' && op === 'cam/info') { camInfo(res, me, req); return true; }
+    if (req.method === 'GET' && op.startsWith('dltoken/')) { dltoken(req, res, me, decodeURIComponent(op.slice(8))); return true; }
     if ((req.method === 'GET' || req.method === 'HEAD') && op.startsWith('dlf/')) { dlf(req, res, me, decodeURIComponent(op.slice(4))); return true; }
     if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/rtc') { readJson(req, res, (d) => rtcOffer(res, me, d, req)); return true; }
