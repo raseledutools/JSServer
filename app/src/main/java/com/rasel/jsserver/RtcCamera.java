@@ -62,6 +62,7 @@ final class RtcCamera {
     private final int port;
     private final boolean wantFront;
     private volatile boolean stopped = false;
+    private volatile HttpURLConnection pollConn;              // the running long poll: stop() cuts it, so no old poller outlives this camera
     private volatile boolean front = false;
     boolean isFront() { return front; }
 
@@ -208,6 +209,7 @@ final class RtcCamera {
         if (stopped && factory == null) return;
         stopped = true;
         try { if (poller != null) poller.interrupt(); } catch (Throwable ignored) { }
+        try { HttpURLConnection pc0 = pollConn; if (pc0 != null) pc0.disconnect(); } catch (Throwable ignored) { }   // the server forgets this poller at once
         if (torchOn) setTorch(false);
         routeSpeaker(false);
         try { if (track != null && recorder != null) track.removeSink(recorder); } catch (Throwable ignored) { }
@@ -400,9 +402,13 @@ final class RtcCamera {
                         + (front ? "front" : "back")).openConnection();
                 c.setConnectTimeout(2500);
                 c.setReadTimeout(15000);
+                pollConn = c;
+                if (stopped) return;
                 int code = c.getResponseCode();
+                if (stopped) return;                                   // stopped while waiting: never touch the closed camera
                 if (code == 200) {
                     JSONObject j = new JSONObject(readAll(c.getInputStream()));
+                    if (stopped) { postAnswer(j.getString("id"), null); return; }
                     onOffer(j.getString("id"), j.getString("sdp"), j.optJSONArray("ice"));
                 } else if (code != 204) {
                     Thread.sleep(1000);

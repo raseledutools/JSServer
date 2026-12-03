@@ -632,6 +632,7 @@ module.exports = function createTelephone(opt) {
     return Buffer.concat([hdr, jpg]);
   }
   function camStore(jpg, rot, side, w, h) {
+    if (rtc.waiters.size || rtc.at) rtcDropPoll();           // pictures are arriving: this is JPEG mode, an old WebRTC poller must not keep saying 'rtc'
     cam.jpg = jpg; cam.seq++; cam.at = Date.now(); cam.rot = rot; cam.side = side;
     if (w) cam.w = w; if (h) cam.h = h;
     camWake();
@@ -659,6 +660,10 @@ module.exports = function createTelephone(opt) {
   const rtc = { at: 0, side: 'back', q: [], waiters: new Set(), pend: new Map() };
   const rtcOn = () => rtc.waiters.size > 0 || Date.now() - rtc.at < 7000;
   const rtcKick = () => { Array.from(rtc.waiters).forEach((w) => w()); };
+  function rtcDropPoll() {
+    Array.from(rtc.waiters).forEach((w) => w());           // answers the waiting poller with 'nothing' (the offers stay for a live camera)
+    rtc.at = 0;
+  }
   function rtcReset() {
     rtc.at = 0; rtc.q.length = 0;
     rtc.pend.forEach((p) => { clearTimeout(p.timer); json(p.res, 200, { on: false }); });
