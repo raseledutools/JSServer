@@ -62,3 +62,22 @@ CCTV গ্রুপে অ্যালার্ম (মানুষ/নড়�
 - **স্মার্ট:** অচেনা মানুষ (`stranger`), লাইন ক্রস (`lineCross`, `lineDir`), ঘোরাঘুরি (`loiter`), জীবজন্তু (`objAnimal`), যানবাহন (`objVehicle`), ফেলে যাওয়া ব্যাগ (`objBag`)। লাইন ক্রস / ঘোরাঘুরি / ব্যাগ শুধু "শুধু মানুষ" মোডে।
 - **ছবি/ভিডিও/সতর্কতা:** ছবিতে বক্স+সময় (`photoBox`), ৩টা ছবি (`photoMulti`), আগে-পরের ভিডিও ক্লিপ (`clip`), ব্যাটারি/নেট সতর্কতা (`devWarn`), ক্যামেরা অফলাইন সতর্কতা (`offlineWarn`)।
 - সার্ভারে `POST /tel/cam/motion?kind=stranger|cross|loiter|object|sys|extra&txt=...` — প্রতিটা `kind` এর আলাদা মেসেজ-বিরতি।
+
+## Helper as a personal agent (owner only)
+
+Write a short command to **Helper** in the Telephone chat; the owner's phones carry it out. No AI key is needed for the plain commands.
+
+| Command (English / Banglish / Bangla) | What happens |
+|---|---|
+| `flash on` / `flash off` | flashlight of the server phone |
+| `cctv flash on` / `cctv flash off` | light of the CCTV camera |
+| `cctv chalu` / `cctv bondho` | CCTV camera on / paused |
+| `cctv front camera` / `cctv back camera` | switch camera side |
+| `cctv quality low / mid / high` | stream quality |
+| `cctv motion / recording / stranger / animal / vehicle / bag on-off` | the matching alert or recording switch |
+| `cctv status` | camera state |
+| `ফোন খুঁজে দাও` / `phone ring stop` | server phone rings loudly for one minute |
+| `help` | list of commands |
+
+Anything else that sounds like an order is passed to the AI, which may answer with one `[[CMD {json}]]` line; the server re-checks every field before acting.
+Only the owner (first registered user) can run commands. How it works: `tel.js` (`agentParse` / `agentRun`) -> `/tel/cam/wake` -> `CamWake.java` (flashlight, ring) and the existing camera settings long-poll (CCTV).

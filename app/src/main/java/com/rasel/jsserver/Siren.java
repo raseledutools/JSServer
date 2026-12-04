@@ -46,7 +46,16 @@ final class Siren {
     }
 
     static synchronized void start(Context c) {
-        if (track != null || !enabled(c)) return;
+        start(c, false);
+    }
+
+    /** Helper command "find my phone": rings for one minute, loud, even when the CCTV siren is switched off. */
+    static synchronized void startFind(Context c) {
+        start(c, true);
+    }
+
+    private static synchronized void start(Context c, boolean find) {
+        if (track != null || (!find && !enabled(c))) return;
         try {
             // one cycle: 0.45 s at 960 Hz, then 0.45 s at 770 Hz (a little 3rd harmonic makes it sharp and loud)
             int seg = (int) (RATE * 0.45);
@@ -70,7 +79,7 @@ final class Siren {
                     .build();
             t.write(pcm, 0, pcm.length);
             t.setLoopPoints(0, pcm.length, -1);
-            if (boost(c)) {                                              // owner wants it loud whatever the media volume is: raised now, put back on stop
+            if (find || boost(c)) {                                              // owner wants it loud whatever the media volume is: raised now, put back on stop
                 try {
                     AudioManager am = (AudioManager) c.getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
                     if (am != null && savedVol < 0) {
@@ -83,7 +92,7 @@ final class Siren {
             t.play();
             track = t;
             int sc = secs(c);
-            main.postDelayed(autoStop, sc <= 0 ? CAP_MS : sc * 1000L);
+            main.postDelayed(autoStop, find ? 60000L : sc <= 0 ? CAP_MS : sc * 1000L);
         } catch (Throwable e) {
             track = null;
         }

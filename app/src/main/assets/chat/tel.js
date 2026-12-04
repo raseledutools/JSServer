@@ -255,6 +255,127 @@ module.exports = function createTelephone(opt) {
   const botWhy = (e) => e.status === 401 || e.status === 403 ? 'API key ভুল বা অনুমতি নেই' : e.status === 404 ? 'model বা ঠিকানা ভুল'
     : e.status === 429 ? 'API এর সীমা শেষ, পরে চেষ্টা করুন' : e.status ? 'সার্ভিস সমস্যা (' + e.status + ')' : 'ইন্টারনেট বা সার্ভিসে যোগাযোগ হচ্ছে না';
   function botSay(to, text) { addMsg({ from: BOT, to, type: 'text', text: clean(text, 4000) || '…' }); }
+  // ---- Helper as a personal agent: short commands written to Helper are carried out on the phones ("flash on", "cctv flash off",
+  // "cctv front camera", "ফোন খুঁজে দাও" ...). Plain word rules run first (no AI / key needed); if they do not match, the AI may
+  // answer with one [[CMD {json}]] line (owner only). Only the owner can run any of it. Every action is checked here, never trusted.
+  const phoneQ = [];                                      // commands for the app on THIS (server) phone, handed out by /tel/cam/wake
+  const phoneState = { torch: false, err: '', at: 0 };    // what that app reported back
+  const ONW = /(^|[^a-z])(on|chalu|jalao|jalo|jolao|start|enable)([^a-z]|$)|(^|\s)অন(\s|$)|চালু|জ্বালা|জ্বাল|জালা|খোল|বাজাও|খুঁজ|khuj/;
+  const OFFW = /(^|[^a-z])(off|bondho|bondo|nibhao|nivao|stop|disable|band)([^a-z]|$)|(^|\s)অফ(\s|$)|বন্ধ|নিভা|নিভি|থামা/;
+  const CCTVW = /cctv|cc ?cam|সিসি|ক্যামেরা|camera|(^|[^a-z])cam([^a-z]|$)/;
+  const FLASHW = /flash|torch|light|ফ্ল্যাশ|ফ্লাশ|ফ্লেশ|টর্চ|লাইট/;
+  const TOG = [                                            // [config key, words, name]; order matters (first match wins)
+    ['motionTorch', /(motion|মোশন).*(flash|torch|light|লাইট|ফ্ল্যাশ|ফ্লাশ|টর্চ)|(flash|torch|light|লাইট|ফ্ল্যাশ|ফ্লাশ|টর্চ).*(motion|মোশন)/, 'মোশনে অটো লাইট'],
+    ['stranger', /stranger|অচেনা/, 'অচেনা মানুষ এলার্ট'],
+    ['lineCross', /line ?cross|লাইন/, 'লাইন পার হওয়ার এলার্ট'],
+    ['loiter', /loiter|ঘোরাঘুরি|ঘুরঘুর/, 'ঘোরাঘুরির এলার্ট'],
+    ['objAnimal', /animal|পশু|কুকুর|বিড়াল/, 'পশুর এলার্ট'],
+    ['objVehicle', /vehicle|গাড়ি|গাড়ী/, 'গাড়ির এলার্ট'],
+    ['objBag', /(^|[^a-z])bag([^a-z]|$)|ব্যাগ/, 'ফেলে যাওয়া ব্যাগের এলার্ট'],
+    ['rec', /record|রেকর্ড/, 'রেকর্ডিং'],
+    ['intercom', /intercom|talk|কথা বল|মাইক/, 'ইন্টারকম (কথা বলা)'],
+    ['motion', /motion|মোশন|alert|এলার্ট|অ্যালার্ট/, 'মোশন এলার্ট'],
+  ];
+  const AGENT_HELP = 'আমি এই কমান্ডগুলো চালাতে পারি (শুধু মালিকের জন্য):\n'
+    + '• flash on / flash off — এই সার্ভার ফোনের ফ্ল্যাশ\n• cctv flash on / off — CCTV ক্যামেরার ফ্ল্যাশ\n'
+    + '• cctv chalu / bondho — CCTV ক্যামেরা চালু বা বন্ধ\n• cctv front camera / back camera\n• cctv quality low / mid / high\n'
+    + '• cctv motion / recording / stranger / animal / vehicle / bag on-off\n• cctv status — CCTV এর অবস্থা\n• ফোন খুঁজে দাও / phone ring stop — সার্ভার ফোন বাজবে';
+  function agentParse(raw) {                               // text -> action object, or null when it is no command
+    const t = String(raw || '').toLowerCase().trim();
+    if (!t || t.length > 100) return null;
+    if (/^(help|commands?|কমান্ড|কমান্ড লিস্ট|কমান্ডগুলো)$/.test(t)) return { t: 'help' };
+    const cctv = CCTVW.test(t), flash = FLASHW.test(t);
+    if (cctv && /status|স্ট্যাটাস|অবস্থা/.test(t)) return { t: 'status' };
+    if (/\?|কিনা|নাকি|কি না/.test(t)) return null;          // a question, not an order
+    const on = ONW.test(t), off = OFFW.test(t);
+    if (/(phone|ফোন|mobile|মোবাইল).*(ring|বাজা|খুঁজ|khuj|find)|(ring|find|খুঁজ|খুজ|khuj|বাজা).*(phone|ফোন|মোবাইল)/.test(t) && !cctv)
+      return { t: 'ring', on: !(off && !on) };
+    if (cctv && /front|সামনে|selfie|সেলফি/.test(t)) return { t: 'side', side: 'front' };
+    if (cctv && /(^|[^a-z])(back|rear)([^a-z]|$)|পেছন|পিছ/.test(t)) return { t: 'side', side: 'back' };
+    if (cctv && /quality|কোয়ালিটি/.test(t)) {
+      const q = /high|বেশি|হাই|hd/.test(t) ? 'high' : /low|কম|লো/.test(t) ? 'low' : /mid|medium|মাঝারি/.test(t) ? 'mid' : '';
+      return q ? { t: 'quality', q } : null;
+    }
+    if (on === off) return null;                            // neither (or both): leave it to the AI chat
+    if (cctv) { for (const g of TOG) if (g[1].test(t)) return { t: 'toggle', k: g[0], on }; }
+    if (flash) return { t: 'torch', target: cctv ? 'cctv' : 'phone', on };
+    if (cctv) return { t: 'cam', on };
+    return null;
+  }
+  function agentRun(who, a) {                               // action object -> reply text. All checks are here (the AI's JSON is untrusted)
+    if (!a || typeof a !== 'object') return '⚠ কমান্ডটা বুঝতে পারিনি।';
+    if (a.t === 'help') return isOwner(who) ? AGENT_HELP : 'কমান্ড শুধু মালিক চালাতে পারেন। আমাকে সাধারণ প্রশ্ন করতে পারেন।';
+    if (!isOwner(who)) return '🔒 এই কমান্ড শুধু মালিক চালাতে পারেন।';
+    const kind = rtcOn() ? 'rtc' : camOn() ? 'jpeg' : '';
+    const live = () => 'CCTV ক্যামেরা এখন চালু নেই। আগে "cctv chalu" লিখুন।';
+    if (a.t === 'status') {
+      return 'CCTV: ' + (kind ? 'চালু (' + (kind === 'rtc' ? 'WebRTC' : 'JPEG') + ', ' + ((kind === 'rtc' ? rtc.side : cam.side) === 'front' ? 'সামনের' : 'পেছনের') + ' ক্যামেরা)' : camCfg.camOn === false ? 'থামানো আছে' : 'বন্ধ')
+        + '\nফ্ল্যাশ: ' + (camState.torch ? 'জ্বলছে' : 'নেভানো') + ' · কোয়ালিটি: ' + camCfg.quality
+        + '\nমোশন এলার্ট: ' + (camCfg.motion ? 'চালু' : 'বন্ধ') + ' · রেকর্ডিং: ' + (camCfg.rec ? 'চালু' : 'বন্ধ');
+    }
+    if (a.t === 'torch') {
+      if (typeof a.on !== 'boolean') return '⚠ চালু না বন্ধ, বুঝতে পারিনি।';
+      if (a.target === 'cctv') {
+        if (!kind) return a.on ? live() : 'CCTV ক্যামেরা বন্ধই আছে, ফ্ল্যাশও নেভানো।';
+        camCfg.torch = a.on; cfgChanged();
+        if (a.on) setTimeout(() => { if (camState.torchOk === false) botSay(who, '⚠ ক্যামেরার ফ্ল্যাশ জ্বলেনি। সম্ভবত সামনের ক্যামেরা চলছে (তাতে ফ্ল্যাশ নেই)। "cctv back camera" লিখে দেখুন।'); }, 3500);
+        return 'CCTV ক্যামেরার ফ্ল্যাশ ' + (a.on ? 'চালু' : 'বন্ধ') + ' করলাম 🔦';
+      }
+      if (a.target !== 'phone') return '⚠ কোন ফোনের ফ্ল্যাশ, বুঝতে পারিনি।';
+      return phoneDo(who, { c: 'torch', on: a.on }, a.on ? '🔦 সার্ভার ফোনের ফ্ল্যাশ চালু করলাম।' : 'সার্ভার ফোনের ফ্ল্যাশ বন্ধ করলাম।');
+    }
+    if (a.t === 'ring') {
+      if (typeof a.on !== 'boolean') return '⚠ বুঝতে পারিনি।';
+      return phoneDo(who, { c: 'ring', on: a.on }, a.on ? '🔔 সার্ভার ফোন বাজাচ্ছি (১ মিনিট, বন্ধ করতে "phone ring stop")।' : 'ফোনের বাজানো বন্ধ করলাম।');
+    }
+    if (a.t === 'side') {
+      if (a.side !== 'front' && a.side !== 'back') return '⚠ সামনে না পেছনে?';
+      if (!kind) return live();
+      camCfg.side = a.side; cfgChanged();
+      return 'CCTV ' + (a.side === 'front' ? 'সামনের' : 'পেছনের') + ' ক্যামেরায় বদলালাম 📷';
+    }
+    if (a.t === 'quality') {
+      if (['low', 'mid', 'high'].indexOf(a.q) < 0) return '⚠ কোয়ালিটি বুঝতে পারিনি।';
+      camCfg.quality = a.q; cfgChanged();
+      return 'CCTV কোয়ালিটি ' + a.q + ' করলাম।';
+    }
+    if (a.t === 'cam') {
+      if (typeof a.on !== 'boolean') return '⚠ চালু না বন্ধ, বুঝতে পারিনি।';
+      if (a.on) {
+        camReq.at = Date.now(); camReq.front = camCfg.side === 'front'; camReq.rtc = camCfg.mode !== 'jpeg'; camState.startErr = '';
+        camCfg.camOn = true; cfgChanged();
+        return 'CCTV ক্যামেরা চালুর অনুরোধ পাঠালাম 📷 (ফোনে কয়েক সেকেন্ড লাগতে পারে)।';
+      }
+      camCfg.camOn = false; cfgChanged();
+      return 'CCTV ক্যামেরা থামালাম।';
+    }
+    if (a.t === 'toggle') {
+      const g = TOG.find((x) => x[0] === a.k);
+      if (!g || typeof a.on !== 'boolean') return '⚠ কমান্ডটা বুঝতে পারিনি।';
+      camCfg[g[0]] = a.on; cfgChanged();
+      return g[2] + ' ' + (a.on ? 'চালু' : 'বন্ধ') + ' করলাম ✅';
+    }
+    return '⚠ কমান্ডটা বুঝতে পারিনি।';
+  }
+  function phoneDo(who, cmd, okText) {                      // queue a command for the app on this phone, then confirm what really happened
+    const sentAt = Date.now();
+    phoneQ.push(Object.assign({ at: sentAt }, cmd));
+    if (phoneQ.length > 10) phoneQ.shift();
+    phoneState.err = '';
+    setTimeout(() => {
+      if (phoneState.at < sentAt) botSay(who, '⚠ ফোনের অ্যাপ সাড়া দেয়নি। অ্যাপ/সার্ভার চালু আছে কিনা দেখুন।');
+      else if (phoneState.err) botSay(who, '⚠ ' + (phoneState.err === 'camera_in_use' ? 'ক্যামেরা এখন CCTV এ ব্যস্ত, তাই ফোনের ফ্ল্যাশ জ্বলল না। "cctv flash on" ব্যবহার করুন।' : phoneState.err === 'no_flash' ? 'এই ফোনে ফ্ল্যাশ পাইনি।' : 'ফোনে কমান্ড চালানো গেল না (' + phoneState.err + ')।'));
+    }, 3500);
+    return okText;
+  }
+  function agentTry(who, raw) {                             // 'who' wrote 'raw' to Helper; a reply text when it was a command, else null
+    const a = agentParse(raw);
+    return a ? agentRun(who, a) : null;
+  }
+  const AGENT_AI = ' The owner can also ask you to operate the phone or CCTV. When the request is such an order and is not a plain question, answer with ONLY one line [[CMD {json}]] and nothing else, json being one of: '
+    + '{"t":"torch","target":"phone","on":true} (flashlight of the server phone; target "cctv" = the CCTV camera light), {"t":"side","side":"front"} (or "back"), {"t":"cam","on":true} (CCTV camera on/off), '
+    + '{"t":"ring","on":true} (make the server phone ring so it can be found), {"t":"quality","q":"low"} (low/mid/high), {"t":"status"}. Otherwise answer normally.';
+
   function botAnswer(who) {
     if (botBusy.has(who) || !user(BOT)) return;                    // newer messages are picked up when the running answer ends
     const chat = db.msgs.filter((m) => !m.del && (m.from === who && m.to === BOT || m.from === BOT && m.to === who));
@@ -262,12 +383,14 @@ module.exports = function createTelephone(opt) {
     if (!last || last.from !== who) return;
     chat.forEach((m) => { if (m.from === who && m.read.indexOf(BOT) < 0) { m.dl.push(BOT); m.read.push(BOT); touch(m); } });
     if (!botCfg.on) return botSay(who, 'Helper এখন বন্ধ আছে।');
+    const ag = last.text ? agentTry(who, last.text) : null;          // a device command: no AI and no key needed
+    if (ag) return botSay(who, ag);
     if (!ready()) return botSay(who, 'Helper এখনো চালু হয়নি। মালিককে মেনু → "🤖 Helper সেটিং" থেকে API key দিতে বলুন।');
     if (!last.text) return botSay(who, 'আমি এখন শুধু লেখা পড়তে পারি। লিখে পাঠান।');
     const now = Date.now(), used = (botUsed.get(who) || []).filter((t) => now - t < 600000);
     if (used.length >= 20) return botSay(who, 'অনেক প্রশ্ন হয়ে গেছে। কয়েক মিনিট পরে আবার লিখুন।');
     used.push(now); botUsed.set(who, used);
-    const messages = [{ role: 'system', content: 'You are Helper, a friendly assistant inside a private chat app. Answer in the language the person writes (Bangla by default). Keep answers short and clear, in plain text without markdown.' }]
+    const messages = [{ role: 'system', content: 'You are Helper, a friendly assistant inside a private chat app. Answer in the language the person writes (Bangla by default). Keep answers short and clear, in plain text without markdown.' + (isOwner(who) ? AGENT_AI : '') }]
       .concat(chat.filter((m) => m.text).slice(-12).map((m) => ({ role: m.from === BOT ? 'assistant' : 'user', content: m.text })));
     botBusy.add(who);
     const typingOn = () => { typing.set(who + '|' + BOT, Date.now()); db.rev++; wake([who]); };
@@ -276,6 +399,8 @@ module.exports = function createTelephone(opt) {
     const done = (text) => {
       clearInterval(tick); botBusy.delete(who); typing.delete(who + '|' + BOT);
       const newer = db.msgs.some((m) => m.from === who && m.to === BOT && !m.del && m.read.indexOf(BOT) < 0);
+      const cm = /\[\[CMD\s*(\{[^\]]*\})\s*\]\]/.exec(String(text || ''));
+      if (cm) { let a = null; try { a = JSON.parse(cm[1]); } catch (e) {} text = agentRun(who, a); }
       botSay(who, text);
       if (newer) botAnswer2(who);
     };
@@ -1047,7 +1172,10 @@ module.exports = function createTelephone(opt) {
     camReq.polled = Date.now();
     const go = camReq.at > 0 && Date.now() - camReq.at < 30000;
     camReq.at = 0;
-    json(res, 200, go ? { start: true, front: camReq.front, rtc: camReq.rtc } : { start: false });
+    const out = go ? { start: true, front: camReq.front, rtc: camReq.rtc } : { start: false };
+    const fresh = phoneQ.splice(0).filter((c) => Date.now() - c.at < 30000);
+    if (fresh.length) out.phone = fresh.map((c) => ({ c: c.c, on: c.on }));
+    json(res, 200, out);
   }
   function camStateSet(req, res) {
     if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
@@ -1056,6 +1184,11 @@ module.exports = function createTelephone(opt) {
       if (d.reset === true) camState.startErr = '';
       if (typeof d.torch === 'boolean') camState.torch = d.torch;
       if (typeof d.torchOk === 'boolean') camState.torchOk = d.torchOk;
+      if (typeof d.phoneTorch === 'boolean' || typeof d.phoneErr === 'string') {          // the app answers a command of the Helper
+        if (typeof d.phoneTorch === 'boolean') phoneState.torch = d.phoneTorch;
+        phoneState.err = typeof d.phoneErr === 'string' ? d.phoneErr.slice(0, 30) : '';
+        phoneState.at = Date.now();
+      }
       if (d.reset === true && camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }       // a fresh camera start is never 'paused'
       json(res, 200, { ok: true });
     });
