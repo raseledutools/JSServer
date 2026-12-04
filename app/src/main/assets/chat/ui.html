@@ -1014,6 +1014,7 @@ function homeMenu() {
   });
   if (window.Notification && Notification.permission === 'default') d.btn('🔔  Allow notifications', 'ghost', function () { Notification.requestPermission(); });
   if (window.JSApp) d.btn('🖥  Server', 'ghost', function () { JSApp.openServer(); });
+  if (window.JSApp && JSApp.switchToNative) d.btn('📱  পুরো অ্যাপ নেটিভ UI তে নিন', 'ghost', function () { JSApp.switchToNative(); });
   d.btn('🚪  Log out', 'red', logout);
   d.btn('Close', 'outline', function () {});
 }

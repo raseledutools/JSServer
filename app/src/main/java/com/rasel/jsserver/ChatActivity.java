@@ -55,6 +55,14 @@ public class ChatActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        // native-UI mode: a plain tap on the app icon opens the native home instead of the web view
+        Intent li = getIntent();
+        if (getSharedPreferences("js", MODE_PRIVATE).getBoolean("ui_native", false) && li != null
+                && Intent.ACTION_MAIN.equals(li.getAction()) && li.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            finish();
+            return;
+        }
         unlocked = false;
         talkPending = getIntent() != null && getIntent().getBooleanExtra("talk", false);   // opened by the alert screen's talk button
 
@@ -215,6 +223,20 @@ public class ChatActivity extends Activity {
 
         @JavascriptInterface
         public void remoteCamSetup() { runOnUiThread(() -> startActivity(new Intent(ChatActivity.this, CamStartActivity.class).putExtra("setup", true))); }
+
+        /** true when the whole app is set to open in the native UI */
+        @JavascriptInterface
+        public boolean nativeUi() { return getSharedPreferences("js", MODE_PRIVATE).getBoolean("ui_native", false); }
+
+        /** switches the whole app to the native UI (the native home asks for the server password) */
+        @JavascriptInterface
+        public void switchToNative() {
+            runOnUiThread(() -> {
+                getSharedPreferences("js", MODE_PRIVATE).edit().putBoolean("ui_native", true).apply();
+                startActivity(new Intent(ChatActivity.this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                finish();
+            });
+        }
 
         @JavascriptInterface
         public void openServer() {

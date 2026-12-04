@@ -60,6 +60,8 @@ public class MainActivity extends Activity {
     private ScrollView sv;
     private LinearLayout body;
     private String page = "home";
+    private boolean ready = false;                      // UI is built (false while the native password is asked)
+    private static volatile boolean nativeAuth = false; // password accepted in native-UI mode
     private TextView badgeServer, badgeScreen, badgeUpdate;
     private final java.util.HashMap<String, LinearLayout> pages = new java.util.HashMap<>();
     private TextView scrNote;
@@ -90,9 +92,19 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        if (!ChatActivity.unlocked && !getIntent().getBooleanExtra("update", false)) {
-            startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
-            finish();
+        if (!ChatActivity.unlocked && !nativeAuth && !getIntent().getBooleanExtra("update", false)) {
+            if (!getSharedPreferences("js", MODE_PRIVATE).getBoolean("ui_native", false)) {
+                startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                finish();
+                return;
+            }
+            // native-UI mode: ask the server password here instead of in the web view
+            getWindow().setStatusBarColor(BG);
+            getWindow().setNavigationBarColor(BG);
+            View blank = new View(this);
+            blank.setBackgroundColor(BG);
+            setContentView(blank);
+            askNativePassword();
             return;
         }
         prefs = getSharedPreferences("js", MODE_PRIVATE);
@@ -143,6 +155,26 @@ public class MainActivity extends Activity {
         updBtn = btn("", ACCENT, BG, v -> startUpdate());
         updBtn.setVisibility(View.GONE);
         home.addView(updBtn, top(10));
+
+        // whole-app UI mode: native (this screen) or the web view
+        home.addView(section("অ্যাপের UI"), top(22));
+        LinearLayout cUi = card();
+        final Switch nativeCb = toggleRow(cUi, "নেটিভ UI (পুরো অ্যাপ)", "বন্ধ করলে পুরো অ্যাপ আগের ওয়েব ভিউ সিস্টেমে ফিরবে");
+        nativeCb.setChecked(prefs.getBoolean("ui_native", false));
+        nativeCb.setOnCheckedChangeListener((cb, on) -> {
+            prefs.edit().putBoolean("ui_native", on).apply();
+            if (!on) {
+                nativeAuth = false;
+                startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                finish();
+            } else {
+                toast("নেটিভ UI চালু। এখন থেকে অ্যাপ আইকনে চাপলে এই স্ক্রিন খুলবে");
+            }
+        });
+        cUi.addView(divider());
+        cUi.addView(navRow("💬", "চ্যাট, কল ও মিডিয়া", "ওয়েব ভিউতে খোলে (এগুলো এখনো নেটিভ নয়)", null,
+                () -> startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP))));
+        home.addView(cUi, lp());
 
         // quick control: server / CCTV mode
         home.addView(section("দ্রুত নিয়ন্ত্রণ"), top(22));
@@ -335,6 +367,7 @@ public class MainActivity extends Activity {
 
         setContentView(sv);
         showPage(page);
+        ready = true;
 
         UpdateReceiver.schedule(this); // keep the background update check alive
         handleIntent(getIntent());
@@ -348,6 +381,7 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (!ready) return;
         handleIntent(intent);
     }
 
@@ -362,6 +396,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!ready) return;
         if (shareBox != null) {                       // the real state may differ from the tick (permission refused, service stopped, error)
             syncScr = true;
             shareBox.setChecked(prefs.getBoolean("scr_share", false) && ScreenShareService.running());
@@ -1071,6 +1106,34 @@ public class MainActivity extends Activity {
         p.addView(bar, lp());
         pages.put(id, p);
         return p;
+    }
+
+    private void askNativePassword() {
+        final EditText e = new EditText(this);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        e.setHint("Password");
+        new AlertDialog.Builder(this)
+                .setTitle("Server")
+                .setMessage("অ্যাপে ঢুকতে password দিন")
+                .setView(e)
+                .setCancelable(false)
+                .setPositiveButton("ঢুকুন", (d, w) -> {
+                    if (ServerPass.check(this, e.getText().toString())) {
+                        nativeAuth = true;
+                        recreate();
+                    } else {
+                        toast("ভুল password");
+                        askNativePassword();
+                    }
+                })
+                .setNegativeButton("বের হন", (d, w) -> finish())
+                .show();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (isFinishing()) nativeAuth = false;
+        super.onDestroy();
     }
 
     private void showPage(String id) {
