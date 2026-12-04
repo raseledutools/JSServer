@@ -834,12 +834,13 @@ module.exports = function createTelephone(opt) {
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
     motion: true, motionTorch: true, motionSens: 'mid', motionHold: 20, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion',
     dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left',
-    stranger: false, lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false };
+    stranger: false, lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
+    photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false };
   const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
@@ -868,6 +869,7 @@ module.exports = function createTelephone(opt) {
   }
   function cfgGet(req, res, u) {
     if (!isLocal(req)) return fail(res, 403, 'local only');
+    camState.lastPoll = Date.now(); camState.deliberate = false;             // the camera app is alive (it polls here every ~20 s)
     if ((+u.searchParams.get('rev') || 0) !== camCfg.rev) return json(res, 200, camCfg);
     const w = () => { if (!cfgWaiters.delete(w)) return; clearTimeout(w.timer); json(res, 200, camCfg); };
     w.timer = setTimeout(w, 20000);
@@ -877,7 +879,7 @@ module.exports = function createTelephone(opt) {
   function cfgSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
-    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag'].forEach(flag);
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'].forEach(flag);
     if (d.lineDir === 'lr' || d.lineDir === 'rl') camCfg.lineDir = d.lineDir;
     if (typeof d.loiterSecs === 'number' && d.loiterSecs >= 5 && d.loiterSecs <= 300) camCfg.loiterSecs = Math.round(d.loiterSecs);
     if (['left', 'center', 'right'].indexOf(d.zonePart) >= 0) camCfg.zonePart = d.zonePart;
@@ -1136,10 +1138,29 @@ module.exports = function createTelephone(opt) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
     cam.jpg = null; cam.at = 0; camWake(); camEndStreams(); rtcReset();
     camState.torch = false; camState.torchOk = true;
+    if (new URL(req.url, 'http://x').searchParams.get('end') === '1') camState.deliberate = true;           // the app ended normally: not an 'offline' case
     if (new URL(req.url, 'http://x').searchParams.get('end') === '1' && camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }   // the camera service ended: no 'paused' left behind
     if (camCfg.side || camCfg.torch || camCfg.mode) { camCfg.side = ''; camCfg.torch = false; camCfg.mode = ''; cfgChanged(); }
     json(res, 200, { ok: true });
   }
+  // The camera app polls the settings every ~20 s. If it goes silent without ending normally (phone off, app killed, no network),
+  // the CCTV group gets a warning (switch: offlineWarn), and another message when it is back. Works only while this server phone runs.
+  let offWarned = false;
+  const offTimer = setInterval(() => {
+    try {
+      const lp = camState.lastPoll || 0, now = Date.now();
+      if (!camCfg.offlineWarn || !lp) return;
+      const hm = (ms) => { const t = new Date(ms + 6 * 3600000), h = t.getUTCHours(); return String(h % 12 || 12).padStart(2, '0') + ':' + String(t.getUTCMinutes()).padStart(2, '0') + ' ' + (h >= 12 ? 'PM' : 'AM'); };
+      if (!camState.deliberate && !offWarned && now - lp > 90000) {
+        offWarned = true;
+        if (ensureCctv()) addMsg({ from: CCTV_USER, to: CCTV, type: 'text', text: '⚠️ CCTV ক্যামেরা বন্ধ বা অফলাইন হয়ে গেছে (শেষ সংযোগ ' + hm(lp) + ')', alert: true });
+      } else if (offWarned && now - lp < 40000) {
+        offWarned = false;
+        if (ensureCctv()) addMsg({ from: CCTV_USER, to: CCTV, type: 'text', text: '✅ CCTV ক্যামেরা আবার চালু হয়েছে (' + hm(now) + ')' });
+      }
+    } catch (e) {}
+  }, 20000);
+  if (offTimer.unref) offTimer.unref();
   function camStream(req, res, me) {
     if (!camOn()) { res.setHeader('Cache-Control', 'no-store'); return json(res, 200, { on: false }); }
     try { req.socket.setNoDelay(true); } catch (e) {}

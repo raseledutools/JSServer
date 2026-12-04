@@ -36,6 +36,10 @@ final class Siren {
     static int secs(Context c) { return c.getSharedPreferences("siren", Context.MODE_PRIVATE).getInt("secs", 5); }
     static void setSecs(Context c, int s) { c.getSharedPreferences("siren", Context.MODE_PRIVATE).edit().putInt("secs", s == 0 ? 0 : Math.max(3, Math.min(120, s))).apply(); }
 
+    /** "Talk" button on the full-screen alert (opens the live camera with the microphone on). */
+    static boolean talk(Context c) { return c.getSharedPreferences("siren", Context.MODE_PRIVATE).getBoolean("talk", false); }
+    static void setTalk(Context c, boolean on) { c.getSharedPreferences("siren", Context.MODE_PRIVATE).edit().putBoolean("talk", on).apply(); }
+
     static void setEnabled(Context c, boolean on) {
         c.getSharedPreferences("siren", Context.MODE_PRIVATE).edit().putBoolean("on", on).apply();
         if (!on) stop();

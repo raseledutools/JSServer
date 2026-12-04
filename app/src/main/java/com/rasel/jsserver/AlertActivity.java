@@ -83,6 +83,18 @@ public class AlertActivity extends Activity {
         });
         root.addView(open, new LinearLayout.LayoutParams(-1, -2));
 
+        if (Siren.talk(this)) {
+            Button talk = new Button(this);
+            talk.setText("🎙 কথা বলুন (ইন্টারকম)");
+            talk.setOnClickListener(v -> {
+                Siren.stop();
+                startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .putExtra("peer", chat).putExtra("talk", true));
+                finish();
+            });
+            root.addView(talk, new LinearLayout.LayoutParams(-1, -2));
+        }
+
         Button close = new Button(this);
         close.setText("বন্ধ করুন");
         close.setOnClickListener(v -> { Siren.stop(); finish(); });

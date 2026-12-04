@@ -45,6 +45,7 @@ public class ChatActivity extends Activity {
     static volatile boolean unlocked = false;
 
     private WebView web;
+    private volatile boolean talkPending = false;                // set by the alert screen's talk button
     private static volatile String answerId = null;
     private static volatile long answerAt = 0;
     private ValueCallback<Uri[]> filePicker;
@@ -56,6 +57,7 @@ public class ChatActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         unlocked = false;
+        talkPending = getIntent() != null && getIntent().getBooleanExtra("talk", false);   // opened by the alert screen's talk button
 
         // a phone that hosts the server keeps listening for "start" requests from the web page
         SharedPreferences prefs = getSharedPreferences("js", MODE_PRIVATE);
@@ -184,6 +186,16 @@ public class ChatActivity extends Activity {
 
         @JavascriptInterface
         public void setSiren(boolean on) { Siren.setEnabled(ChatActivity.this, on); }
+
+        @JavascriptInterface
+        public boolean talkBtn() { return Siren.talk(ChatActivity.this); }
+
+        @JavascriptInterface
+        public void setTalkBtn(boolean on) { Siren.setTalk(ChatActivity.this, on); }
+
+        /** True once after the alert screen's "talk" button opened the app: the page then opens the live camera with the microphone. */
+        @JavascriptInterface
+        public boolean takeTalk() { boolean t = talkPending; talkPending = false; return t; }
 
         @JavascriptInterface
         public boolean sirenBoost() { return Siren.boost(ChatActivity.this); }
@@ -479,6 +491,11 @@ public class ChatActivity extends Activity {
     protected void onNewIntent(Intent in) {
         super.onNewIntent(in);
         setIntent(in);
+        if (in != null && in.getBooleanExtra("talk", false)) {
+            talkPending = true;
+            in.removeExtra("talk");
+            if (web != null) web.post(() -> web.evaluateJavascript("window.__talk&&window.__talk()", null));
+        }
         callOverLock(in);
         takeAnswer(in);
     }

@@ -1098,6 +1098,14 @@ function iceDone(p, ms) {
 function openCamera() {
   var alive = true, seq = 0, ctl = null, lastUrl = '', rot = 0, extra = 0, got = 0, side = '', kind = '', tag = '', pc = null, rtcTimer = 0, rtcTries = 0, rtcFrames = 0;
   var owner = false, hint = '', cfg = null, st = null, zoomK = 1, mic = null, micOn = false, panel = null, modeT = 0, paused = false, resumeAt = 0;
+  if (window.__talkWant && Date.now() - window.__talkWant < 60000) {      // opened from the alert screen's "talk" button: microphone on as soon as the video runs
+    window.__talkWant = 0;
+    var talkT = setInterval(function () {
+      if (!alive) { clearInterval(talkT); return; }
+      try { if (kind === 'rtc' && cfg && cfg.intercom && !micOn) { clearInterval(talkT); toggleMic(); } } catch (e) {}
+    }, 600);
+    setTimeout(function () { clearInterval(talkT); }, 25000);
+  }
   var img = h('img', { class: 'camimg', alt: 'CC Camera' });
   var msg = h('div', { class: 'cammsg', text: 'ক্যামেরা খোঁজা হচ্ছে…' });
   var vid = h('video', { class: 'camimg', playsinline: true, autoplay: true, muted: true });
@@ -1403,6 +1411,11 @@ function openCamera() {
         inp.onchange = function () { JSApp.setSirenBoost(inp.checked); };
         return h('label', { class: 'prow' }, h('span', { class: 'pl' }, h('b', { text: 'সাইরেনে ভলিউম বুস্ট' }), h('small', { text: 'চালু থাকলে সাইরেন বাজার সময় media volume সর্বোচ্চ হবে, থামলে আগের ভলিউমে ফিরবে' })), h('span', { class: 'sw' }, inp, h('i')));
       })() : null,
+      window.JSApp && JSApp.talkBtn ? (function () {
+        var inp = h('input', { type: 'checkbox' }); inp.checked = !!JSApp.talkBtn();
+        inp.onchange = function () { JSApp.setTalkBtn(inp.checked); };
+        return h('label', { class: 'prow' }, h('span', { class: 'pl' }, h('b', { text: 'অ্যালার্ম স্ক্রিনে "কথা বলুন" বাটন' }), h('small', { text: 'অ্যালার্ম এলে এক ট্যাপে লাইভ ক্যামেরা খুলে ইন্টারকমে কথা বলা শুরু (WebRTC মোডে, ইন্টারকম চালু থাকলে)' })), h('span', { class: 'sw' }, inp, h('i')));
+      })() : null,
       window.JSApp && JSApp.sirenSecs ? seg('সাইরেন কতক্ষণ বাজবে', 'এই ফোনে। "চালু" = আপনি বন্ধ না করা পর্যন্ত (সর্বোচ্চ ৫ মিনিট)',
         [[5, '৫ সে.'], [10, '১০ সে.'], [30, '৩০ সে.'], [0, 'বন্ধ না করা পর্যন্ত']], JSApp.sirenSecs(),
         function (v) { JSApp.setSirenSecs(v); buildPanel(); }) : null,
@@ -1427,7 +1440,13 @@ function openCamera() {
       sw('জীবজন্তু (বিড়াল/কুকুর)', 'objAnimal', 'মানুষ ছাড়া শুধু প্রাণী নতুন করে এলে অ্যালার্ম (সাইরেন সহ)'),
       sw('গাড়ি / মোটরসাইকেল', 'objVehicle', 'নতুন করে কোনো যানবাহন ছবিতে এলে অ্যালার্ম (সাইরেন সহ)'),
       sw('ব্যাগ / প্যাকেজ রেখে যাওয়া', 'objBag', 'শুধু "শুধু মানুষ" মোডে। মানুষ ছাড়া ব্যাগ ২০ সেকেন্ডের বেশি একই জায়গায় পড়ে থাকলে অ্যালার্ম'),
-      sw('অ্যালার্মের সাথে ছবি পাঠান', 'motionPhoto', 'ধরা পড়ার মুহূর্তের ছবি CCTV গ্রুপে যাবে (জমা হয়ে ফোন থেকে মুছে যায়)'),
+      sec('📸 ছবি, ভিডিও ও সতর্কতা (প্রতিটার আলাদা সুইচ)'),
+      sw('ছবিতে বক্স ও সময়', 'photoBox', 'অ্যালার্মের ছবিতে মানুষের চারপাশে লাল বক্স এবং তারিখ-সময় লেখা থাকবে'),
+      sw('একসাথে ৩টা ছবি', 'photoMulti', 'অ্যালার্মের পর আরও ২টা ছবি (আলাদা মেসেজ, সাইরেন ছাড়া) আসবে'),
+      sw('আগে-পরের ভিডিও ক্লিপ', 'clip', 'অ্যালার্মের ৬ সেকেন্ড আগে থেকে ৮ সেকেন্ড পর পর্যন্ত ছোট ভিডিও CCTV গ্রুপে আসবে (ক্যামেরা ফোন প্রতি আধ সেকেন্ডে ছবি জমায়, ব্যাটারি একটু বেশি লাগে)'),
+      sw('ব্যাটারি / নেট সতর্কতা', 'devWarn', 'ক্যামেরা ফোনের ব্যাটারি ২০% ও ১০% এ নামলে (চার্জে না থাকলে) এবং ওয়াই-ফাই চলে গেলে মেসেজ'),
+      sw('ক্যামেরা অফলাইন সতর্কতা', 'offlineWarn', 'ক্যামেরা অ্যাপ নিজে নিজে বন্ধ বা সংযোগ হারালে (ফোন বন্ধ, অ্যাপ কিল) ১.৫ মিনিটের মধ্যে CCTV গ্রুপে সতর্কতা, ফিরলে আরেকটা। সার্ভার ফোন চালু থাকলে কাজ করে; আপনি নিজে ক্যামেরা বন্ধ করলে আসে না'),
+      sw('অ্যালার্মের ছবি পাঠান', 'motionPhoto', 'ধরা পড়ার মুহূর্তের ছবি CCTV গ্রুপে যাবে (জমা হয়ে ফোন থেকে মুছে যায়)'),
       sw('নড়াচড়ায় ক্যামেরা ফোনের লাইট জ্বালান', 'motionTorch', 'পেছনের ক্যামেরায় কাজ করে; নড়াচড়া থামলে নিজে নিভে যায়'),
       seg('সংবেদনশীলতা', 'কম = শুধু বড় নড়াচড়া, বেশি = ছোট নড়াচড়াও ধরবে', [['low', 'কম'], ['mid', 'মাঝারি'], ['high', 'বেশি']], cfg.motionSens || 'mid',
         function (v) { setCfg({ motionSens: v }).then(buildPanel); }),
@@ -3097,6 +3116,14 @@ if (REMOTE) {
   document.addEventListener('visibilitychange', wake);
   window.addEventListener('online', wake);
 } else startSync();
+/* alert screen's "talk" button: open the live camera, the intercom switches on by itself */
+window.__talk = function () { window.__talkWant = Date.now(); if (typeof openCamera === 'function') { try { openCamera(); } catch (e) {} } };
+if (window.JSApp && JSApp.takeTalk) {
+  var talkTries = 0, talkPoll = setInterval(function () {
+    if (++talkTries > 40) { clearInterval(talkPoll); return; }
+    try { if (JSApp.takeTalk()) { clearInterval(talkPoll); window.__talk(); } } catch (e) { clearInterval(talkPoll); }
+  }, 1000);
+}
 </script>
 </body>
 </html>

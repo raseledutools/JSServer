@@ -117,6 +117,14 @@ public class CameraService extends Service {
     private boolean loiterDone = false, bagDone = false;
     private float bagX = -1f, bagY = -1f;
     private final long[] objSeen = new long[2];            // last time an animal / a vehicle was seen
+    private volatile boolean photoBox = false, photoMulti = false, clipOn = false, devWarn = false;
+    private volatile long gapMs = 60000;                   // like the server's motionGap: extra photos / clips are made at most this often
+    private final java.util.ArrayList<Object[]> clipRing = new java.util.ArrayList<>();   // {Bitmap small picture, Long time}: the last ~15 s
+    private Thread clipThread;
+    private final AtomicBoolean clipBusy = new AtomicBoolean(false), extraBusy = new AtomicBoolean(false);
+    private long lastClipAt = 0, lastExtraAt = 0;
+    private int devTick = 0, lastBatt = 100;
+    private int wifiState = -1;                             // -1 unknown, 1 Wi-Fi, 0 no Wi-Fi
     private volatile boolean dSched = false;               // detection only inside a time window
     private volatile int dFromMin = 22 * 60, dToMin = 6 * 60;
     private int scanWeak = 0;                              // person-only scan: weak hits in a row
@@ -279,6 +287,8 @@ public class CameraService extends Service {
             motionThread.start();
             personThread = new Thread(this::personLoop, "cc-person");
             personThread.start();
+            clipThread = new Thread(this::clipLoop, "cc-clip-buf");
+            clipThread.start();
             if (rtcMode) {                              // WebRTC does its own camera handling (RtcCamera)
                 if (!startRtc()) stopSelf();
             } else {
@@ -439,6 +449,11 @@ public class CameraService extends Service {
     private void applyMotionCfg(JSONObject j) {
         boolean on = j.optBoolean("motion", true);
         detOn = on;
+        photoBox = j.optBoolean("photoBox", false);
+        photoMulti = j.optBoolean("photoMulti", false);
+        clipOn = j.optBoolean("clip", false);
+        devWarn = j.optBoolean("devWarn", false);
+        gapMs = Math.max(10, Math.min(600, j.optInt("motionGap", 60))) * 1000L;
         stranger = j.optBoolean("stranger", false);
         lineCross = j.optBoolean("lineCross", false);
         lineLR = !"rl".equals(j.optString("lineDir", "lr"));
@@ -477,11 +492,46 @@ public class CameraService extends Service {
     }
 
     /** The alert photo as JPEG bytes (brightened when it is dark and no light helped), null if there is no picture. */
-    private byte[] jpegOf(Bitmap bmp, boolean dark) {
+    private byte[] jpegOf(Bitmap bmp, boolean dark) { return jpegOf(bmp, dark, true); }
+
+    /** Box around every person + date and time on the picture (switch: photoBox). boxes = false for a picture the boxes do not belong to. */
+    private Bitmap overlay(Bitmap src, boolean boxes) {
+        try {
+            Bitmap m = src.copy(Bitmap.Config.ARGB_8888, true);
+            if (m == null) return src;
+            android.graphics.Canvas cv = new android.graphics.Canvas(m);
+            int w = m.getWidth(), h = m.getHeight();
+            if (boxes) {
+                android.graphics.Paint p = new android.graphics.Paint();
+                p.setStyle(android.graphics.Paint.Style.STROKE);
+                p.setStrokeWidth(Math.max(3f, w / 160f));
+                p.setColor(0xFFFF2222);
+                for (android.graphics.RectF r : pd().lastBoxes()) cv.drawRect(r.left * w, r.top * h, r.right * w, r.bottom * h, p);
+            }
+            java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("dd/MM/yyyy hh:mm:ss a", java.util.Locale.US);
+            df.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Dhaka"));
+            String t = df.format(new java.util.Date());
+            android.graphics.Paint tp = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            tp.setTextSize(Math.max(18f, h / 26f));
+            tp.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            float tw = tp.measureText(t), th = tp.getTextSize();
+            android.graphics.Paint bg = new android.graphics.Paint();
+            bg.setColor(0xAA000000);
+            cv.drawRect(8f, h - th - 18f, tw + 24f, h - 6f, bg);
+            tp.setColor(0xFFFFFFFF);
+            cv.drawText(t, 16f, h - 14f, tp);
+            return m;
+        } catch (Throwable e) {
+            return src;
+        }
+    }
+
+    private byte[] jpegOf(Bitmap bmp, boolean dark, boolean boxes) {
         if (bmp == null) return null;
         try {
             Bitmap out = bmp;
             if (dark && !motionTorchActive) out = PersonDetector.brighten(bmp);   // no light: at least make the dark photo visible
+            if (photoBox) out = overlay(out, boxes);
             java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(96 * 1024);
             out.compress(Bitmap.CompressFormat.JPEG, 85, bo);
             return bo.toByteArray();
@@ -496,6 +546,143 @@ public class CameraService extends Service {
         final int fport = port;
         final String fk = kind, ft = txt;
         new Thread(() -> postAlert(fport, 0, jpg, "", null, fk, ft), "cc-alert2").start();
+        afterAlert(dark);
+    }
+
+    /** After an alert: two more photos a moment later (switch: photoMulti) and a short clip of the seconds before and after (switch: clip). */
+    private void afterAlert(final boolean dark) {
+        final long now = SystemClock.elapsedRealtime();
+        if (photoMulti && now - lastExtraAt >= gapMs && extraBusy.compareAndSet(false, true)) {
+            lastExtraAt = now;
+            new Thread(() -> {
+                try {
+                    for (int i = 0; i < 2 && !stopped; i++) {
+                        sleepQuietly(700);
+                        Bitmap b = snapshot();
+                        byte[] jpg = jpegOf(b, dark, false);
+                        if (jpg != null) postAlert(port, 0, jpg, "", null, "extra", "");
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    extraBusy.set(false);
+                }
+            }, "cc-extra").start();
+        }
+        if (clipOn && now - lastClipAt >= gapMs && clipBusy.compareAndSet(false, true)) {
+            lastClipAt = now;
+            new Thread(() -> makeClip(now), "cc-clip").start();
+        }
+    }
+
+    /** Keeps a small picture every ~0.5 s (the last ~15 s) while the clip switch is on. */
+    private void clipLoop() {
+        while (!stopped) {
+            try {
+                Thread.sleep(500);
+                if (!clipOn || paused || !detActive()) {
+                    synchronized (clipRing) { clipRing.clear(); }
+                    continue;
+                }
+                Bitmap b = snapshot();
+                if (b == null) continue;
+                int w = Math.min(480, b.getWidth()) & ~1;
+                int h = (int) ((long) b.getHeight() * w / Math.max(1, b.getWidth())) & ~1;
+                Bitmap s = (w == b.getWidth() && h == b.getHeight()) ? b : Bitmap.createScaledBitmap(b, w, h, true);
+                synchronized (clipRing) {
+                    clipRing.add(new Object[]{s, SystemClock.elapsedRealtime()});
+                    while (clipRing.size() > 30) clipRing.remove(0);
+                }
+            } catch (InterruptedException e) {
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 6 s before the alert + 8 s after it, as one mp4 in the CCTV group. */
+    private void makeClip(long at) {
+        java.io.File out = null;
+        try {
+            sleepQuietly(8000);
+            java.util.ArrayList<Bitmap> fr = new java.util.ArrayList<>();
+            java.util.ArrayList<Long> ts = new java.util.ArrayList<>();
+            synchronized (clipRing) {
+                for (Object[] o : clipRing) {
+                    long t = (Long) o[1];
+                    if (t >= at - 6000 && t <= at + 8500) { fr.add((Bitmap) o[0]); ts.add(t); }
+                }
+            }
+            if (fr.size() < 4 || stopped) return;
+            long[] tl = new long[ts.size()];
+            for (int i = 0; i < tl.length; i++) tl[i] = ts.get(i);
+            out = new java.io.File(getCacheDir(), "alertclip_" + System.currentTimeMillis() + ".mp4");
+            if (!AlertClip.encode(fr, tl, out)) return;
+            postClip(port, out);
+        } catch (Throwable ignored) {
+        } finally {
+            if (out != null) out.delete();
+            clipBusy.set(false);
+        }
+    }
+
+    /** The clip goes to the same place as the recordings: a video message in the CCTV group. */
+    private static void postClip(int p, java.io.File f) {
+        if (p <= 0) return;
+        HttpURLConnection c = null;
+        try {
+            String name = f.getName();
+            java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US);
+            df.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Dhaka"));
+            String cap = "🎞️ অ্যালার্মের ক্লিপ (আগের ৬ + পরের ৮ সেকেন্ড) " + df.format(new java.util.Date());
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/rec?name=" + java.net.URLEncoder.encode(name, "UTF-8")
+                    + "&cid=" + name.replace(".mp4", "") + "&caption=" + java.net.URLEncoder.encode(cap, "UTF-8")).openConnection();
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(120000);
+            c.setDoOutput(true);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Content-Type", "video/mp4");
+            c.setFixedLengthStreamingMode(f.length());
+            try (java.io.InputStream in = new java.io.FileInputStream(f); java.io.OutputStream os = c.getOutputStream()) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            }
+            c.getResponseCode();
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Battery low / Wi-Fi lost warning for the controller (switch: devWarn). Runs every ~30 s. */
+    private void checkDevice() {
+        try {
+            android.content.Intent bi = registerReceiver(null, new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            if (bi != null) {
+                int lv = bi.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1), sc = bi.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
+                boolean plugged = bi.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
+                int pct = lv < 0 ? -1 : lv * 100 / Math.max(1, sc);
+                if (pct >= 0) {
+                    if (plugged || pct > 25) lastBatt = 100;
+                    else if ((pct <= 10 && lastBatt > 10) || (pct <= 20 && lastBatt > 20)) {
+                        lastBatt = pct;
+                        sysWarn("🔋 ক্যামেরা ফোনের ব্যাটারি " + pct + "% (চার্জে নেই)");
+                    }
+                }
+            }
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            android.net.Network nw = cm == null ? null : cm.getActiveNetwork();
+            android.net.NetworkCapabilities nc = nw == null || cm == null ? null : cm.getNetworkCapabilities(nw);
+            int wifi = nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ? 1 : 0;
+            if (wifiState == 1 && wifi == 0) sysWarn(nc == null ? "📶 ক্যামেরা ফোনের নেট সংযোগ চলে গেছে" : "📶 ওয়াই-ফাই চলে গেছে, ক্যামেরা ফোন এখন মোবাইল ডেটায় চলছে");
+            wifiState = wifi;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void sysWarn(final String text) {
+        final int fport = port;
+        new Thread(() -> postAlert(fport, 0, null, "", null, "sys", text), "cc-sys").start();
     }
 
     /** Animals / vehicles / a bag left behind (only when no person is in the picture). Each is its own switch. */
@@ -715,6 +902,7 @@ public class CameraService extends Service {
             final byte[] fj = jpg; final int fp = people; final String fn = names; final java.util.List<float[]> fe = jpg != null ? embs : null; final int fport = port;
             final String fk = kind, ft = txt;
             new Thread(() -> postAlert(fport, fp, fj, fn, fe, fk, ft), "cc-alert").start();   // upload does not hold up the next look
+            afterAlert(dark);
         }
         if (motionTorchWanted && !motionTorchActive) {
             motionTorchActive = true;
@@ -872,6 +1060,7 @@ public class CameraService extends Service {
                 return;
             }
             if (dSched) motionDet.setEnabled(detActive());                   // the time window opens / closes
+            if (devWarn && ++devTick >= 30) { devTick = 0; checkDevice(); }
             int m = motionDet.meanLuma();                                   // hysteresis: dark below 45, light again above 70
             if (!night && m < 45 && !motionTorchActive) applyNight(true);
             else if (night && m > 70 && !motionTorchActive) applyNight(false);
@@ -1415,6 +1604,7 @@ public class CameraService extends Service {
         try { if (watchThread != null) watchThread.interrupt(); } catch (Throwable ignored) { }
         try { if (motionThread != null) motionThread.interrupt(); } catch (Throwable ignored) { }
         try { if (personThread != null) personThread.interrupt(); } catch (Throwable ignored) { }
+        try { if (clipThread != null) clipThread.interrupt(); } catch (Throwable ignored) { }
         try { motionExec.shutdownNow(); } catch (Throwable ignored) { }
         try { if (personDet != null) personDet.close(); } catch (Throwable ignored) { }
         final RtcCamera rc = rtcCam;
