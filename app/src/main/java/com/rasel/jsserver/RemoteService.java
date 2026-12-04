@@ -182,14 +182,55 @@ public class RemoteService extends Service {
         baseline = ts;
         String pin = ServerPass.get(this);               // same number as the Server page password (default 1111)
         if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) return; // wrong PIN: ignore
-        final boolean off = "stop".equals(cur.optString("cmd", ""));
+        final String cmd = cur.optString("cmd", "");
         new Thread(new Runnable() {
             @Override
             public void run() {
-                if (off) stopServer();          // the controller switched the server off (same PIN as for starting)
-                else startServer(false);        // the page only asks when it could not reach the server: always restart
+                switch (cmd) {
+                    case "stop":        // server only off (same PIN as for starting)
+                        stopServer();
+                        break;
+                    case "stopall":     // server + CC camera (CCTV) off
+                        stopCamera();
+                        stopServer();
+                        break;
+                    case "camstop":     // CC camera (CCTV) only off
+                        stopCamera();
+                        break;
+                    case "camstart":    // CC camera (CCTV) only on (the server must be running)
+                        startCamera();
+                        break;
+                    case "startall":    // server + CC camera on
+                        startServer(false);
+                        startCamera();
+                        break;
+                    default:            // the page only asks when it could not reach the server: always restart
+                        startServer(false);
+                }
             }
-        }, off ? "remote-stop" : "remote-start").start();
+        }, "remote-" + (cmd.isEmpty() ? "start" : cmd)).start();
+    }
+
+    /** Releases the CC camera and stops its service (the controller can start it again with camstart / startall). */
+    private void stopCamera() {
+        try {
+            stopService(new Intent(this, CameraService.class));
+            notifyText("CCTV বন্ধ (দূর থেকে বন্ধ করা হয়েছে)");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Opens the camera start screen once the server port is up (Android allows a camera service only from a visible screen). */
+    private void startCamera() {
+        try {
+            String nm = prefs.getString("remote_name", "chat");
+            int port = Slots.portOf(this, nm, Integer.parseInt(prefs.getString("port", "3000")));
+            for (int i = 0; i < 60 && !portOpen(port); i++) Thread.sleep(1000);   // wait for the server (up to 60 s)
+            if (!portOpen(port) || CameraService.running) return;
+            CamWake.open(this, port, false, true);
+            notifyText("CCTV চালু হচ্ছে (দূর থেকে চালু করা হয়েছে)");
+        } catch (Throwable ignored) {
+        }
     }
 
     /** Switches the chat server off on purpose (the CC camera releases itself and comes back with the server). The watchdog leaves it off; the controller can start it again. */

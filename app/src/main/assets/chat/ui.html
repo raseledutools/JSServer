@@ -1002,7 +1002,11 @@ function homeMenu() {
   d.btn('✏  Change my name', 'ghost', function () {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
   });
-  if (REMOTE && base) d.btn('⏻  সার্ভার বন্ধ করুন', 'ghost', stopRemote);
+  if (REMOTE) {                                        // controller: 3 remote switches for the server phone
+    d.btn('⏻  সার্ভার ' + (base ? 'বন্ধ করুন' : 'চালু করুন'), 'ghost', function () { if (base) stopRemote(); else askStart(true); });
+    d.btn('🎥  সার্ভার + CCTV চালু / বন্ধ', 'ghost', function () { remoteChoice('সার্ভার + CCTV', 'startall', 'stopall'); });
+    d.btn('📷  শুধু CCTV চালু / বন্ধ', 'ghost', function () { remoteChoice('CCTV (CC Camera)', 'camstart', 'camstop'); });
+  }
   d.btn('🔄  Refresh', 'ghost', function () { S.rev = 0; if (REMOTE) check(); kick(); });
   if (window.JSApp && JSApp.checkUpdate) d.btn('⬆  আপডেট খুঁজুন (' + (JSApp.appVersion ? JSApp.appVersion() : '') + ')', 'ghost', function () { toast('নতুন সংস্করণ খোঁজা হচ্ছে…'); JSApp.checkUpdate(); });
   var hide = lsGet('tel_hide_' + me) === '1';
@@ -3236,6 +3240,27 @@ function stopRemote() {                                // the controller switche
     var pin = (lsGet('tel_pin') || '').trim();
     if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'বন্ধ করুন', send);
   }).btn('Cancel', 'outline', function () {});
+}
+function sendCmd(cmd, okText) {                        // PIN-protected command for the server phone (through Firebase control)
+  var send = function (pin) {
+    var all = cmd === 'stopall', up = cmd === 'startall';
+    if (all) userStopped = true; if (up) userStopped = false;
+    Promise.all([ensureToken(), sha256(pin)]).then(function (a) {
+      return fetch(DB + '/jsserver/control.json' + authQ(), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1], cmd: cmd }) });
+    }).then(function (r) {
+      if (!r.ok) throw new Error('http ' + r.status);
+      lsSet('tel_pin', pin); toast(okText);
+      if (up && !base) { waitingAfter = +srv.at || 0; setStatus('', 'ফোনে সার্ভার চালু হচ্ছে…'); clearTimeout(waitTimer); waitTimer = setTimeout(function () { waitingAfter = null; $('go').disabled = false; setStatus('off', 'ফোন সাড়া দিচ্ছে না'); }, 100000); }
+    }).catch(function (e) { if (all) userStopped = false; toast('অনুরোধ পাঠানো যায়নি (' + e.message + ')'); });
+  };
+  var pin = (lsGet('tel_pin') || '').trim();
+  if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'পাঠান', send);
+}
+function remoteChoice(title, onCmd, offCmd) {           // small dialog: on / off for one switch
+  var d = dialog(title, 'দূর থেকে ফোনকে কী করতে বলবেন? (PIN লাগে; ফোনে \"দূর থেকে চালু\" অন থাকতে হবে)');
+  d.btn('▶  ' + title + ' চালু করুন', 'primary', function () { sendCmd(onCmd, 'ফোনকে চালু করতে বলা হয়েছে'); })
+   .btn('⏹  ' + title + ' বন্ধ করুন', 'ghost', function () { sendCmd(offCmd, 'ফোনকে বন্ধ করতে বলা হয়েছে'); })
+   .btn('Cancel', 'outline', function () {});
 }
 function askStart(manual) {                           // sent ONLY when the server is not running
   if (waitingAfter !== null || $('go').disabled) return;
