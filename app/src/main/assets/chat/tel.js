@@ -308,6 +308,14 @@ module.exports = function createTelephone(opt) {
     json(res, 200, { token, num, name: u.name });
   }
 
+  /* a long name is shortened in the middle part: the extension (.mp4, .pdf ...) always stays */
+  function safeName(n) {
+    const s = String(n || 'file').replace(/[\\/\x00-\x1f]/g, '_').trim() || 'file';
+    if (s.length <= 100) return s;
+    const m = /\.[A-Za-z0-9]{1,8}$/.exec(s), ext = m ? m[0] : '';
+    return s.slice(0, 100 - ext.length).trim() + ext;
+  }
+
   function upload(req, res, me, q) {
     // the same upload sent again (the answer got lost on a weak link): do not post it twice
     const cid = clean(q.get('cid'), 40);
@@ -324,7 +332,7 @@ module.exports = function createTelephone(opt) {
     const story = q.get('story') === '1';
     const to = story ? '' : target(me, q.get('to'));
     if (!story && !to) { res.writeHead(400, { Connection: 'close' }); return res.end(); }
-    const fname = String(q.get('fname') || 'file').replace(/[\\/\x00-\x1f]/g, '_').trim().slice(0, 100) || 'file';
+    const fname = safeName(q.get('fname'));
     const onFile = (file) => {
       let type = file.image ? 'image' : opt.kindOf(file);
       if (q.get('kind') === 'audio' && !file.image) type = 'audio';      // voice notes are .webm / .mp4
@@ -380,22 +388,29 @@ module.exports = function createTelephone(opt) {
       if (got > CHUNK_MAX || off + got > total) { dead = true; fail(res, 413, 'piece'); req.destroy(); return; }
       pieces.push(c);
     });
-    req.on('aborted', () => { dead = true; });
-    req.on('error', () => { dead = true; });
+    // a piece that was cut off on a weak link is not thrown away: the bytes that arrived are kept, the sender goes on from there
+    const keep = () => {
+      if (dead) return;
+      dead = true;
+      if (!got || off + got >= total || partSize(part) !== cur) return;
+      try { fs.appendFileSync(part, Buffer.concat(pieces)); } catch (e) { try { fs.truncateSync(part, cur); } catch (x) {} }
+    };
+    req.on('aborted', keep);
+    req.on('error', keep);
     req.on('end', () => {
       if (dead) return;
       if (!got) return fail(res, 400, 'empty');
-      fs.appendFile(part, Buffer.concat(pieces), (err) => {
-        if (err) { try { fs.truncateSync(part, cur); } catch (e) {} return fail(res, 500, 'disk'); }
-        const size = cur + got;
-        if (size < total) return json(res, 200, { size });
-        finished.set(key, Date.now());
-        res.on('finish', () => { if (res.statusCode !== 200) finished.delete(key); });
-        opt.finish(part, fname, total, (file) => {
-          if (!file) { finished.delete(key); return fail(res, 500, 'store'); }
-          try { onFile(file); }
-          catch (e) { console.log('upload callback: ' + (e && e.stack || e)); finished.delete(key); fail(res, 500, 'store'); }
-        });
+      if (partSize(part) !== cur) return json(res, 409, { size: partSize(part) });      // an older copy of this piece got there first
+      try { fs.appendFileSync(part, Buffer.concat(pieces)); }
+      catch (e) { try { fs.truncateSync(part, cur); } catch (x) {} return fail(res, 500, 'disk'); }
+      const size = cur + got;
+      if (size < total) return json(res, 200, { size });
+      finished.set(key, Date.now());
+      res.on('finish', () => { if (res.statusCode !== 200) finished.delete(key); });
+      opt.finish(part, fname, total, (file) => {
+        if (!file) { finished.delete(key); return fail(res, 500, 'store'); }
+        try { onFile(file); }
+        catch (e) { console.log('upload callback: ' + (e && e.stack || e)); finished.delete(key); fail(res, 500, 'store'); }
       });
     });
   }
@@ -417,7 +432,7 @@ module.exports = function createTelephone(opt) {
     const key = me + ':' + cid;
     const old = directs.get(key);
     if (old && old.url && !d.fresh && old.size === size) return json(res, 200, { url: old.url });
-    const fname = String(d.fname || 'file').replace(/[\\/\x00-\x1f]/g, '_').trim().slice(0, 100) || 'file';
+    const fname = safeName(d.fname);
     const origin = String(req.headers.origin || d.origin || '');
     opt.drive.session(fname, size, origin).then((url) => {
       directs.set(key, { to, fname, size, kind: clean(d.kind, 10), dur: parseInt(d.dur, 10) || 0, rt: d.rt, rn: d.rn,

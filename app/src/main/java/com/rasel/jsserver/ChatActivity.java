@@ -142,7 +142,7 @@ public class ChatActivity extends Activity {
                 if (filePicker != null) filePicker.onReceiveValue(null);
                 filePicker = cb;
                 try {
-                    startActivityForResult(p.createIntent(), REQ_FILE);
+                    startActivityForResult(pickIntent(p), REQ_FILE);
                 } catch (Exception e) {
                     filePicker = null;
                     return false;
@@ -381,11 +381,36 @@ public class ChatActivity extends Activity {
         pendingPerm = null;
     }
 
+    /** The system file window, showing only the asked kind (photo / video / audio / anything), several files allowed. */
+    private static Intent pickIntent(WebChromeClient.FileChooserParams p) {
+        List<String> types = new ArrayList<>();
+        String[] acc = p.getAcceptTypes();
+        if (acc != null) for (String a : acc) for (String t : a.split(",")) if (t.trim().contains("/")) types.add(t.trim());
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(types.size() == 1 ? types.get(0) : "*/*");
+        if (types.size() > 1) i.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+        if (p.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        return i;
+    }
+
+    /** Every chosen file: several come back as clip data, one as plain data. Null = nothing chosen. */
+    private static Uri[] picked(int res, Intent data) {
+        if (res != RESULT_OK || data == null) return null;
+        List<Uri> out = new ArrayList<>();
+        android.content.ClipData clip = data.getClipData();
+        if (clip != null) for (int k = 0; k < clip.getItemCount(); k++) {
+            Uri u = clip.getItemAt(k).getUri();
+            if (u != null) out.add(u);
+        }
+        if (out.isEmpty() && data.getData() != null) out.add(data.getData());
+        return out.isEmpty() ? null : out.toArray(new Uri[0]);
+    }
+
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (req != REQ_FILE || filePicker == null) return;
-        filePicker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+        filePicker.onReceiveValue(picked(res, data));
         filePicker = null;
     }
 

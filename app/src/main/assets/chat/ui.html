@@ -2344,7 +2344,7 @@ function runOutbox() {
   if (!it) return updStrip();
   running = it; it.prog = 0; sendNow(it); updStrip();
 }
-var CHUNK = 6 * 1024 * 1024;     // each piece is its own small request: a stall or a lost link repeats only that piece
+var CMIN = 256 * 1024, CMAX = 4 * 1024 * 1024;     // each piece is its own small request; its size follows the speed of the link
 function sendNow(it) {
   var rec = it.rec, done = false;
   function end(code, d) { if (done) return; done = true; finish(it, code, d); }
@@ -2354,7 +2354,7 @@ function sendNow(it) {
   }
   var p = rec.params;
   var q = Object.keys(p).filter(function (k) { return p[k] != null && p[k] !== ''; }).map(function (k) { return k + '=' + encodeURIComponent(p[k]); }).concat('cid=' + encodeURIComponent(it.cid)).join('&');
-  var blob = rec.blob, total = blob.size, off = 0, bad = 0;
+  var blob = rec.blob, total = blob.size, off = 0, bad = 0, CHUNK = 2 * CMIN, top = 0;
   function auth(x) { x.setRequestHeader('Authorization', 'Bearer ' + token); }
   function shown(n) { it.prog = Math.min(99, Math.round(n / total * 100)) || 0; if (it.pel) it.pel.textContent = progText(it) + ' '; if (it.vel) it.vel.textContent = it.prog > 0 ? it.prog + '%' : '🕓'; updStrip(); }
   function ask(wait) {                     // how far did the phone get? continue from there (also after a reload)
@@ -2367,7 +2367,7 @@ function sendNow(it) {
         var d = null; try { d = JSON.parse(x.responseText); } catch (e) {}
         if (x.status !== 200 || !d) return again();
         if (d.done) return end(200, d);
-        off = Math.min(+d.size || 0, total); shown(off); next();
+        off = Math.min(+d.size || 0, total); if (off > top) { top = off; bad = 0; } shown(off); next();
       };
       x.onerror = x.ontimeout = function () { again(); };
       x.send();
@@ -2380,23 +2380,27 @@ function sendNow(it) {
   }
   function next() {
     if (done) return;
-    var stop = Math.min(off + CHUNK, total), x = new XMLHttpRequest(), last = Date.now(), dog;
+    var stop = Math.min(off + CHUNK, total), x = new XMLHttpRequest(), last = Date.now(), dog, t0 = Date.now(), sentAll = false;
     x.open('POST', base + '/tel/upload?' + q + '&off=' + off + '&total=' + total);
     x.setRequestHeader('Content-Type', 'application/octet-stream'); auth(x);
     x.upload.onprogress = function (e) { last = Date.now(); shown(off + e.loaded); };
+    x.upload.onload = function () { last = Date.now(); sentAll = true; };
     x.onload = function () {
       clearInterval(dog);
       var d = {}; try { d = JSON.parse(x.responseText) || {}; } catch (e) {}
       if (x.status === 200) {
         if (stop >= total || d.id || d.done) return end(200, d);
-        bad = 0; off = +d.size || stop; shown(off); return next();
+        bad = 0; off = +d.size || stop; top = Math.max(top, off); shown(off);
+        var dt = Date.now() - t0; if (dt < 5000) CHUNK = Math.min(CHUNK * 2, CMAX); else if (dt > 20000) CHUNK = Math.max(CHUNK >> 1, CMIN);
+        return next();
       }
       if (x.status === 409) { bad = 0; off = Math.min(+d.size || 0, total); return next(); }   // the phone is at another point: go on from there
       if (x.status === 429 || x.status >= 500) return again();
       end(x.status);                       // 400 / 401 / 403 / 404 / 413: finish() decides
     };
-    x.onerror = x.onabort = function () { clearInterval(dog); again(); };
-    dog = setInterval(function () { if (Date.now() - last > 20000) { try { x.abort(); } catch (e) {} } }, 5000);   // a stalled piece is repeated, never the whole file
+    x.onerror = x.onabort = function () { clearInterval(dog); CHUNK = Math.max(CHUNK >> 1, CMIN); again(); };
+    // after the last byte has left this device it may still be travelling through the tunnel: wait much longer for the answer
+    dog = setInterval(function () { if (Date.now() - last > (sentAll ? 120000 : 45000)) { try { x.abort(); } catch (e) {} } }, 5000);   // a stalled piece is repeated, never the whole file
     try { x.send(blob.slice(off, stop)); } catch (e) { clearInterval(dog); again(); }
   }
 
