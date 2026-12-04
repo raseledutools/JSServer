@@ -1343,7 +1343,7 @@ module.exports = function createTelephone(opt) {
   // The app on this phone (ScreenShareService) pushes JPEG pictures of the screen to /tel/scr/push (127.0.0.1 only) while someone watches,
   // and long-polls /tel/scr/poll (127.0.0.1 only) for input commands. Both switches (screen share, input) are set on THIS phone in the app;
   // the controller can only use what the phone allows. Coordinates are 0..1 of the screen, so any viewer size works.
-  const scr = { jpg: null, seq: 0, at: 0, w: 0, h: 0, share: false, input: false, a11y: false, dim: false, waiters: new Set(), pollers: new Set(), cmds: [], viewAt: 0, polledAt: 0, stateAt: 0 };
+  const scr = { jpg: null, seq: 0, at: 0, w: 0, h: 0, share: false, input: false, a11y: false, dim: false, err: '', waiters: new Set(), pollers: new Set(), cmds: [], viewAt: 0, polledAt: 0, stateAt: 0 };
   const SCR_STALE = 6000;
   const scrLive = () => scr.share && !!scr.jpg && Date.now() - scr.at < SCR_STALE;
   const scrWant = () => Date.now() - scr.viewAt < 8000;
@@ -1371,6 +1371,7 @@ module.exports = function createTelephone(opt) {
       if (typeof d.input === 'boolean') scr.input = d.input;
       if (typeof d.a11y === 'boolean') scr.a11y = d.a11y;
       if (typeof d.dim === 'boolean') scr.dim = d.dim;
+      if (typeof d.err === 'string') scr.err = d.err.slice(0, 200);
       if (d.w > 0) scr.w = Math.min(10000, +d.w);
       if (d.h > 0) scr.h = Math.min(10000, +d.h);
       scr.stateAt = Date.now();
@@ -1395,7 +1396,7 @@ module.exports = function createTelephone(opt) {
   }
   function scrInfo(res, me, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
-    json(res, 200, { app: Date.now() - scr.polledAt < 40000, share: scr.share, live: scrLive(), a11y: scr.a11y, inputAllowed: scr.input, input: scrInputOk(), dim: scr.dim, w: scr.w, h: scr.h });
+    json(res, 200, { app: Date.now() - scr.polledAt < 40000, share: scr.share, live: scrLive(), a11y: scr.a11y, inputAllowed: scr.input, input: scrInputOk(), dim: scr.dim, err: scr.err, w: scr.w, h: scr.h });
   }
   function scrFrame(req, res, me, u) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
@@ -1406,13 +1407,13 @@ module.exports = function createTelephone(opt) {
     const send = () => {
       if (res.writableEnded) return;
       scr.viewAt = Date.now();
-      if (!scrLive()) { res.setHeader('Cache-Control', 'no-store'); return json(res, 200, { on: false, share: scr.share }); }
+      if (!scrLive()) { res.setHeader('Cache-Control', 'no-store'); return json(res, 200, { on: false, share: scr.share, err: scr.err }); }
       if (scr.seq === after) { res.writeHead(204, { 'Cache-Control': 'no-store', 'X-Seq': String(scr.seq) }); return res.end(); }
       res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': scr.jpg.length, 'Cache-Control': 'no-store',
         'X-Seq': String(scr.seq), 'X-W': String(scr.w), 'X-H': String(scr.h), 'Access-Control-Expose-Headers': 'X-Seq, X-W, X-H' });
       res.end(scr.jpg);
     };
-    if (!scrLive() || scr.seq !== after) return send();
+    if ((!scrLive() && !scr.share) || (scrLive() && scr.seq !== after)) return send();      // sharing is on but no picture yet: wait for the first one
     const w = () => { if (!scr.waiters.delete(w)) return; clearTimeout(w.timer); send(); };
     w.timer = setTimeout(w, 10000);
     scr.waiters.add(w);

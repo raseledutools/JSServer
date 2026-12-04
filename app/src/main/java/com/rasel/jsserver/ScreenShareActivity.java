@@ -30,7 +30,7 @@ public class ScreenShareActivity extends Activity {
         if (req == REQ && res == RESULT_OK && data != null) {
             ScreenShareService.start(this, res, data);
         } else {
-            getSharedPreferences("js", MODE_PRIVATE).edit().putBoolean("scr_share", false).apply();
+            getSharedPreferences("js", MODE_PRIVATE).edit().putBoolean("scr_share", false).putString("scr_err", "Android এর স্ক্রিন রেকর্ড অনুমতি দেওয়া হয়নি").apply();
             Toast.makeText(this, "অনুমতি দেওয়া হয়নি, স্ক্রিন শেয়ার বন্ধ", Toast.LENGTH_LONG).show();
         }
         finish();

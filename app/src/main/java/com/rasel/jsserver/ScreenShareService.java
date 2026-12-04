@@ -128,13 +128,24 @@ public class ScreenShareService extends Service {
                 .setOngoing(true)
                 .setContentIntent(pi);
         Notification n = b.build();
-        if (capture && Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIF, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-        } else if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        } else {
-            startForeground(NOTIF, n);
+        try {
+            if (capture && Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+            } else if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIF, n);
+            }
+        } catch (Throwable e) {
+            failShare("foreground: " + e.getClass().getSimpleName() + " " + e.getMessage());
         }
+    }
+
+    /** Remembers why sharing could not start (shown on the Server page and on the controller) and switches the share flag off. */
+    private void failShare(String why) {
+        if (why != null && why.length() > 160) why = why.substring(0, 160);
+        prefs.edit().putBoolean("scr_share", false).putString("scr_err", why == null ? "" : why).apply();
+        report();
     }
 
     // ---- capture ------------------------------------------------------------------------
@@ -166,12 +177,14 @@ public class ScreenShareService extends Service {
                 vd = projection.createVirtualDisplay("jsserver-screen", cw, ch, dm.densityDpi,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, h);
                 reader.setOnImageAvailableListener(rd -> onImage(rd), h);
+                prefs.edit().putString("scr_err", "").apply();
+                capAt = System.currentTimeMillis();
                 h.removeCallbacks(tick);
                 h.postDelayed(tick, 500);
                 report();
             } catch (Throwable e) {
-                prefs.edit().putBoolean("scr_share", false).apply();
                 releaseCapture();
+                failShare("capture: " + e.getClass().getSimpleName() + " " + e.getMessage());
             }
         });
     }
@@ -185,7 +198,8 @@ public class ScreenShareService extends Service {
         vd = null; reader = null; projection = null;
     }
 
-    private long lastCopy = 0;
+    private long lastCopy = 0, capAt = 0;
+    private int nudge = 0;
 
     private void onImage(ImageReader rd) {
         Image img = null;
@@ -231,7 +245,11 @@ public class ScreenShareService extends Service {
         public void run() {
             if (stop || h == null) return;
             long now = System.currentTimeMillis();
-            if (want && !sending && vd != null && now - lastSent >= 900) sendBmp(now);
+            if (want && !sending && vd != null && now - lastSent >= 900) {
+                if (bmp == null && now - capAt > 2000) {          // Android sent no picture at all (still screen): poke the display so it draws again
+                    try { vd.resize(cw, ch, getResources().getDisplayMetrics().densityDpi + ((nudge++ & 1) == 0 ? 1 : 0)); } catch (Throwable ignored) { }
+                } else sendBmp(now);
+            }
             h.postDelayed(this, 500);
         }
     };
@@ -312,6 +330,7 @@ public class ScreenShareService extends Service {
                 o.put("input", prefs.getBoolean("scr_input", false));
                 o.put("a11y", ControlAccessibilityService.enabled());
                 o.put("dim", prefs.getBoolean("scr_dim", false) && ControlAccessibilityService.enabled());
+                o.put("err", prefs.getString("scr_err", ""));
                 o.put("w", sw);
                 o.put("h", sh);
                 postJson("/tel/scr/state", o);

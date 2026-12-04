@@ -56,6 +56,9 @@ public class MainActivity extends Activity {
     private EditText portEdit;
     private CheckBox tunnelCb;
     private CheckBox autoCb;
+    private CheckBox shareBox;
+    private TextView scrNote;
+    private boolean syncScr = false;
     private Button updBtn;
     private Updater.Release latest;
     private boolean latestNewer = false;
@@ -190,12 +193,18 @@ public class MainActivity extends Activity {
 
         // ---- remote screen: controller sees this screen live / touches it (both off until switched on here)
         final CheckBox shareCb = check("স্ক্রিন শেয়ার (Controller লাইভ দেখবে)");
+        shareBox = shareCb;
+        syncScr = true;
         shareCb.setChecked(prefs.getBoolean("scr_share", false) && ScreenShareService.running());
+        syncScr = false;
+        scrNote = text("", 12, DANGER, false);
+        scrNote.setVisibility(View.GONE);
         final CheckBox inputCb = check("Controller কে ইনপুট দিতে দিন (টাচ, টাইপ, Back/Home)");
         inputCb.setChecked(prefs.getBoolean("scr_input", false) && ControlAccessibilityService.enabled());
         final CheckBox dimCb = check("ডিসপ্লে অফ রাখুন (স্ক্রিন কালো দেখাবে, তবু সব কাজ চলবে)");
         dimCb.setChecked(prefs.getBoolean("scr_dim", false));
         set.addView(shareCb, top(10));
+        set.addView(scrNote, top(2));
         set.addView(inputCb, top(2));
         set.addView(dimCb, top(2));
         dimCb.setOnCheckedChangeListener((cb, on) -> {
@@ -210,6 +219,8 @@ public class MainActivity extends Activity {
             ControlAccessibilityService.setDim(on && (prefs.getBoolean("scr_share", false) || prefs.getBoolean("scr_input", false)));
         });
         shareCb.setOnCheckedChangeListener((cb, on) -> {
+            if (syncScr) return;
+            prefs.edit().putString("scr_err", "").apply();
             prefs.edit().putBoolean("scr_share", on).apply();
             if (on) {
                 startActivity(new Intent(this, ScreenShareActivity.class));          // Android asks for permission, then the service starts
@@ -288,6 +299,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (shareBox != null) {                       // the real state may differ from the tick (permission refused, service stopped, error)
+            syncScr = true;
+            shareBox.setChecked(prefs.getBoolean("scr_share", false) && ScreenShareService.running());
+            syncScr = false;
+            String er = prefs.getString("scr_err", "");
+            scrNote.setText(er.isEmpty() ? "" : "স্ক্রিন শেয়ার চালু হয়নি: " + er);
+            scrNote.setVisibility(er.isEmpty() ? View.GONE : View.VISIBLE);
+        }
         h.post(poll);
         if (System.currentTimeMillis() - lastUpdateCheck > 120000) checkUpdate(false);
     }
