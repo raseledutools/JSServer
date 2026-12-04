@@ -496,6 +496,12 @@ function cacheMedia(f) {
 /* photos that live in the storage: read straight from it (short token), else through the server; kept in memory + IndexedDB */
 var DIMG = {}, DPH = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
 function imgMime(n) { var e = String(n || '').split('.').pop().toLowerCase(); return { png: 'image/png', webp: 'image/webp', gif: 'image/gif', heic: 'image/heic', heif: 'image/heif', bmp: 'image/bmp' }[e] || 'image/jpeg'; }
+/* Cloud mode: a file that lives in Cloudinary has an id "cld_" + base64url({r: type, v: version, p: path}); it opens straight from Cloudinary (public CDN link) */
+var CLD_NAME = 'de2w78yxh';
+function isCld(id) { return /^cld_[A-Za-z0-9_-]+$/.test(String(id || '')); }
+function cldUrl(id) {
+  try { var j = JSON.parse(atob(String(id).slice(4).replace(/-/g, '+').replace(/_/g, '/'))); return 'https://res.cloudinary.com/' + CLD_NAME + '/' + j.r + '/upload/v' + j.v + '/' + j.p; } catch (e) { return ''; }
+}
 function loadDriveImg(f) {
   var id = f.driveId, key = 'd_' + id, head = token ? { Authorization: 'Bearer ' + token } : {};
   if (MEDIA[key]) return Promise.resolve(MEDIA[key].url);
@@ -504,6 +510,7 @@ function loadDriveImg(f) {
     return fetch((base || '') + '/tel/dlf/' + encodeURIComponent(id), { headers: head }).then(function (r) { if (!r.ok) throw 0; return r.blob(); });
   }
   function direct() {
+    if (isCld(id)) return fetch(cldUrl(id)).then(function (r) { if (!r.ok) throw 0; return r.blob(); });      // Cloudinary: no login header needed
     if (DIRECT_OFF) return Promise.reject(0);
     var tk = DTOK && DTOK.exp - Date.now() > 120000 ? Promise.resolve(DTOK)
       : fetch((base || '') + '/tel/dltoken/' + encodeURIComponent(id), { headers: head, cache: 'no-store' }).then(function (r) { if (!r.ok) throw 0; return r.json(); })
@@ -588,7 +595,7 @@ function driveBubble(m, f) {
     h('span', null, h('div', { class: 'fn', text: (m.type === 'video' ? '🎬 ' : m.type === 'audio' ? '🎤 ' : '') + (f.name || 'file') }),
       h('div', null, lab, busy ? h('span', { class: 'fs', text: ' · ডাউনলোড হচ্ছে (বাতিল করতে চাপুন)' }) : h('span', { class: 'fs', text: ' · ডাউনলোড করতে চাপুন' }))));
 }
-function driveDl(f) { return 'https://drive.usercontent.google.com/download?id=' + encodeURIComponent(f.driveId) + '&export=download&confirm=t'; }
+function driveDl(f) { if (isCld(f.driveId)) return cldUrl(f.driveId); return 'https://drive.usercontent.google.com/download?id=' + encodeURIComponent(f.driveId) + '&export=download&confirm=t'; }
 
 /* ============================== server calls ============================== */
 function api(op, body) {
@@ -659,6 +666,7 @@ function apply(d) {
   apply.sig = sig;
   S.skew = d.now - Date.now();
   if (d.mode) S.mode = d.mode;
+  S.realDrive = d.realDrive;
   S.hasMode = !!d.mode;                      // an old server (not restarted after the update) sends no mode
   S.owner = !!d.owner;
   if (d.full) S.msgs = {};
@@ -1047,23 +1055,24 @@ function helperMenu() {
 /* where files live - only the owner sees this; the choice is kept on the server phone and applies to everybody */
 function storageMenu() {
   var d = dialog('📦 ফাইল সেভ মোড', !S.hasMode ? 'সার্ভার ফোনে JS Server এখনো পুরনো সংস্করণে চলছে। সার্ভার ফোনে অ্যাপ খুলে সার্ভার একবার বন্ধ করে আবার চালু করুন, তারপর এখানে আবার আসুন।'
-    : !S.drive ? 'Drive যুক্ত নেই, তাই এখন শুধু "সব Server" চলবে। Drive যুক্ত করলে বাকি দুটো চালু হবে।'
+    : S.realDrive === false || (S.realDrive === undefined && !S.drive) ? 'Drive যুক্ত নেই, তাই "শুধু Drive" ও "আগে Server, পরে Drive" বন্ধ। "সব Server" বা "Cloud" চলবে।'
     : 'একসময়ে একটাই চালু থাকবে। Telephone (চ্যাট ফাইল) ও CCTV দুটোর জন্যই প্রযোজ্য; বদল সার্ভার ফোনে জমা থাকে।');
   if (!S.hasMode) { d.btn('Close', 'outline', function () {}); return; }
   var OPT = [
     ['server', 'সব Server', 'আপলোড-ডাউনলোড সব সার্ভার ফোন দিয়ে (সর্বোচ্চ ২৫ MB)'],
     ['drive', 'শুধু Drive', 'আপলোড-ডাউনলোড সরাসরি Drive এ, ফোন বাদে (দ্রুত, বড় ফাইল)'],
-    ['fast', 'আগে Server, পরে Drive', 'আগে সার্ভারে দ্রুত আপলোড, পেছনে Drive এ পাঠানো']
+    ['fast', 'আগে Server, পরে Drive', 'আগে সার্ভারে দ্রুত আপলোড, পেছনে Drive এ পাঠানো'],
+    ['cloud', '☁️ Cloud (Firebase + Cloudinary)', 'সব ডাটা (চ্যাট, CCTV) Firebase এ, সব ফাইল/ছবি/ভিডিও Cloudinary তে; ফোনে জমা থাকে না (ফাইল সর্বোচ্চ ১০০ MB; ছবি/ফাইল ১০ MB এর বেশি হলে Cloudinary ফ্রি সীমায় আটকাতে পারে)']
   ], rows = [];
   function paint() { rows.forEach(function (r) { r.inp.checked = r.key === (S.mode || 'drive'); }); }
   OPT.forEach(function (o) {
     var inp = h('input', { type: 'checkbox', 'aria-label': o[1] });
-    if (!S.drive && o[0] !== 'server') inp.disabled = true;
+    if ((o[0] === 'drive' || o[0] === 'fast') && (S.realDrive === false || (S.realDrive === undefined && !S.drive))) inp.disabled = true;
     d.add(h('label', { class: 'smrow' }, h('span', { class: 'sml' }, h('b', { text: o[1] }), h('small', { text: o[2] })), h('span', { class: 'smsw' }, inp, h('i'))));
     inp.onchange = function () {
       if (!inp.checked || o[0] === (S.mode || 'drive')) return paint();          // one always stays on
       var prev = S.mode; S.mode = o[0]; paint();
-      api('storage-mode', { mode: o[0] }).then(function (r) { S.mode = r.mode; paint(); toast('সেভ হয়েছে'); })
+      api('storage-mode', { mode: o[0] }).then(function (r) { S.mode = r.mode; paint(); toast(r.cloud && !r.cloud.ok ? 'Cloud চালু, কিন্তু Firebase এ লেখা যাচ্ছে না: ' + (r.cloud.err || '') : 'সেভ হয়েছে'); })
         .catch(function () { S.mode = prev; paint(); toast('বদলানো যায়নি'); });
     };
     rows.push({ key: o[0], inp: inp });
@@ -1817,7 +1826,7 @@ function bubble(m) {
    Drive links cannot be played or read straight from a web page, so the download goes through the server phone (/files/ or /tel/dlf/). */
 var VB = {};                                                  // downloaded videos for this session: key -> blob url
 function vkey(f) { return String(f.driveId || f.stored || f.name || ''); }
-function vsrc(f) { return f.stored ? fileUrl(f) : (base || '') + '/tel/dlf/' + encodeURIComponent(f.driveId); }
+function vsrc(f) { return f.stored ? fileUrl(f) : isCld(f.driveId) ? cldUrl(f.driveId) : (base || '') + '/tel/dlf/' + encodeURIComponent(f.driveId); }
 function vmime(f) {
   var e = (/\.([a-z0-9]{1,5})$/i.exec(f.name || f.stored || '') || [])[1];
   return { mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', '3gp': 'video/3gpp', mkv: 'video/x-matroska' }[(e || '').toLowerCase()] || 'video/mp4';
@@ -1828,13 +1837,13 @@ function vpct(key) { var p = VP[key]; if (!p || !p.total) return 0; var s = 0; p
 function vfetch(f, onProg, ctl) {
   /* The file comes in 2 MB pieces, 4 at a time. A piece that fails or stalls (10 s, 25 s through the tunnel) is asked for again (up to 6 times, with a pause), the pieces
      already there are kept, and it never switches to "play while loading" - the video plays only when every byte is here. */
-  var url = vsrc(f), key = vkey(f), head = token ? { Authorization: 'Bearer ' + token } : {}, total = +f.size || 0, CH = 2097152;
+  var url = vsrc(f), key = vkey(f), head = token && !isCld(f.driveId) ? { Authorization: 'Bearer ' + token } : {}, total = +f.size || 0, CH = 2097152;
   var viaTunnel = /lhr\.life|serveo/i.test(location.hostname + (base || ''));   // free SSH tunnel: one slow shared line, so fewer pieces at once and more patience
   var STALL = viaTunnel ? 25000 : 10000, PAR = viaTunnel ? 2 : 4;
   var dir = null, useDirect = false;
   function target() { return useDirect ? 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(f.driveId) + '?alt=media' : url; }
   function pickDirect() {                                      // ask the server phone for a Google token (a tiny request), then read the file from Google itself
-    if (DIRECT_OFF || !f.driveId || f.stored) return Promise.resolve();
+    if (DIRECT_OFF || !f.driveId || f.stored || isCld(f.driveId)) return Promise.resolve();
     if (DTOK && DTOK.exp - Date.now() > 120000) { dir = DTOK; useDirect = true; ctl.direct = true; return Promise.resolve(); }
     return fetch((base || '') + '/tel/dltoken/' + encodeURIComponent(f.driveId), { headers: head, cache: 'no-store', signal: ctl.signal })
       .then(function (r) { return r.ok ? r.json() : null; })

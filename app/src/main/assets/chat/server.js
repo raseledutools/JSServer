@@ -27,15 +27,17 @@ const DRIVE = !!(DRIVE_CFG && DRIVE_CFG.refresh_token);
 //   fast   = the file reaches this phone first (quick), then moves to Drive in the background
 const MODE_FILE = path.join(__dirname, 'storage-mode.json');
 let MODE = DRIVE ? 'drive' : 'server';
-try { const m = JSON.parse(fs.readFileSync(MODE_FILE, 'utf8')).mode; if (['server', 'drive', 'fast'].indexOf(m) >= 0 && (DRIVE || m === 'server')) MODE = m; } catch (e) {}
+//   cloud  = files go to Cloudinary, data (telephone.json, CCTV people) is kept in Firebase; nothing stays on this phone
+try { const m = JSON.parse(fs.readFileSync(MODE_FILE, 'utf8')).mode; if (['server', 'drive', 'fast', 'cloud'].indexOf(m) >= 0 && (DRIVE || m === 'server' || m === 'cloud')) MODE = m; } catch (e) {}
 function setMode(m) {
-  if (['server', 'drive', 'fast'].indexOf(m) < 0 || (m !== 'server' && !DRIVE)) return false;
+  if (['server', 'drive', 'fast', 'cloud'].indexOf(m) < 0 || ((m === 'drive' || m === 'fast') && !DRIVE)) return false;
   MODE = m;
+  if (m === 'cloud') cloudSyncStart(true);
   try { fs.writeFileSync(MODE_FILE, JSON.stringify({ mode: m })); } catch (e) {}
   console.log('Storage mode: ' + m);
   return true;
 }
-const maxFileNow = () => (DRIVE && MODE !== 'server' ? 10 * 1024 * 1024 * 1024 : 25 * 1024 * 1024);   // per file
+const maxFileNow = () => (MODE === 'cloud' ? 100 * 1024 * 1024 : DRIVE && MODE !== 'server' ? 10 * 1024 * 1024 * 1024 : 25 * 1024 * 1024);   // cloud: Cloudinary free plan, 100 MB   // per file
 const maxLocalNow = () => Math.min(maxFileNow(), 300 * 1024 * 1024);                                  // a file that has to pass through this phone's storage
 
 function gReq(opts, body) {
@@ -475,16 +477,173 @@ function localDbEmpty() {
 }
 
 let tel = null;
+// ======================= CLOUD MODE: files -> Cloudinary, data -> Firebase Realtime Database =======================
+// Files: unsigned upload (cloud name + preset, the same ones RasFocus uses; cloudinary.json next to this file can override them and add
+// api_key / api_secret, which only a delete needs). A stored file is named "cld_" + base64url({r: type, v: version, p: path}).
+// Data: telephone.json, cctv_people.json, cctv_emb.json are copied to Firebase (jsserver/data/*) a few seconds after every change,
+// and read back at start when Firebase is newer (a new / wiped phone picks up everything). Needs rules: jsserver -> read/write auth != null.
+const CLD = { cloud: 'de2w78yxh', preset: 'ml_default', key: '', secret: '' };
+try {
+  const c = JSON.parse(fs.readFileSync(path.join(__dirname, 'cloudinary.json'), 'utf8'));
+  if (c.cloud_name) CLD.cloud = c.cloud_name;
+  if (c.upload_preset) CLD.preset = c.upload_preset;
+  CLD.key = c.api_key || ''; CLD.secret = c.api_secret || '';
+} catch (e) {}
+const isCld = (id) => /^cld_[A-Za-z0-9_-]+$/.test(String(id || ''));
+const cldInfo = (id) => { try { return JSON.parse(Buffer.from(String(id).slice(4).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')); } catch (e) { return null; } };
+const cldUrl = (id) => { const j = cldInfo(id); return j ? 'https://res.cloudinary.com/' + CLD.cloud + '/' + j.r + '/upload/v' + j.v + '/' + j.p : ''; };
+const CLD_IMG = /^(jpe?g|png|gif|webp|bmp|avif|tiff?|heic|heif)$/, CLD_VID = /^(mp4|m4v|mov|webm|mkv|3gp|avi|mp3|m4a|aac|ogg|oga|wav|opus|flac|amr)$/;
+async function cloudUpload(filePath, name) {
+  const size = fs.statSync(filePath).size;
+  const e = ((/\.([A-Za-z0-9]{1,6})$/.exec(name || '') || [])[1] || '').toLowerCase();
+  const rt = CLD_IMG.test(e) ? 'image' : CLD_VID.test(e) ? 'video' : 'raw';
+  const pid = 'jsserver/' + crypto.randomBytes(12).toString('hex') + (rt === 'raw' && e ? '.' + e : '');
+  const bd = '----jsrv' + crypto.randomBytes(8).toString('hex');
+  let head = '';
+  [['upload_preset', CLD.preset], ['public_id', pid]].forEach((kv) => { head += '--' + bd + '\r\nContent-Disposition: form-data; name="' + kv[0] + '"\r\n\r\n' + kv[1] + '\r\n'; });
+  head += '--' + bd + '\r\nContent-Disposition: form-data; name="file"; filename="' + String(name || 'file').replace(/[^\w.\-]/g, '_') + '"\r\nContent-Type: application/octet-stream\r\n\r\n';
+  const tail = '\r\n--' + bd + '--\r\n';
+  const pt = new (require('stream').PassThrough)();
+  pt.write(head);
+  const rs = fs.createReadStream(filePath);
+  rs.on('error', (er) => pt.destroy(er));
+  rs.on('end', () => pt.end(tail));
+  rs.pipe(pt, { end: false });
+  const r = await gReq({ method: 'POST', hostname: 'api.cloudinary.com', path: '/v1_1/' + CLD.cloud + '/' + rt + '/upload',
+    headers: { 'Content-Type': 'multipart/form-data; boundary=' + bd, 'Content-Length': Buffer.byteLength(head) + size + Buffer.byteLength(tail) } }, pt);
+  const j = gJson(r);
+  if (!j.public_id || !j.version) throw new Error('cloudinary ' + r.status + ' ' + ((j.error && j.error.message) || r.body.slice(0, 160)));
+  const p = j.public_id + (rt !== 'raw' && e ? '.' + e : '');
+  return 'cld_' + Buffer.from(JSON.stringify({ r: rt, v: j.version, p })).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function cloudRemove(id) {
+  if (!CLD.key || !CLD.secret) return;                         // an unsigned upload cannot be deleted: only with api_key + api_secret in cloudinary.json
+  const j = cldInfo(id); if (!j) return;
+  const pid = j.r === 'raw' ? j.p : j.p.replace(/\.[A-Za-z0-9]{1,6}$/, '');
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = crypto.createHash('sha1').update('public_id=' + pid + '&timestamp=' + ts + CLD.secret).digest('hex');
+  const form = 'public_id=' + encodeURIComponent(pid) + '&timestamp=' + ts + '&api_key=' + encodeURIComponent(CLD.key) + '&signature=' + sig;
+  const r = await gReq({ method: 'POST', hostname: 'api.cloudinary.com', path: '/v1_1/' + CLD.cloud + '/' + j.r + '/destroy',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(form) } }, form);
+  if (r.status < 200 || r.status > 299) throw new Error('cloudinary delete ' + r.status);
+}
+// a file kept in Cloudinary, read through this phone (old pages / private-looking photos): bytes are only passed along, never stored
+function streamFromCloud(req, res, id, headers) {
+  return new Promise((resolve) => {
+    const u = cldUrl(id);
+    if (!u) { res.writeHead(404); res.end(); return resolve(); }
+    const x = new URL(u), h = {};
+    if (req.headers.range) h.Range = req.headers.range;
+    const r = https.request({ method: 'GET', hostname: x.hostname, path: x.pathname, headers: h }, (d) => {
+      if (d.statusCode !== 200 && d.statusCode !== 206) { d.resume(); res.writeHead(d.statusCode === 404 ? 404 : 502); res.end(); return resolve(); }
+      ['content-length', 'content-range'].forEach((k) => { if (d.headers[k]) headers[k] = d.headers[k]; });
+      res.writeHead(d.statusCode, headers);
+      if (req.method === 'HEAD') { d.destroy(); res.end(); return resolve(); }
+      d.on('error', () => res.destroy());
+      d.pipe(res);
+      res.on('close', () => { d.destroy(); resolve(); });
+    });
+    r.setTimeout(60000, () => r.destroy(new Error('cloudinary timeout')));
+    r.on('error', () => { if (!res.headersSent) { res.writeHead(502); res.end(); } else res.destroy(); resolve(); });
+    r.end();
+  });
+}
+
+const FB = { host: 'rasfocus-c746d-default-rtdb.firebaseio.com', key: 'AIzaSyBcsyn2COOfawUn0MVvQsM08_FUdlDd8Mw', tok: null, exp: 0 };   // same project / public web key as the page and RemoteService
+const FB_AUTH = path.join(__dirname, 'fb-auth.json');
+async function fbToken() {
+  if (FB.tok && Date.now() < FB.exp - 60000) return FB.tok;
+  let refresh = null;
+  try { refresh = JSON.parse(fs.readFileSync(FB_AUTH, 'utf8')).refreshToken; } catch (e) {}
+  let r = null, j = {};
+  if (refresh) {
+    const form = 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(refresh);
+    r = await gReq({ method: 'POST', hostname: 'securetoken.googleapis.com', path: '/v1/token?key=' + FB.key,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(form) } }, form);
+    j = gJson(r);
+    if (j.id_token) { FB.tok = j.id_token; FB.exp = Date.now() + (+j.expires_in || 3600) * 1000; return FB.tok; }
+  }
+  const body = JSON.stringify({ returnSecureToken: true });
+  r = await gReq({ method: 'POST', hostname: 'identitytoolkit.googleapis.com', path: '/v1/accounts:signUp?key=' + FB.key,
+    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, body);
+  j = gJson(r);
+  if (!j.idToken) throw new Error('firebase login ' + r.status);
+  try { fs.writeFileSync(FB_AUTH, JSON.stringify({ refreshToken: j.refreshToken })); } catch (e) {}
+  FB.tok = j.idToken; FB.exp = Date.now() + (+j.expiresIn || 3600) * 1000;
+  return FB.tok;
+}
+async function fbReq(method, p, body) {
+  const tok = await fbToken();
+  const data = body === undefined ? null : JSON.stringify(body);
+  const h = { 'Content-Type': 'application/json' };
+  if (data !== null) h['Content-Length'] = Buffer.byteLength(data);
+  const r = await gReq({ method, hostname: FB.host, path: '/' + p + '.json?auth=' + encodeURIComponent(tok), headers: h }, data === null ? undefined : data);
+  if (r.status === 401) FB.tok = null;
+  if (r.status < 200 || r.status > 299) throw new Error('firebase ' + r.status + ' ' + r.body.slice(0, 120));
+  return gJson(r);
+}
+const CLOUD_FILES = { 'telephone.json': 'telephone', 'cctv_people.json': 'cctv_people', 'cctv_emb.json': 'cctv_emb' };
+const cloudSeen = {};                                         // file -> mtime already copied to / read from Firebase
+const CHUNK = 400000;
+async function cloudPushFile(name) {
+  const f = path.join(__dirname, name);
+  if (!fs.existsSync(f)) return;
+  const mt = fs.statSync(f).mtimeMs, txt = fs.readFileSync(f, 'utf8'), c = [];
+  for (let i = 0; i < txt.length; i += CHUNK) c.push(txt.slice(i, i + CHUNK));
+  await fbReq('PUT', 'jsserver/data/' + CLOUD_FILES[name], { t: Math.floor(mt), n: c.length, c });
+  cloudSeen[name] = mt;
+}
+async function cloudPullFile(name) {                           // Firebase newer than this phone's copy: take it
+  const k = CLOUD_FILES[name], f = path.join(__dirname, name);
+  const t = await fbReq('GET', 'jsserver/data/' + k + '/t');
+  if (!t) return false;
+  const mt = fs.existsSync(f) ? fs.statSync(f).mtimeMs : 0;
+  if (!(+t > mt + 1500)) { cloudSeen[name] = mt; return false; }
+  const d = await fbReq('GET', 'jsserver/data/' + k);
+  const c = Array.isArray(d.c) ? d.c : Object.keys(d.c || {}).sort((a, b) => a - b).map((x) => d.c[x]);
+  const txt = c.join('');
+  JSON.parse(txt);                                             // never write a half / broken copy
+  fs.writeFileSync(f + '.cloud-tmp', txt); fs.renameSync(f + '.cloud-tmp', f);
+  cloudSeen[name] = fs.statSync(f).mtimeMs;
+  console.log('Cloud: ' + name + ' restored from Firebase');
+  return true;
+}
+async function cloudPull() { for (const n of Object.keys(CLOUD_FILES)) { try { await cloudPullFile(n); } catch (e) { console.log('Cloud pull: ' + e.message); } } }
+let cloudTimer = null, cloudBusy = false;
+async function cloudSyncOnce(force) {
+  if (cloudBusy || MODE !== 'cloud') return;
+  cloudBusy = true;
+  try {
+    for (const n of Object.keys(CLOUD_FILES)) {
+      const f = path.join(__dirname, n);
+      if (!fs.existsSync(f)) continue;
+      if (force || fs.statSync(f).mtimeMs > (cloudSeen[n] || 0) + 500) { try { await cloudPushFile(n); } catch (e) { console.log('Cloud push: ' + e.message); } }
+    }
+  } finally { cloudBusy = false; }
+}
+function cloudSyncStart(force) {
+  if (!cloudTimer) { cloudTimer = setInterval(() => { cloudSyncOnce(false); }, 6000); if (cloudTimer.unref) cloudTimer.unref(); }
+  if (force) { Object.keys(cloudSeen).forEach((k) => { cloudSeen[k] = 0; }); setTimeout(() => cloudSyncOnce(true), 300); }
+}
+async function cloudCheck() {                                  // the owner switched to cloud: is Firebase really writable?
+  try { await fbReq('PUT', 'jsserver/ping', { t: Date.now() }); return { ok: true }; } catch (e) { return { ok: false, err: String(e.message || e).slice(0, 160) }; }
+}
+if (MODE === 'cloud') cloudSyncStart(false);
+
+const driveAdapter = DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic),
+  remove: (id) => isCld(id) ? cloudRemove(id) : removeFromDrive(id), session: driveSession, finalize: driveFinalize } : null;
+const cloudAdapter = { upload: (stored, name) => cloudUpload(path.join(UPLOAD_DIR, stored), name),
+  remove: (id) => isCld(id) ? cloudRemove(id) : (DRIVE ? removeFromDrive(id) : Promise.resolve()) };      // no session / finalize: no direct-to-storage upload, files come through the phone and move on
 function initTel() {
   mediaIndexLoad();
   tel = require('./tel')({
   dir: __dirname, uploadDir: UPLOAD_DIR, get maxFile() { return maxFileNow(); }, get maxLocal() { return maxLocalNow(); }, mode: () => MODE, setMode,
   clientIp, receive, finish: finishStored, removeFile, kindOf, index: indexMessage, reindex, unindex,
   hasFile: (stored) => fs.existsSync(path.join(UPLOAD_DIR, stored)),
-  drive: DRIVE ? { upload: (stored, name, size, isPublic) => uploadToDrive(path.join(UPLOAD_DIR, stored), name, size, isPublic), remove: removeFromDrive,
-    session: driveSession, finalize: driveFinalize } : null,
+  get drive() { return MODE === 'cloud' ? cloudAdapter : (DRIVE ? driveAdapter : null); },
+  realDrive: DRIVE, cloudCheck,
   ice: () => ICE,
-  streamDrive: DRIVE ? (req, res, id, headers) => streamFromDrive(req, res, id, headers) : null,
+  streamDrive: (req, res, id, headers) => isCld(id) ? streamFromCloud(req, res, id, headers) : DRIVE ? streamFromDrive(req, res, id, headers) : (res.writeHead(404), res.end()),
   driveToken: DRIVE ? async () => ({ token: await driveToken(), exp: gTokExp }) : null      // TEST: viewers read a video straight from Google (scope drive.file = only this app's own files, ~1 h)
   });
 }
@@ -641,6 +800,10 @@ server.timeout = 0;
 server.on('clientError', (e, sock) => { try { sock.destroy(); } catch (x) {} });
 (async () => {
   if (DRIVE && localDbEmpty()) { try { await restoreFromDrive(); } catch (e) { console.log('Auto restore skipped: ' + e.message); } }
-  initTel();
-  server.listen(PORT, '0.0.0.0', () => console.log('Telephone chat running on port ' + PORT));
+  const boot = () => {
+    initTel();
+    server.listen(PORT, '0.0.0.0', () => console.log('Telephone chat running on port ' + PORT));
+  };
+  if (MODE === 'cloud') Promise.race([cloudPull(), new Promise((ok) => setTimeout(ok, 8000))]).catch(() => {}).then(boot);   // Firebase may hold newer data
+  else boot();
 })();

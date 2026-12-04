@@ -464,7 +464,7 @@ module.exports = function createTelephone(opt) {
     });
     const sig = (signals.get(me) || []).filter((s) => s.seq > sigAfter && now - s.ts < 60000 && (!s.toDev || s.toDev === dev));
     return { epoch: db.epoch, rev: db.rev, full, now, msgs, users, groups, stories, typing: ty,
-      signals: sig, ice: iceList(), maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive, mode: opt.mode ? opt.mode() : 'drive' };
+      signals: sig, ice: iceList(), maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive, realDrive: !!opt.realDrive, mode: opt.mode ? opt.mode() : 'drive' };
   }
 
   // ---- HTTP -----------------------------------------------------------------
@@ -646,7 +646,7 @@ module.exports = function createTelephone(opt) {
     const size = parseInt(d.size, 10);
     if (!(size > 0) || size > opt.maxFile) return fail(res, 413, 'size');
     const md = opt.mode ? opt.mode() : 'drive';
-    if (md === 'server' || (md === 'fast' && size <= opt.maxLocal)) return fail(res, 404, 'no direct');     // this mode sends it through the phone
+    if (md === 'server' || md === 'cloud' || (md === 'fast' && size <= opt.maxLocal)) return fail(res, 404, 'no direct');     // this mode sends it through the phone
     const to = target(me, d.to);
     if (!to) return fail(res, 400, 'to');
     const key = me + ':' + cid;
@@ -1219,7 +1219,7 @@ module.exports = function createTelephone(opt) {
   function dltoken(req, res, me, id) {
     // a short-lived Google token so the viewer's own phone can read the video straight from Drive (no phone / tunnel in between).
     // Only handed out for a file this person is allowed to see; it can only reach files this app created (drive.file scope).
-    if (!opt.driveToken || (opt.mode && opt.mode() === 'server')) { res.writeHead(404); return res.end(); }     // "all on the server": viewers read through this phone
+    if (!opt.driveToken || /^cld_/.test(id) || (opt.mode && opt.mode() === 'server')) { res.writeHead(404); return res.end(); }     // "all on the server": viewers read through this phone
     const x = withFile().find((y) => y.file.driveId === id && (!y.to || canSee(y, me)));
     if (!x) { res.writeHead(404); return res.end(); }
     opt.driveToken().then((t) => {
@@ -1343,7 +1343,7 @@ module.exports = function createTelephone(opt) {
     const u = new URL(req.url, 'http://x');
     if (!u.pathname.startsWith('/tel/')) return false;
     const op = u.pathname.slice(5);
-    if (req.method === 'GET' && op === 'ping') { json(res, 200, { tel: 1, boot: BOOT, maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive, mode: opt.mode ? opt.mode() : 'drive' }); return true; }
+    if (req.method === 'GET' && op === 'ping') { json(res, 200, { tel: 1, boot: BOOT, maxFile: opt.maxFile, maxLocal: opt.maxLocal, drive: !!opt.drive, realDrive: !!opt.realDrive, mode: opt.mode ? opt.mode() : 'drive' }); return true; }
     if (req.method === 'POST' && op === 'login') { readJson(req, res, (d) => login(req, res, d)); return true; }
     if (req.method === 'POST' && op === 'cam/push') { camPush(req, res); return true; }
     if (req.method === 'POST' && op === 'cam/off') { camOff(req, res); return true; }
@@ -1396,13 +1396,14 @@ module.exports = function createTelephone(opt) {
       res.on('close', () => { waiters.delete(w); clearTimeout(w.timer); });
       return true;
     }
-    if (req.method === 'POST' && op === 'storage-mode') {            // owner picks where files live: server / drive / fast
+    if (req.method === 'POST' && op === 'storage-mode') {            // owner picks where files live: server / drive / fast / cloud (Cloudinary files + Firebase data)
       readJson(req, res, (d) => {
         if (!isOwner(me, req)) return fail(res, 403, 'owner only');
         const m = String(d.mode || '');
-        if (['server', 'drive', 'fast'].indexOf(m) < 0 || !opt.setMode) return fail(res, 400, 'mode');
-        if (m !== 'server' && !opt.drive) return fail(res, 409, 'no storage');
-        opt.setMode(m); changed(); setImmediate(pump);
+        if (['server', 'drive', 'fast', 'cloud'].indexOf(m) < 0 || !opt.setMode) return fail(res, 400, 'mode');
+        if (!opt.setMode(m)) return fail(res, 409, 'no storage');
+        changed(); setImmediate(pump);
+        if (m === 'cloud' && opt.cloudCheck) return opt.cloudCheck().then((c) => json(res, 200, { ok: true, mode: opt.mode(), cloud: c }));
         json(res, 200, { ok: true, mode: opt.mode() });
       });
       return true;

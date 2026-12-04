@@ -87,3 +87,10 @@ Only the owner (first registered user) can run commands. How it works: `tel.js` 
 - A person counts only when a big part of the body is visible (chest-to-neck or waist-down close up, or a whole person that is tall enough in the picture). A hand, an arm or a peeping head is ignored. The "সংবেদনশীলতা" switch only moves this limit a little.
 - Long-press an alert photo in the CCTV group: **Allow** (with a name) or **name** the person. An allowed person in front of the camera gives a normal photo message with the name and **no siren** (one per 30 s at most); anybody else still raises the siren alert. Named-but-not-allowed people keep the alarm and are called by name.
 - The movement light (if switched on) goes off 3 s after it came on (setting "লাইট কতক্ষণ জ্বলবে": 3 s default) and does not light again for 10 s, so it does not blink.
+
+## ☁️ Cloud মোড (Firebase ডাটা + Cloudinary ফাইল)
+Controller (মালিক) থেকে ⋮ → **ফাইল সেভ মোড** → **☁️ Cloud** চাপলেই পুরো অ্যাপের (Telephone, CCTV ছবি/ক্লিপ, status সব) জন্য একসাথে বদলায়। আগের মোড (সব Server / Drive) আগের মতোই থাকে; আবার সেটা বেছে নিলেই ফিরে যায়।
+- **ফাইল** (ছবি, ভিডিও, অডিও, CCTV ক্লিপ, ডকুমেন্ট): ফোনে এসে সঙ্গে সঙ্গে **Cloudinary** তে (`de2w78yxh`, preset `ml_default`, RasFocus-এর মতোই) চলে যায়, ফোন থেকে মুছে যায়। দেখা/ডাউনলোড সরাসরি Cloudinary থেকে। ফাইল সর্বোচ্চ ১০০ MB (Cloudinary ফ্রি: ছবি/ফাইল ~১০ MB, ভিডিও ~১০০ MB)। বদলাতে `server.js`-এর পাশে `cloudinary.json`: `{"cloud_name":"...","upload_preset":"...","api_key":"...","api_secret":"..."}`। api_key/secret শুধু **মোছার** জন্য লাগে, না দিলে মুছলে Cloudinary তে ফাইল থেকে যায়।
+- **ডাটা** (`telephone.json` = মেসেজ/ইউজার/গ্রুপ, `cctv_people.json`, `cctv_emb.json`): প্রতি পরিবর্তনের ~৬ সেকেন্ডের মধ্যে **Firebase Realtime Database** (`jsserver/data/*`) এ কপি হয়। সার্ভার চালুর সময় Firebase নতুন হলে সেখান থেকে ফেরত নেয় (ফোন বদলালে/মুছলে সব ফিরে আসে)। মোড বদলের সময় Firebase লেখা যায় কি না দেখে মেসেজ দেয়।
+- Firebase Rules এ এটা লাগবে: `"jsserver": { ".read": "auth != null", ".write": "auth != null" }` (anonymous login যেমন RemoteService করে)।
+- `bot.json` (AI key) Firebase এ যায় না।
