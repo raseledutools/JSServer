@@ -343,7 +343,7 @@ module.exports = function createTelephone(opt) {
     if (a.t === 'cam') {
       if (typeof a.on !== 'boolean') return '⚠ চালু না বন্ধ, বুঝতে পারিনি।';
       if (a.on) {
-        camReq.at = Date.now(); camReq.front = camCfg.side === 'front'; camReq.rtc = camCfg.mode !== 'jpeg'; camState.startErr = '';
+        camReq.at = Date.now(); camReq.front = camCfg.side === 'front'; camReq.rtc = camCfg.mode !== 'jpeg' && !camCfg.batterySafe; camState.startErr = '';
         camCfg.camOn = true; cfgChanged();
         return 'CCTV ক্যামেরা চালুর অনুরোধ পাঠালাম 📷 (ফোনে কয়েক সেকেন্ড লাগতে পারে)।';
       }
@@ -960,13 +960,13 @@ module.exports = function createTelephone(opt) {
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'voice', 'voiceText', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'voice', 'voiceText', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
     motion: true, motionTorch: true, motionSens: 'mid', motionHold: 3, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion',
     dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left',
     stranger: false, voice: false, voiceText: '', lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
-    photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false };
+    photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false, batterySafe: false };
   const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
@@ -997,6 +997,7 @@ module.exports = function createTelephone(opt) {
   function cfgGet(req, res, u) {
     if (!isLocal(req)) return fail(res, 403, 'local only');
     camState.lastPoll = Date.now(); camState.deliberate = false;             // the camera app is alive (it polls here every ~20 s)
+    if (u.searchParams.get('wait') === '0' && (+u.searchParams.get('rev') || 0) === camCfg.rev) { res.writeHead(204); return res.end(); }   // battery safe mode: one thread, no long poll
     if ((+u.searchParams.get('rev') || 0) !== camCfg.rev) return json(res, 200, camCfg);
     const w = () => { if (!cfgWaiters.delete(w)) return; clearTimeout(w.timer); json(res, 200, camCfg); };
     w.timer = setTimeout(w, 20000);
@@ -1006,7 +1007,7 @@ module.exports = function createTelephone(opt) {
   function cfgSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
-    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'voice', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'].forEach(flag);
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'voice', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe'].forEach(flag);
     if (d.lineDir === 'lr' || d.lineDir === 'rl') camCfg.lineDir = d.lineDir;
     if (typeof d.loiterSecs === 'number' && d.loiterSecs >= 5 && d.loiterSecs <= 300) camCfg.loiterSecs = Math.round(d.loiterSecs);
     if (['left', 'center', 'right'].indexOf(d.zonePart) >= 0) camCfg.zonePart = d.zonePart;
@@ -1020,6 +1021,7 @@ module.exports = function createTelephone(opt) {
     if (typeof d.voiceText === 'string') camCfg.voiceText = d.voiceText.replace(/\s+/g, ' ').trim().slice(0, 300);      // what the camera phone says (empty = built-in)
     ['turnUrls', 'turnUser', 'turnPass'].forEach((k) => { if (typeof d[k] === 'string') camCfg[k] = d[k].trim().slice(0, k === 'turnUrls' ? 400 : 120); });
     if (d.side === 'front' || d.side === 'back') camCfg.side = d.side;
+    if (camCfg.batterySafe) { camCfg.mode = 'jpeg'; camCfg.torch = false; camCfg.camOn = true; }      // battery safe mode: JPEG only, no light, camera stays on
     cfgChanged();
     json(res, 200, { ok: true, cfg: camCfg });
   }
@@ -1175,7 +1177,7 @@ module.exports = function createTelephone(opt) {
   const camReq = { at: 0, front: false, rtc: true, polled: 0 };
   function camStartAsk(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
-    camReq.at = Date.now(); camReq.front = !!d.front; camReq.rtc = d.rtc !== false;
+    camReq.at = Date.now(); camReq.front = !!d.front; camReq.rtc = d.rtc !== false && !camCfg.batterySafe;
     camState.startErr = '';
     if (camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }
     json(res, 200, { ok: true, app: Date.now() - camReq.polled < 15000 });
@@ -1197,6 +1199,7 @@ module.exports = function createTelephone(opt) {
       if (d.reset === true) camState.startErr = '';
       if (typeof d.torch === 'boolean') camState.torch = d.torch;
       if (typeof d.torchOk === 'boolean') camState.torchOk = d.torchOk;
+      if (typeof d.safe === 'boolean') camState.safe = d.safe;                              // the app really runs in battery safe mode
       if (typeof d.phoneTorch === 'boolean' || typeof d.phoneErr === 'string') {          // the app answers a command of the Helper
         if (typeof d.phoneTorch === 'boolean') phoneState.torch = d.phoneTorch;
         phoneState.err = typeof d.phoneErr === 'string' ? d.phoneErr.slice(0, 30) : '';
@@ -1283,7 +1286,7 @@ module.exports = function createTelephone(opt) {
   function camOff(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
     cam.jpg = null; cam.at = 0; camWake(); camEndStreams(); rtcReset();
-    camState.torch = false; camState.torchOk = true;
+    camState.torch = false; camState.torchOk = true; camState.safe = false;
     if (new URL(req.url, 'http://x').searchParams.get('end') === '1') camState.deliberate = true;           // the app ended normally: not an 'offline' case
     if (new URL(req.url, 'http://x').searchParams.get('end') === '1' && camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }   // the camera service ended: no 'paused' left behind
     if (camCfg.side || camCfg.torch || camCfg.mode) { camCfg.side = ''; camCfg.torch = false; camCfg.mode = ''; cfgChanged(); }

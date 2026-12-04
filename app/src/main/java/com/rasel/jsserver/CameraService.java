@@ -93,6 +93,18 @@ public class CameraService extends Service {
     static volatile int livePort = 0;
     static int portOr(int fallback) { return livePort > 0 ? livePort : fallback; }
     private volatile boolean paused = false;              // owner switched the camera off from the controller (the service stays, the camera is released)
+
+    // --- battery safe mode (owner switch "batterySafe"): no live picture at all, ONE thread (safeLoop) instead of five loops, only
+    //     "person seen -> photo + clip (5 s before / 5 s after) in the CCTV group"; other apps are kept asleep ---
+    private volatile boolean safe = false;
+    private volatile int loopGen = 0;                     // every start of the loops gets a new number; older loops end by themselves
+    private Thread safeThread;
+    private final Object safeWake = new Object();
+    private volatile boolean motionPending = false;
+    private volatile long clipAt = 0, clipDueAt = 0;      // safe mode: when the alert was, when its 5 s 'after' part is complete
+    private volatile int cfgCode = 0;
+    private volatile boolean serverGone = false;
+    private long safeRev = 0, lastFreeze = 0;
     private int jpegRetries = 0;
 
     // --- motion alarm: movement in front of the camera -> alert message in the CCTV group, light on (settings: see applyMotionCfg) ---
@@ -284,25 +296,50 @@ public class CameraService extends Service {
                 return;
             }
             livePort = port;
-            watchThread = new Thread(this::serverWatch, "cc-watch");
-            watchThread.start();
             postJson(port, "/tel/cam/state", "{\"reset\":true}");        // a fresh start is never 'paused' (the owner may have left it so)
-            cfgThread = new Thread(this::cfgLoop, "cc-cfg");
-            cfgThread.start();
-            motionThread = new Thread(this::motionLoop, "cc-motion");
-            motionThread.start();
-            personThread = new Thread(this::personLoop, "cc-person");
-            personThread.start();
-            clipThread = new Thread(this::clipLoop, "cc-clip-buf");
-            clipThread.start();
+            JSONObject c0 = fetchCfg(0, false);                       // battery safe mode must be known before the camera opens
+            if (c0 != null) {
+                lastCfg = c0;
+                safeRev = c0.optLong("rev", 0);
+                if (c0.optBoolean("batterySafe", false)) { safe = true; rtcMode = false; qPreset = "mid"; applyMotionCfg(c0); }
+            }
+            startLoops();
             if (rtcMode) {                              // WebRTC does its own camera handling (RtcCamera)
                 if (!startRtc()) stopSelf();
             } else {
                 startJpeg();
+                if (safe) postJson(port, "/tel/cam/state", "{\"safe\":true}");
             }
         } catch (Throwable e) {
             stopSelf();
         }
+    }
+
+    /** Normal mode: five loops (server watch, settings, light/night, person scan, clip pictures). Safe mode: only safeLoop. */
+    private void startLoops() {
+        final int lg = ++loopGen;
+        if (safe) {
+            safeThread = new Thread(() -> safeLoop(lg), "cc-safe");
+            safeThread.start();
+            return;
+        }
+        watchThread = new Thread(() -> serverWatch(lg), "cc-watch");
+        watchThread.start();
+        cfgThread = new Thread(() -> cfgLoop(lg), "cc-cfg");
+        cfgThread.start();
+        motionThread = new Thread(() -> motionLoop(lg), "cc-motion");
+        motionThread.start();
+        personThread = new Thread(() -> personLoop(lg), "cc-person");
+        personThread.start();
+        clipThread = new Thread(() -> clipLoop(lg), "cc-clip-buf");
+        clipThread.start();
+    }
+
+    private void stopLoops() {
+        loopGen++;
+        Thread[] ts = { watchThread, cfgThread, motionThread, personThread, clipThread, safeThread };
+        for (Thread t : ts) { try { if (t != null) t.interrupt(); } catch (Throwable ignored) { } }
+        synchronized (safeWake) { safeWake.notifyAll(); }
     }
 
     private boolean startRtc() {
@@ -354,10 +391,12 @@ public class CameraService extends Service {
                 }
             }
         }
-        sender = new Thread(() -> sendLoop(g), "cc-send");
-        sender.start();
-        viewerThread = new Thread(() -> viewerLoop(g), "cc-viewers");
-        viewerThread.start();
+        if (!safe) {                                   // safe mode: nothing is streamed, so no sender / viewer threads
+            sender = new Thread(() -> sendLoop(g), "cc-send");
+            sender.start();
+            viewerThread = new Thread(() -> viewerLoop(g), "cc-viewers");
+            viewerThread.start();
+        }
         reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
         reader.setOnImageAvailableListener(this::onFrame, handler);
         cm.openCamera(id, new CameraDevice.StateCallback() {
@@ -406,6 +445,7 @@ public class CameraService extends Service {
             rb.addTarget(reader.getSurface());
             rb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
             rb.set(CaptureRequest.FLASH_MODE, torch && jpegFlash ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            if (safe) lowFps(rb, jpegCc);
             lowLight(rb, jpegCc, night, true);
             jpegReq = rb;
             device.createCaptureSession(Collections.singletonList(reader.getSurface()), new CameraCaptureSession.StateCallback() {
@@ -430,6 +470,22 @@ public class CameraService extends Service {
         } catch (Throwable e) {
             if (!stopped && gen == g) jpegFail(g);
         }
+    }
+
+    /** Battery safe mode: the slowest frame rate (about 8-15 pictures/s at most) is plenty for movement detection. */
+    private static void lowFps(CaptureRequest.Builder rb, CameraCharacteristics cc) {
+        try {
+            if (cc == null) return;
+            android.util.Range<Integer>[] rs = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            android.util.Range<Integer> best = null;
+            if (rs != null) {
+                for (android.util.Range<Integer> x : rs) {
+                    if (x.getUpper() >= 8 && x.getUpper() <= 15 && (best == null || x.getUpper() < best.getUpper()
+                            || (x.getUpper() == best.getUpper() && x.getLower() < best.getLower()))) best = x;
+                }
+            }
+            if (best != null) rb.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best);
+        } catch (Throwable ignored) { }
     }
 
     /** The JPEG camera broke (busy right after a mode switch, lost, ...): reopen it a few times before giving up. Never kills the service at the first error. */
@@ -463,7 +519,7 @@ public class CameraService extends Service {
         stranger = j.optBoolean("stranger", false);
         voiceWarn = j.optBoolean("voice", false);
         voiceText = j.optString("voiceText", "");
-        if (voiceWarn) VoiceWarn.prepare(getApplicationContext());
+        if (voiceWarn && !safe) VoiceWarn.prepare(getApplicationContext());
         lineCross = j.optBoolean("lineCross", false);
         lineLR = !"rl".equals(j.optString("lineDir", "lr"));
         loiter = j.optBoolean("loiter", false);
@@ -488,6 +544,13 @@ public class CameraService extends Service {
         motionHold = Math.max(3, Math.min(300, j.optInt("motionHold", 3)));
         motionPerson = j.optBoolean("motionPerson", true);
         motionPhoto = j.optBoolean("motionPhoto", true);
+        if (safe) {                                   // battery safe mode: only 'person -> photo + clip', nothing else runs
+            voiceWarn = false; motionTorchWanted = false; photoMulti = false; photoBox = false; clipOn = true;
+            motionPerson = true; motionPhoto = true; detPerson = false; detOn = true;
+            loiter = false; lineCross = false; objAnimal = false; objVehicle = false; objBag = false; devWarn = false;
+            motionDet.setEnabled(detActive());
+            on = true;
+        }
         if ((!on || !motionTorchWanted) && motionTorchActive) {          // switched off from the controller while the light is on
             motionTorchActive = false;
             JSONObject lc = lastCfg;
@@ -561,6 +624,13 @@ public class CameraService extends Service {
     /** After an alert: two more photos a moment later (switch: photoMulti) and a short clip of the seconds before and after (switch: clip). */
     private void afterAlert(final boolean dark) {
         final long now = SystemClock.elapsedRealtime();
+        if (safe) {                                                      // clip is cut by the safe loop when its 5 s 'after' part is complete
+            if (clipOn && clipDueAt == 0 && now - lastClipAt >= gapMs) {
+                lastClipAt = now; clipAt = now; clipDueAt = now + 5000;
+                synchronized (safeWake) { safeWake.notifyAll(); }
+            }
+            return;
+        }
         if (photoMulti && now - lastExtraAt >= gapMs && extraBusy.compareAndSet(false, true)) {
             lastExtraAt = now;
             new Thread(() -> {
@@ -584,8 +654,8 @@ public class CameraService extends Service {
     }
 
     /** Keeps a small picture every ~0.5 s (the last ~15 s) while the clip switch is on. */
-    private void clipLoop() {
-        while (!stopped) {
+    private void clipLoop(final int lg) {
+        while (!stopped && loopGen == lg) {
             try {
                 Thread.sleep(motionDet.sinceActivityMs() > 5000 ? 1000 : 500);   // quiet room: half the picture grabs
                 if (!clipOn || paused || !detActive()) {
@@ -635,14 +705,16 @@ public class CameraService extends Service {
     }
 
     /** The clip goes to the same place as the recordings: a video message in the CCTV group. */
-    private static void postClip(int p, java.io.File f) {
+    private static void postClip(int p, java.io.File f) { postClip(p, f, 6, 8); }
+
+    private static void postClip(int p, java.io.File f, int pre, int post) {
         if (p <= 0) return;
         HttpURLConnection c = null;
         try {
             String name = f.getName();
             java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US);
             df.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Dhaka"));
-            String cap = "🎞️ অ্যালার্মের ক্লিপ (আগের ৬ + পরের ৮ সেকেন্ড) " + df.format(new java.util.Date());
+            String cap = "🎞️ অ্যালার্মের ক্লিপ (আগের " + pre + " + পরের " + post + " সেকেন্ড) " + df.format(new java.util.Date());
             c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/rec?name=" + java.net.URLEncoder.encode(name, "UTF-8")
                     + "&cid=" + name.replace(".mp4", "") + "&caption=" + java.net.URLEncoder.encode(cap, "UTF-8")).openConnection();
             c.setConnectTimeout(3000);
@@ -741,6 +813,12 @@ public class CameraService extends Service {
     /** Called from the camera thread when something moved (two pictures in a row). Must be quick: the real work runs on motionExec. */
     private void onMotion() {
         if (stopped || paused) return;
+        if (safe) {                                                      // the one safe loop does the looking (no extra thread)
+            if (SystemClock.elapsedRealtime() - lastCheck < 600) return;
+            motionPending = true;
+            synchronized (safeWake) { safeWake.notifyAll(); }
+            return;
+        }
         if (detPerson && !(personDet != null && personDet.isFailed())) return;   // person-only mode: personLoop does the looking (movement alone is not enough)
         long now = SystemClock.elapsedRealtime();
         if (now - lastCheck < 600) return;                               // look at most every 0.6 s while things keep moving
@@ -769,8 +847,8 @@ public class CameraService extends Service {
     }
 
     /** Person-only mode: looks at the live picture all the time (no movement needed), so someone walking past is caught too. */
-    private void personLoop() {
-        while (!stopped) {
+    private void personLoop(final int lg) {
+        while (!stopped && loopGen == lg) {
             try {
                 long t0 = SystemClock.elapsedRealtime();
                 if (!detPerson || !detActive() || paused || (personDet != null && personDet.isFailed())) {
@@ -880,7 +958,7 @@ public class CameraService extends Service {
             }
             if (n == 0) {
                 handleObjects(bmp, false, dark);
-                if (dark && !lightPossible) {
+                if (dark && !lightPossible && !safe) {
                     // too dark for the model to trust and no light to help: an unnoticed intruder is worse than a false alarm -> plain motion alarm
                 } else {
                     if (lightJustOn) torchOnAt = SystemClock.elapsedRealtime() - motionHold * 1000L + 3000;   // not a person: light off again in ~3 s
@@ -1146,8 +1224,8 @@ public class CameraService extends Service {
     }
 
     /** Switches the light off again when nothing has moved for the hold time. */
-    private void motionLoop() {
-        while (!stopped) {
+    private void motionLoop(final int lg) {
+        while (!stopped && loopGen == lg) {
             try {
                 Thread.sleep(1000);
             } catch (InterruptedException e) {
@@ -1165,6 +1243,200 @@ public class CameraService extends Service {
                 if (lc != null) applyCfg(lc);
             }
         }
+    }
+
+    // ---------------------------------------------------------------- battery safe mode
+
+    /** Settings without a long wait (server answers 204 when nothing changed). null = unchanged or no answer; cfgCode tells which (0 = no answer). */
+    private JSONObject fetchCfg(long rev, boolean noWait) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/cfg?rev=" + rev + (noWait ? "&wait=0" : "")).openConnection();
+            c.setConnectTimeout(2500);
+            c.setReadTimeout(5000);
+            int code = c.getResponseCode();
+            cfgCode = code;
+            if (code != 200) return null;
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            try (InputStream in = c.getInputStream()) {
+                byte[] buf = new byte[2048];
+                int n;
+                while ((n = in.read(buf)) > 0 && bo.size() < 65536) bo.write(buf, 0, n);
+            }
+            return new JSONObject(bo.toString("UTF-8"));
+        } catch (Throwable e) {
+            cfgCode = 0;
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Owner switched battery safe mode on: JPEG camera without any streaming threads, then the one safe loop. */
+    private void enterSafe() {
+        if (safe || stopped) return;
+        runExclusive(() -> {
+            if (safe || stopped) return;
+            stopLoops();
+            qPreset = "mid"; reqQ = "mid";
+            torch = false; motionTorchActive = false;
+            safe = true;
+            if (paused) {
+                rtcMode = false;
+                resumeCam();
+            } else if (rtcMode) {
+                switchMode(false);
+            } else {
+                stopJpeg();
+                sleepQuietly(500);
+                if (!stopped) startJpeg();
+            }
+            if (stopped) return;
+            postJson(port, "/tel/cam/state", "{\"safe\":true}");
+            JSONObject lc = lastCfg;
+            if (lc != null) { safeRev = lc.optLong("rev", 0); applyMotionCfg(lc); }
+            startLoops();
+        });
+    }
+
+    /** Owner switched it off: the camera restarts with the live-picture threads and the five normal loops come back. */
+    private void leaveSafe() {
+        if (!safe || stopped) return;
+        runExclusive(() -> {
+            if (!safe || stopped) return;
+            stopLoops();
+            safe = false;
+            postJson(port, "/tel/cam/state", "{\"safe\":false}");
+            JSONObject lc = lastCfg;
+            String q = lc == null ? "mid" : lc.optString("quality", "mid");
+            qPreset = q; reqQ = q;
+            if (!rtcMode && !paused) {
+                stopJpeg();
+                sleepQuietly(500);
+                if (!stopped) startJpeg();
+            }
+            startLoops();
+        });
+    }
+
+    /** The ONE thread of battery safe mode: settings, server check, light level, picture ring for the clip, person check, clip, app freeze. */
+    private void safeLoop(final int lg) {
+        long lastCfgAt = 0, lastRingAt = 0;
+        int misses = 0;
+        while (!stopped && loopGen == lg) {
+            try {
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastCfgAt >= 8000) {                                  // settings + is the chat server still there?
+                    lastCfgAt = now;
+                    JSONObject j = fetchCfg(safeRev, true);
+                    if (cfgCode == 0) {
+                        if (++misses >= 2) {
+                            int p = chatPort(this);
+                            if (p > 0) { if (p != port) { port = p; livePort = p; } misses = 0; serverGone = false; }
+                            else serverGone = true;
+                        }
+                    } else {
+                        misses = 0;
+                        serverGone = false;
+                    }
+                    if (j != null) {
+                        safeRev = j.optLong("rev", safeRev);
+                        lastCfg = j;
+                        if (!j.optBoolean("batterySafe", false)) leaveSafe();      // the loop ends itself when the new loops start
+                        else applyMotionCfg(j);
+                    }
+                }
+                boolean active = !paused && !serverGone && detActive();
+                if (dSched) motionDet.setEnabled(detActive());
+                if (!active) {
+                    synchronized (clipRing) { clipRing.clear(); }
+                    motionPending = false;
+                    clipDueAt = 0;
+                } else {
+                    int m = motionDet.meanLuma();                                // dark room: more exposure (same rule as the normal mode)
+                    if (!night && m < 45) applyNight(true);
+                    else if (night && m > 70) applyNight(false);
+                    boolean hot = now - lastMotionAt < 10000 || motionDet.sinceActivityMs() < 3000 || clipDueAt > 0;
+                    if (now - lastRingAt >= (hot ? 250 : 1000)) { lastRingAt = now; safeRing(); }      // the last seconds, for the clip
+                    if (motionPending) {
+                        motionPending = false;
+                        lastCheck = SystemClock.elapsedRealtime();
+                        if (checking.compareAndSet(false, true)) {
+                            try { detect(false); } catch (Throwable ignored) { } finally { checking.set(false); }
+                        }
+                    }
+                    if (clipDueAt > 0 && SystemClock.elapsedRealtime() >= clipDueAt) {
+                        long at = clipAt;
+                        clipDueAt = 0;
+                        safeClip(at);
+                    }
+                }
+                now = SystemClock.elapsedRealtime();
+                if (now - lastFreeze >= 180000) { lastFreeze = now; freezeOthers(); }
+                long tick = active && (now - lastMotionAt < 10000 || clipDueAt > 0) ? 250 : 1000;
+                synchronized (safeWake) { if (!motionPending && !stopped && loopGen == lg) safeWake.wait(tick); }
+            } catch (InterruptedException e) {
+                return;
+            } catch (Throwable ignored) {
+                sleepQuietly(1000);
+            }
+        }
+    }
+
+    /** A small picture for the clip ring: every second while quiet, 4 per second around an alert. Old ones (> 12 s) are dropped. */
+    private void safeRing() {
+        Bitmap b = snapshot();
+        if (b == null) return;
+        int w = Math.min(480, b.getWidth()) & ~1;
+        int h = (int) ((long) b.getHeight() * w / Math.max(1, b.getWidth())) & ~1;
+        Bitmap s = (w == b.getWidth() && h == b.getHeight()) ? b : Bitmap.createScaledBitmap(b, w, h, true);
+        long t = SystemClock.elapsedRealtime();
+        synchronized (clipRing) {
+            clipRing.add(new Object[]{s, t});
+            while (!clipRing.isEmpty() && t - (Long) clipRing.get(0)[1] > 12000) clipRing.remove(0);
+            while (clipRing.size() > 48) clipRing.remove(0);
+        }
+    }
+
+    /** 5 s before + 5 s after the alert as one mp4 in the CCTV group (the 5 s after are already in the ring when this is called). */
+    private void safeClip(long at) {
+        java.io.File out = null;
+        try {
+            java.util.ArrayList<Bitmap> fr = new java.util.ArrayList<>();
+            java.util.ArrayList<Long> ts = new java.util.ArrayList<>();
+            synchronized (clipRing) {
+                for (Object[] o : clipRing) {
+                    long t = (Long) o[1];
+                    if (t >= at - 5000 && t <= at + 5300) { fr.add((Bitmap) o[0]); ts.add(t); }
+                }
+            }
+            if (fr.size() < 4 || stopped) return;
+            long[] tl = new long[ts.size()];
+            for (int i = 0; i < tl.length; i++) tl[i] = ts.get(i);
+            out = new java.io.File(getCacheDir(), "alertclip_" + System.currentTimeMillis() + ".mp4");
+            if (!AlertClip.encode(fr, tl, out)) return;
+            postClip(port, out, 5, 5);
+        } catch (Throwable ignored) {
+        } finally {
+            if (out != null) out.delete();
+        }
+    }
+
+    /** Keeps the phone's other apps asleep: every few minutes their background processes are stopped (Android does not let an app do
+     *  more than that without root). System apps (phone, messages, keyboard ...) and this app are left alone. */
+    private void freezeOthers() {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return;
+            Intent li = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            java.util.HashSet<String> done = new java.util.HashSet<>();
+            for (android.content.pm.ResolveInfo ri : getPackageManager().queryIntentActivities(li, 0)) {
+                android.content.pm.ApplicationInfo ai = ri.activityInfo == null ? null : ri.activityInfo.applicationInfo;
+                if (ai == null || ai.packageName.equals(getPackageName())) continue;
+                if ((ai.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0) continue;
+                if (done.add(ai.packageName)) am.killBackgroundProcesses(ai.packageName);
+            }
+        } catch (Throwable ignored) { }
     }
 
     // ---------------------------------------------------------------- owner controls
@@ -1193,9 +1465,9 @@ public class CameraService extends Service {
     }
 
     /** Long poll of the owner's settings (the server answers at once on a change, else after ~20 s). Runs in both modes. */
-    private void cfgLoop() {
+    private void cfgLoop(final int lg) {
         long rev = 0;
-        while (!stopped) {
+        while (!stopped && loopGen == lg) {
             HttpURLConnection c = null;
             try {
                 c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/tel/cam/cfg?rev=" + rev).openConnection();
@@ -1209,6 +1481,7 @@ public class CameraService extends Service {
                         while ((n = in.read(buf)) > 0 && bo.size() < 65536) bo.write(buf, 0, n);
                     }
                     JSONObject j = new JSONObject(bo.toString("UTF-8"));
+                    if (loopGen != lg) return;                        // a newer set of loops took over meanwhile
                     rev = j.optLong("rev", rev);
                     lastCfg = j;
                     applyCfg(j);
@@ -1229,6 +1502,8 @@ public class CameraService extends Service {
 
     private void applyCfg(JSONObject j0) {
         if (stopped) return;
+        if (safe) return;                                         // battery safe mode: safeLoop reads the settings itself
+        if (j0.optBoolean("batterySafe", false)) { enterSafe(); return; }
         applyMotionCfg(j0);
         JSONObject j = j0;
         if (motionTorchActive && !j0.optBoolean("torch", false)) {       // the light that movement switched on survives other setting changes
@@ -1317,9 +1592,9 @@ public class CameraService extends Service {
      * unless the owner had switched it off. The service itself is never stopped, because Android only lets a camera service
      * be started while the app is on screen.
      */
-    private void serverWatch() {
+    private void serverWatch(final int lg) {
         int misses = 0;
-        while (!stopped) {
+        while (!stopped && loopGen == lg) {
             try { Thread.sleep(4000); } catch (InterruptedException e) { return; }
             if (pingBoot(port) == null) {
                 misses++;
@@ -1524,7 +1799,7 @@ public class CameraService extends Service {
                 }
             }
             long now = SystemClock.elapsedRealtime();
-            long gap = viewers > 0 ? frameGap : 2500;      // up to ~25 pictures/s while someone watches, almost idle otherwise
+            long gap = safe ? 3600000L : viewers > 0 ? frameGap : 2500;      // up to ~25 pictures/s while someone watches, almost idle otherwise
             if (now - lastSent < gap && !snapNow) return;
             snapNow = false;
             lastSent = now;
@@ -1701,6 +1976,8 @@ public class CameraService extends Service {
         try { if (motionThread != null) motionThread.interrupt(); } catch (Throwable ignored) { }
         try { if (personThread != null) personThread.interrupt(); } catch (Throwable ignored) { }
         try { if (clipThread != null) clipThread.interrupt(); } catch (Throwable ignored) { }
+        try { if (safeThread != null) safeThread.interrupt(); } catch (Throwable ignored) { }
+        synchronized (safeWake) { safeWake.notifyAll(); }
         try { motionExec.shutdownNow(); } catch (Throwable ignored) { }
         try { if (personDet != null) personDet.close(); } catch (Throwable ignored) { }
         final RtcCamera rc = rtcCam;

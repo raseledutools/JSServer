@@ -1189,7 +1189,7 @@ function openCamera() {
         if (!j || !j.on) {
           paused = !!(j && j.paused);                                  // the owner switched the camera off from the controller
           if (j && j.owner && j.cfg) { owner = true; cfg = j.cfg; hint = j.hint || ''; }
-          kind = ''; say(paused ? 'CC Camera বন্ধ করা আছে।' + (owner ? '\nনিচের বাটনে চাপলে আবার চালু হবে।' : '') : (Date.now() - resumeAt < 15000 ? 'ক্যামেরা চালু হচ্ছে…' : offText)); got = 0; refreshCtl(); return next(3000);
+          kind = ''; say(cfg && cfg.batterySafe && owner ? SAFE_TEXT : paused ? 'CC Camera বন্ধ করা আছে।' + (owner ? '\nনিচের বাটনে চাপলে আবার চালু হবে।' : '') : (Date.now() - resumeAt < 15000 ? 'ক্যামেরা চালু হচ্ছে…' : offText)); got = 0; refreshCtl(); return next(3000);
         }
         paused = false;
         if (j.side) side = j.side;
@@ -1320,6 +1320,26 @@ function openCamera() {
     });
   }
   /* owner: camera off / on from the controller (the phone releases the camera; the service and its notification stay) */
+  /* owner: battery safe mode: no live picture; the phone only watches for people and sends a photo + clip (5 s before / 5 s after) to the CCTV group */
+  function safeSwitch() {
+    var on = !(cfg && cfg.batterySafe), had = !!kind;
+    setCfg(on ? { batterySafe: true, mode: 'jpeg', torch: false, camOn: true } : { batterySafe: false }).then(function (j) {
+      if (!j) return;
+      if (on) {
+        kind = ''; closeRtc(); got = 0; paused = false;
+        say(SAFE_TEXT);
+        toast('ব্যাটারি সেফ মোড চালু হচ্ছে…');
+        if (!had) remoteStart(false);
+        setTimeout(function () { if (alive) infoRefresh(); }, 5000);
+      } else {
+        toast('ব্যাটারি সেফ মোড বন্ধ');
+        say('ক্যামেরা আগের মতো চালু হচ্ছে…'); got = 0; resumeAt = Date.now();
+        clearTimeout(modeT); modeT = setTimeout(function () { if (alive && !kind) probe(); }, 3500);
+      }
+      refreshCtl();
+    });
+  }
+  var SAFE_TEXT = '🔋 ব্যাটারি সেফ মোড চালু\nলাইভ ভিডিও বন্ধ। শুধু মানুষ ধরা পড়লে ছবি + আগের ৫ ও পরের ৫ সেকেন্ডের ক্লিপ CCTV গ্রুপে যাবে। সার্ভার ফোনের অন্য সব অ্যাপ ফ্রিজ থাকবে।';
   function camSwitch() {
     var wantOn = !!paused;
     setCfg({ camOn: wantOn }).then(function (j) {
@@ -1351,10 +1371,18 @@ function openCamera() {
   function refreshCtl() {
     ctlbar.textContent = '';
     if (!kind) {
-      if (paused && owner && cfg) { ctlbar.appendChild(cbtn('▶ ক্যামেরা চালু করুন', true, camSwitch)); ctlbar.hidden = false; }
+      if (owner && cfg && cfg.batterySafe) {
+        var sOn = !!(st && st.safe);
+        ctlbar.appendChild(cbtn(sOn ? '🔋 ব্যাটারি সেফ মোড চালু ✓ (বন্ধ করুন)' : '▶ ব্যাটারি সেফ মোডে ক্যামেরা চালু', true, sOn ? safeSwitch : function () { remoteStart(false); }));
+        if (!sOn) ctlbar.appendChild(cbtn('✖ সেফ মোড বাতিল', false, safeSwitch));
+        ctlbar.appendChild(cbtn('⚙️ সেটিং', false, openSettings));
+        ctlbar.hidden = false;
+      }
+      else if (paused && owner && cfg) { ctlbar.appendChild(cbtn('▶ ক্যামেরা চালু করুন', true, camSwitch)); ctlbar.appendChild(cbtn('🔋 ব্যাটারি সেফ মোড', false, safeSwitch)); ctlbar.hidden = false; }
       else if (owner && cfg) {
         ctlbar.appendChild(cbtn('▶ পেছনের ক্যামেরা চালু', true, function () { remoteStart(false); }));
         ctlbar.appendChild(cbtn('▶ সামনের ক্যামেরা চালু', false, function () { remoteStart(true); }));
+        ctlbar.appendChild(cbtn('🔋 ব্যাটারি সেফ মোড', false, safeSwitch));
         ctlbar.hidden = false;
       } else ctlbar.hidden = true;
       return;
@@ -1363,6 +1391,7 @@ function openCamera() {
     ctlbar.appendChild(cbtn('🔍 ' + zoomK + '×', zoomK > 1, function () { zoomK = ZS[(ZS.indexOf(zoomK) + 1) % ZS.length]; place(); refreshCtl(); }));
     if (owner && cfg) {
       ctlbar.appendChild(cbtn('⏹ ক্যামেরা বন্ধ', false, camSwitch));
+      ctlbar.appendChild(cbtn('🔋 ব্যাটারি সেফ মোড', false, safeSwitch));
       ctlbar.appendChild(cbtn('🔄 ক্যামেরা', false, function () { var w = side === 'front' ? 'back' : 'front'; side = w; setCfg({ side: w }); lightCheck(3500); }));
       ctlbar.appendChild(cbtn('💡 লাইট', !!cfg.torch, function () { setCfg({ torch: !cfg.torch }); lightCheck(2500); }));
       ctlbar.appendChild(cbtn('🎞 ' + (rtc ? QL : QJ)[cfg.quality || 'mid'], false, function () { setCfg({ quality: QNEXT[cfg.quality] || 'high' }); }));
