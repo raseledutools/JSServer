@@ -21,6 +21,9 @@ import com.google.mediapipe.tasks.vision.imageembedder.ImageEmbedderResult;
 
 import android.graphics.RectF;
 
+import com.google.mediapipe.tasks.vision.facedetector.FaceDetector;
+import com.google.mediapipe.tasks.vision.facedetector.FaceDetectorResult;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -256,7 +259,42 @@ final class PersonDetector {
         }
     }
 
+    // ---- face check: the alarm photo waits (a few seconds) for a frame where the face can be seen ----
+    private FaceDetector faceDet;
+    private boolean faceFailed = false;
+
+    /** True when a face is clearly visible in the picture (on the phone, no internet). False also when the face model cannot start. */
+    synchronized boolean hasFace(Bitmap src, boolean dark) {
+        if (faceFailed || src == null) return false;
+        try {
+            if (faceDet == null) {
+                BaseOptions base = BaseOptions.builder().setModelAssetPath("models/face.tflite").build();
+                faceDet = FaceDetector.createFromOptions(app, FaceDetector.FaceDetectorOptions.builder()
+                        .setBaseOptions(base).setRunningMode(RunningMode.IMAGE).setMinDetectionConfidence(0.5f).build());
+            }
+            Bitmap b = src;
+            int big = Math.max(src.getWidth(), src.getHeight());
+            if (big > MAX_SIDE) {
+                float k = MAX_SIDE / (float) big;
+                b = Bitmap.createScaledBitmap(src, Math.max(1, Math.round(src.getWidth() * k)), Math.max(1, Math.round(src.getHeight() * k)), true);
+            }
+            if (dark) { Bitmap br = brighten(b); if (br != b) { if (b != src) b.recycle(); b = br; } }
+            FaceDetectorResult r = faceDet.detect(new BitmapImageBuilder(b).build());
+            boolean ok = r != null && !r.detections().isEmpty();
+            if (b != src) b.recycle();
+            return ok;
+        } catch (Throwable e) {
+            faceFailed = true;                                       // no face model: the caller falls back to the body photo
+            try { if (faceDet != null) faceDet.close(); } catch (Throwable ignored) { }
+            faceDet = null;
+            return false;
+        }
+    }
+    synchronized boolean faceUnavailable() { return faceFailed; }
+
     synchronized void close() {
+        try { if (faceDet != null) faceDet.close(); } catch (Throwable ignored) { }
+        faceDet = null;
         try { if (det != null) det.close(); } catch (Throwable ignored) { }
         det = null;
         try { if (emb != null) emb.close(); } catch (Throwable ignored) { }

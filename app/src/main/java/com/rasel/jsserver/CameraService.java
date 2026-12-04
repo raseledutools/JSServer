@@ -862,6 +862,21 @@ public class CameraService extends Service {
                     return;                                              // a cat, a shadow, a curtain ...: no alarm
                 }
             }
+            if (n > 0 && !personDet.faceUnavailable()) {                 // best shot: a picture with the face if one comes in ~2.5 s, else the big-body-part one
+                boolean face = personDet.hasFace(bmp, dark);
+                long wEnd = SystemClock.elapsedRealtime() + 2500;
+                while (!face && !stopped && SystemClock.elapsedRealtime() < wEnd) {
+                    sleepQuietly(250);
+                    Bitmap b2 = snapshot();
+                    if (b2 == null) continue;
+                    if (personDet.hasFace(b2, dark)) {
+                        int n2 = personDet.count(b2, dark, pm);          // boxes + who-is-it for THIS picture
+                        if (n2 > 0) { bmp = b2; n = n2; face = true; }
+                        break;
+                    }
+                }
+                if (!face && n > 0) { int n3 = personDet.count(bmp, dark, pm); if (n3 > 0) n = n3; }   // keep the body picture's boxes / embeddings
+            }
             if (n > 0) people = n;                                       // -1 (no model / no picture): plain motion alarm as before
             if (n > 0) {
                 embs = personDet.lastEmbeddings();

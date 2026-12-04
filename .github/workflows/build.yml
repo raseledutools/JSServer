@@ -36,6 +36,10 @@ jobs:
           curl -fL --retry 4 --retry-delay 3 -o app/src/main/assets/models/embedder.tflite \
             https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/1/mobilenet_v3_small.tflite
           test "$(stat -c %s app/src/main/assets/models/embedder.tflite)" -gt 500000
+          # face detector: the alarm photo waits a moment for a picture where the face can be seen
+          curl -fL --retry 4 --retry-delay 3 -o app/src/main/assets/models/face.tflite \
+            https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite
+          test "$(stat -c %s app/src/main/assets/models/face.tflite)" -gt 100000
 
       - name: Install NDK + CMake
         run: |
