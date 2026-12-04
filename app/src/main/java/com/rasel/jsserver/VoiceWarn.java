@@ -29,10 +29,13 @@ final class VoiceWarn {
     private static int idx = 0, savedVol = -1;
     private static AudioManager am;
     private static Context app;
+    private static String mine = "";
 
     private VoiceWarn() { }
 
-    static synchronized void speak(Context c) {
+    /** custom = the sentence the owner wrote in the controller's CCTV settings (empty = the built-in warnings). */
+    static synchronized void speak(Context c, String custom) {
+        mine = custom == null ? "" : custom.trim();
         long now = SystemClock.elapsedRealtime();
         if (now - lastAt < GAP_MS) return;
         lastAt = now;
@@ -78,6 +81,7 @@ final class VoiceWarn {
         try {
             boostVolume();
             String t = bn ? BN[idx++ % BN.length] : EN;
+            if (mine.length() > 0 && (bn || !mine.matches(".*[\\u0980-\\u09FF].*"))) t = mine;   // own words (Bangla text needs a Bangla voice)
             tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "vw1");
             tts.speak(t, TextToSpeech.QUEUE_ADD, null, "vw2");      // said twice, so it is heard even when the first words are missed
         } catch (Throwable e) {

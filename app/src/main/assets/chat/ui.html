@@ -1393,6 +1393,8 @@ function openCamera() {
       var inp = h('input', { type: type || 'text', value: cfg[key] || '', placeholder: ph, autocomplete: 'off', autocapitalize: 'off', spellcheck: false });
       return { inp: inp, row: h('label', { class: 'prow col' }, h('span', { class: 'pl' }, h('b', { text: label })), inp) };
     }
+    var vt = field('সতর্কবাণীর কথা (নিজের মতো লিখুন)', 'voiceText', 'খালি রাখলে ডিফল্ট: সতর্কতা! আপনি অনুমতি ছাড়া প্রবেশ করেছেন, সবকিছু রেকর্ড হচ্ছে, বেরিয়ে যান');
+    vt.inp.maxLength = 300;
     add(panel, [
       h('div', { class: 'phead' }, h('b', { text: '⚙️ CCTV সেটিং' }), h('button', { type: 'button', class: 'pclose', 'aria-label': 'Close', text: '✕', onclick: closePanel })),
       sec('ক্যামেরা'),
@@ -1432,6 +1434,10 @@ function openCamera() {
       sec('🧠 স্মার্ট ডিটেকশন (প্রতিটার আলাদা সুইচ)'),
       sw('অচেনা মানুষ আলাদা অ্যালার্ম', 'stranger', 'যাদের নাম দেওয়া বা allowed করা নেই তারা এলে সাইরেনসহ "⚠️ অচেনা মানুষ" অ্যালার্ম। Allowed ব্যক্তি এলে নামসহ ছবি যায়, সাইরেন বাজে না। CCTV গ্রুপের ছবিতে চেপে ধরে নাম/allowed দিন'),
       sw('🔊 ভয়েস সতর্কবাণী (সার্ভার ফোন নিজে বলবে)', 'voice', 'চালু থাকলে Allowed নয় এমন কাউকে (বা কোনো মানুষ) ক্যামেরার সামনে পেলে CCTV ফোন নিজেই জোরে বাংলায় বলবে "সতর্কতা! আপনি অনুমতি ছাড়া প্রবেশ করেছেন, সবকিছু রেকর্ড হচ্ছে, বেরিয়ে যান"। রেকর্ডিং ও অ্যালার্ম আগের মতোই চলবে। ফোনে বাংলা TTS ভয়েস (Google TTS) থাকতে হবে, না থাকলে ইংরেজিতে বলবে'),
+      cfg.voice ? vt.row : null,
+      cfg.voice ? h('div', { class: 'seg' },
+        h('button', { type: 'button', class: 'on', text: 'কথা সেভ', onclick: function () { setCfg({ voiceText: vt.inp.value }).then(function (j) { if (j) toast('সতর্কবাণী সেভ হয়েছে'); }); } }),
+        h('button', { type: 'button', text: 'ডিফল্টে ফেরান', onclick: function () { setCfg({ voiceText: '' }).then(buildPanel); } })) : null,
       sw('লাইন ক্রস (ঢোকা/পার হওয়া)', 'lineCross', 'শুধু "শুধু মানুষ" মোডে। চালু থাকলে ছবির মাঝের লাইন নির্বাচিত দিকে পার হলেই অ্যালার্ম, অন্য কিছুতে নয়'),
       cfg.lineCross ? seg('লাইন পার হওয়ার দিক', 'ছবির মাঝের লাইন', [['lr', 'বাম → ডান'], ['rl', 'ডান → বাম']], cfg.lineDir || 'lr',
         function (v) { setCfg({ lineDir: v }).then(buildPanel); }) : null,
