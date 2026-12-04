@@ -147,7 +147,7 @@ final class CamWake {
         }
     }
 
-    private static void open(Context c, int port, boolean front, boolean rtc) {
+    static void open(Context c, int port, boolean front, boolean rtc) {
         Intent i = new Intent(c, CamStartActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 .putExtra("port", port).putExtra("front", front).putExtra("rtc", rtc);

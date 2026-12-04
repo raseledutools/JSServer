@@ -182,14 +182,34 @@ public class RemoteService extends Service {
         baseline = ts;
         String pin = ServerPass.get(this);               // same number as the Server page password (default 1111)
         if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) return; // wrong PIN: ignore
-        final boolean off = "stop".equals(cur.optString("cmd", ""));
+        final String cmd = cur.optString("cmd", "");     // "" start (old pages) | stop | off | server | both
         new Thread(new Runnable() {
             @Override
             public void run() {
-                if (off) stopServer();          // the controller switched the server off (same PIN as for starting)
+                if ("stop".equals(cmd)) stopServer();                       // server off (camera releases itself, comes back with the server)
+                else if ("off".equals(cmd)) { stopCctv(); stopServer(); }   // server off AND CCTV off
+                else if ("server".equals(cmd)) { startServer(false); stopCctv(); }   // server on, CCTV off
+                else if ("both".equals(cmd)) { startServer(false); startCctv(); }    // server on + CCTV on
                 else startServer(false);        // the page only asks when it could not reach the server: always restart
             }
-        }, off ? "remote-stop" : "remote-start").start();
+        }, "remote-" + (cmd.isEmpty() ? "start" : cmd)).start();
+    }
+
+    private void stopCctv() {
+        try {
+            startService(new Intent(this, CameraService.class).setAction(CameraService.ACTION_STOP));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void startCctv() {
+        try {
+            if (CameraService.running) return;
+            String nm = prefs.getString("remote_name", "chat");
+            int pt = Slots.portOf(this, nm, 0);
+            if (pt > 0 && portOpen(pt)) CamWake.open(this, pt, false, true);     // full-screen notification + activity, same as the controller's camera button
+        } catch (Throwable ignored) {
+        }
     }
 
     /** Switches the chat server off on purpose (the CC camera releases itself and comes back with the server). The watchdog leaves it off; the controller can start it again. */
