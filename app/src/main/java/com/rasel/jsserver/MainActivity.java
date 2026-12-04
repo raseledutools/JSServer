@@ -19,7 +19,7 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
-import android.widget.CheckBox;
+import android.widget.Switch;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -54,9 +54,13 @@ public class MainActivity extends Activity {
     private TextView status;
     private TextView statusTitle;
     private EditText portEdit;
-    private CheckBox tunnelCb;
-    private CheckBox autoCb;
-    private CheckBox shareBox;
+    private Switch tunnelCb;
+    private Switch autoCb;
+    private Switch shareBox;
+    private ScrollView sv;
+    private LinearLayout body;
+    private String page = "home";
+    private final java.util.HashMap<String, LinearLayout> pages = new java.util.HashMap<>();
     private TextView scrNote;
     private boolean syncScr = false;
     private Button updBtn;
@@ -97,13 +101,17 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
 
-        ScrollView sv = new ScrollView(this);
+        sv = new ScrollView(this);
         sv.setBackgroundColor(BG);
-        LinearLayout root = vbox();
-        root.setPadding(dp(16), dp(24), dp(16), dp(32));
-        sv.addView(root);
+        sv.setFillViewport(true);
+        body = vbox();
+        body.setPadding(dp(16), dp(24), dp(16), dp(32));
+        sv.addView(body);
 
-        // ---- header
+        // ================= HOME =================
+        LinearLayout home = vbox();
+        pages.put("home", home);
+
         LinearLayout head = hbox();
         head.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout ht = vbox();
@@ -114,9 +122,9 @@ public class MainActivity extends Activity {
         ver.setPadding(dp(12), dp(5), dp(12), dp(5));
         ver.setBackground(round(CARD, 20));
         head.addView(ver);
-        root.addView(head, lp());
+        home.addView(head, lp());
 
-        // ---- status card (tap = copy link)
+        // status card (tap = copy link)
         LinearLayout sc = vbox();
         sc.setPadding(dp(16), dp(14), dp(16), dp(14));
         sc.setBackground(round(CARD, 16));
@@ -128,17 +136,46 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams stp = lp();
         stp.topMargin = dp(6);
         sc.addView(status, stp);
-        root.addView(sc, top(16));
+        home.addView(sc, top(16));
 
         updBtn = btn("", ACCENT, BG, v -> startUpdate());
         updBtn.setVisibility(View.GONE);
-        root.addView(updBtn, top(10));
+        home.addView(updBtn, top(10));
 
-        // ---- settings card
-        root.addView(section("সেটিংস"), top(22));
-        LinearLayout set = vbox();
-        set.setPadding(dp(16), dp(12), dp(16), dp(12));
-        set.setBackground(round(CARD, 16));
+        // quick control: server / CCTV mode
+        home.addView(section("দ্রুত নিয়ন্ত্রণ"), top(22));
+        modeSrv = btn("🖥 শুধু সার্ভার চালু (CCTV বন্ধ)", CARD, FG, v -> setCctvMode(1));
+        modeOff = btn("⏻ সার্ভার বন্ধ (CCTV-ও বন্ধ)", CARD, FG, v -> setCctvMode(0));
+        modeBoth = btn("🖥📹 সার্ভার + CCTV দুটোই চালু", CARD, FG, v -> setCctvMode(2));
+        modeNote = text("", 12, MUTED, false);
+        home.addView(modeSrv, lp());
+        home.addView(modeOff, top(8));
+        home.addView(modeBoth, top(8));
+        home.addView(modeNote, top(6));
+
+        // navigation to the separate pages
+        home.addView(section("সেটিংস"), top(22));
+        LinearLayout nav1 = card();
+        nav1.addView(navRow("🌐", "সার্ভার ও নেটওয়ার্ক", "Port, বাইরের লিংক, রিমোট চালু, পাসওয়ার্ড", () -> showPage("server")));
+        nav1.addView(divider());
+        nav1.addView(navRow("🖥", "রিমোট স্ক্রিন", "স্ক্রিন শেয়ার, টাচ ইনপুট, ডিসপ্লে অফ", () -> showPage("screen")));
+        nav1.addView(divider());
+        nav1.addView(navRow("🔄", "আপডেট ও ব্যাকআপ", "অটো আপডেট, Google Drive, Backup", () -> showPage("update")));
+        home.addView(nav1, lp());
+
+        home.addView(section("আরও"), top(22));
+        LinearLayout nav2 = card();
+        nav2.addView(navRow("📂", "আপনার সার্ভারগুলো", "চালু/বন্ধ, ফাইল যোগ, Telephone সার্ভার", () -> showPage("servers")));
+        nav2.addView(divider());
+        nav2.addView(navRow("🧰", "টুলস", "ব্রাউজার, লগ, লিংক শেয়ার, ব্যাটারি", () -> showPage("tools")));
+        home.addView(nav2, lp());
+
+        home.addView(btn("← Telephone চ্যাটে ফিরুন", CARD, FG, v -> startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP))), top(18));
+
+        // ================= PAGE: server & network =================
+        LinearLayout pServer = newPage("server", "সার্ভার ও নেটওয়ার্ক");
+        pServer.addView(section("কানেকশন"), top(8));
+        LinearLayout c1 = card();
 
         LinearLayout portRow = hbox();
         portRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -148,20 +185,30 @@ public class MainActivity extends Activity {
         portEdit.setText(prefs.getString("port", "3000"));
         portEdit.setGravity(Gravity.CENTER);
         portRow.addView(portEdit, new LinearLayout.LayoutParams(dp(96), -2));
-        set.addView(portRow, lp());
+        c1.addView(portRow, lp());
+        c1.addView(divider());
 
-        tunnelCb = check("বাইরের লিংক চালু রাখুন (মোবাইল ডাটাতেও কাজ করবে)");
+        tunnelCb = toggleRow(c1, "বাইরের লিংক", "মোবাইল ডাটাতেও কাজ করবে");
         tunnelCb.setChecked(prefs.getBoolean("tunnel", true));
-        set.addView(tunnelCb, top(6));
+        c1.addView(divider());
 
-        final CheckBox remoteCb = check("ওয়েব পেজ থেকে দূর থেকে চালু (Firebase)");
+        final Switch remoteCb = toggleRow(c1, "দূর থেকে চালু (Firebase)", "ওয়েব পেজ থেকে সার্ভার চালু করা যাবে");
         remoteCb.setChecked(prefs.getBoolean("remote", false));
-        set.addView(remoteCb, top(2));
+        pServer.addView(c1, lp());
 
+        pServer.addView(section("পাসওয়ার্ড"), top(20));
+        LinearLayout c2 = card();
         final EditText pinEdit = field("Server পাসওয়ার্ড = Controller PIN (ডিফল্ট 1111)");
         pinEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         pinEdit.setText(ServerPass.get(this));
-        set.addView(pinEdit, top(6));
+        c2.addView(pinEdit, lp());
+        c2.addView(btn("পাসওয়ার্ড সেভ করুন", BG, ACCENT, v -> {
+            String np = pinEdit.getText().toString().trim();
+            if (np.length() < 4) { toast("কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড দিন"); return; }
+            ServerPass.set(this, np);
+            toast("সেভ হয়েছে। Controller এও এই নম্বর দিতে হবে");
+        }), top(10));
+        pServer.addView(c2, lp());
 
         remoteCb.setOnCheckedChangeListener((cb, on) -> {
             String pin = pinEdit.getText().toString().trim();
@@ -186,29 +233,29 @@ public class MainActivity extends Activity {
             else startService(ri);
         }
 
-        set.addView(btn("পাসওয়ার্ড সেভ করুন", CARD, ACCENT, v -> {
-            String np = pinEdit.getText().toString().trim();
-            if (np.length() < 4) { toast("কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড দিন"); return; }
-            ServerPass.set(this, np);
-            toast("সেভ হয়েছে। Controller এও এই নম্বর দিতে হবে");
-        }), top(6));
-
-        // ---- remote screen: controller sees this screen live / touches it (both off until switched on here)
-        final CheckBox shareCb = check("স্ক্রিন শেয়ার (Controller লাইভ দেখবে)");
+        // ================= PAGE: remote screen =================
+        LinearLayout pScreen = newPage("screen", "রিমোট স্ক্রিন");
+        pScreen.addView(section("Controller যা করতে পারবে"), top(8));
+        LinearLayout c3 = card();
+        final Switch shareCb = toggleRow(c3, "স্ক্রিন শেয়ার", "Controller এই ফোনের স্ক্রিন লাইভ দেখবে");
         shareBox = shareCb;
         syncScr = true;
         shareCb.setChecked(prefs.getBoolean("scr_share", false) && ScreenShareService.running());
         syncScr = false;
         scrNote = text("", 12, DANGER, false);
         scrNote.setVisibility(View.GONE);
-        final CheckBox inputCb = check("Controller কে ইনপুট দিতে দিন (টাচ, টাইপ, Back/Home)");
+        c3.addView(scrNote, top(2));
+        c3.addView(divider());
+        final Switch inputCb = toggleRow(c3, "ইনপুট দিতে দিন", "Controller টাচ, টাইপ, Back/Home করতে পারবে");
         inputCb.setChecked(prefs.getBoolean("scr_input", false) && ControlAccessibilityService.enabled());
-        final CheckBox dimCb = check("ডিসপ্লে অফ রাখুন (স্ক্রিন কালো দেখাবে, তবু সব কাজ চলবে)");
+        c3.addView(divider());
+        final Switch dimCb = toggleRow(c3, "ডিসপ্লে অফ রাখুন", "স্ক্রিন কালো দেখাবে, তবু সব কাজ চলবে");
         dimCb.setChecked(prefs.getBoolean("scr_dim", false));
-        set.addView(shareCb, top(10));
-        set.addView(scrNote, top(2));
-        set.addView(inputCb, top(2));
-        set.addView(dimCb, top(2));
+        pScreen.addView(c3, lp());
+
+        pScreen.addView(text("টাচ ইনপুট ও ডিসপ্লে অফ চালাতে Accessibility তে \"JS Server Remote Control\" চালু থাকতে হবে।", 12, MUTED, false), top(10));
+        pScreen.addView(btn("Accessibility সেটিংস খুলুন", CARD, ACCENT, v -> startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))), top(10));
+
         dimCb.setOnCheckedChangeListener((cb, on) -> {
             if (on && !ControlAccessibilityService.enabled()) {
                 prefs.edit().putBoolean("scr_dim", false).apply();
@@ -236,7 +283,7 @@ public class MainActivity extends Activity {
             if (on && !ControlAccessibilityService.enabled()) {
                 prefs.edit().putBoolean("scr_input", false).apply();
                 inputCb.setChecked(false);
-                toast("Accessibility তে \"JS Server Remote Control\" চালু করে ফিরে এসে আবার টিক দিন");
+                toast("Accessibility তে \"JS Server Remote Control\" চালু করে ফিরে এসে আবার অন করুন");
                 startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
                 return;
             }
@@ -250,41 +297,39 @@ public class MainActivity extends Activity {
             }
         });
 
-        autoCb = check("Wi-Fi তে অটো আপডেট");
+        // ================= PAGE: update & backup =================
+        LinearLayout pUpdate = newPage("update", "আপডেট ও ব্যাকআপ");
+        pUpdate.addView(section("আপডেট"), top(8));
+        LinearLayout c4 = card();
+        autoCb = toggleRow(c4, "Wi-Fi তে অটো আপডেট", "নতুন ভার্সন এলে নিজে থেকে নামাবে");
         autoCb.setChecked(prefs.getBoolean("autoUpdate", true));
         autoCb.setOnCheckedChangeListener((btn, on) -> prefs.edit().putBoolean("autoUpdate", on).apply());
-        set.addView(autoCb, top(2));
-        root.addView(set, lp());
+        c4.addView(btn("আপডেট খুঁজুন", BG, FG, v -> checkUpdate(true)), top(10));
+        pUpdate.addView(c4, lp());
 
-        // ---- server / CCTV mode: only server (CCTV off) / everything off / server + CCTV both on
-        root.addView(section("সার্ভার ও CCTV"), top(22));
-        modeSrv = btn("🖥 শুধু সার্ভার চালু (CCTV বন্ধ)", CARD, FG, v -> setCctvMode(1));
-        modeOff = btn("⏻ সার্ভার বন্ধ (CCTV-ও বন্ধ)", CARD, FG, v -> setCctvMode(0));
-        modeBoth = btn("🖥📹 সার্ভার + CCTV দুটোই চালু", CARD, FG, v -> setCctvMode(2));
-        modeNote = text("", 12, MUTED, false);
-        root.addView(modeSrv, lp());
-        root.addView(modeOff, top(8));
-        root.addView(modeBoth, top(8));
-        root.addView(modeNote, top(6));
+        pUpdate.addView(section("ব্যাকআপ"), top(20));
+        LinearLayout c5 = card();
+        c5.addView(btn("Google Drive যুক্ত", BG, FG, v -> driveConnect()), lp());
+        c5.addView(btn("☁ Backup (JSON + সব ফাইল Drive এ)", BG, ACCENT, v -> backupNow()), top(8));
+        pUpdate.addView(c5, lp());
 
-        // ---- actions
-        root.addView(section("অ্যাকশন"), top(22));
-        root.addView(btn("Telephone সার্ভার চালু (পেজে লিংক যাবে)", ACCENT, BG, v -> startTelephone()), lp());
-        root.addView(btn("＋ .js / .zip যোগ করুন", CARD, ACCENT, v -> pick()), top(8));
-        root.addView(btn("← Telephone চ্যাটে ফিরুন", CARD, FG, v -> startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP))), top(8));
-
-        root.addView(section("টুলস"), top(22));
-        root.addView(pair(btn("ব্রাউজারে খুলুন", CARD, FG, v -> openBrowser()), btn("লগ", CARD, FG, v -> showLog())), lp());
-        root.addView(pair(btn("লিংক শেয়ার", CARD, FG, v -> shareLink()), btn("ব্যাটারি", CARD, FG, v -> batterySettings())), top(8));
-        root.addView(pair(btn("Google Drive যুক্ত", CARD, FG, v -> driveConnect()), btn("আপডেট খুঁজুন", CARD, FG, v -> checkUpdate(true))), top(8));
-        root.addView(btn("☁ Backup (JSON + সব ফাইল Drive এ)", CARD, ACCENT, v -> backupNow()), top(8));
-        root.addView(btn("■ সব সার্ভার বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), top(8));
-
-        root.addView(section("আপনার সার্ভারগুলো"), top(22));
+        // ================= PAGE: servers =================
+        LinearLayout pServers = newPage("servers", "আপনার সার্ভারগুলো");
+        pServers.addView(btn("Telephone সার্ভার চালু (পেজে লিংক যাবে)", ACCENT, BG, v -> startTelephone()), top(8));
+        pServers.addView(btn("＋ .js / .zip যোগ করুন", CARD, ACCENT, v -> pick()), top(8));
+        pServers.addView(section("চলমান ও সংরক্ষিত"), top(20));
         listBox = vbox();
-        root.addView(listBox, lp());
+        pServers.addView(listBox, lp());
+        pServers.addView(btn("■ সব সার্ভার বন্ধ করুন", DANGER, Color.WHITE, v -> stopServer()), top(16));
+
+        // ================= PAGE: tools =================
+        LinearLayout pTools = newPage("tools", "টুলস");
+        pTools.addView(section("দ্রুত টুলস"), top(8));
+        pTools.addView(pair(btn("ব্রাউজারে খুলুন", CARD, FG, v -> openBrowser()), btn("লগ", CARD, FG, v -> showLog())), lp());
+        pTools.addView(pair(btn("লিংক শেয়ার", CARD, FG, v -> shareLink()), btn("ব্যাটারি", CARD, FG, v -> batterySettings())), top(8));
 
         setContentView(sv);
+        showPage(page);
 
         UpdateReceiver.schedule(this); // keep the background update check alive
         handleIntent(getIntent());
@@ -906,13 +951,95 @@ public class MainActivity extends Activity {
         return e;
     }
 
-    private CheckBox check(String label) {
-        CheckBox c = new CheckBox(this);
-        c.setText(label);
-        c.setTextColor(FG);
-        c.setTextSize(14);
-        c.setButtonTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+    /** one on/off row: title + small description on the left, switch on the right */
+    private Switch toggleRow(LinearLayout parent, String title, String desc) {
+        LinearLayout row = hbox();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+        LinearLayout t = vbox();
+        t.addView(text(title, 14, FG, true));
+        if (desc != null && !desc.isEmpty()) {
+            TextView d = text(desc, 12, MUTED, false);
+            d.setPadding(0, dp(2), 0, 0);
+            t.addView(d);
+        }
+        row.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
+        final Switch sw = new Switch(this);
+        int[][] st = {{android.R.attr.state_checked}, {}};
+        sw.setThumbTintList(new android.content.res.ColorStateList(st, new int[]{ACCENT, MUTED}));
+        sw.setTrackTintList(new android.content.res.ColorStateList(st, new int[]{0x66F4B942, 0x55000000}));
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-2, -2);
+        sp.leftMargin = dp(12);
+        row.addView(sw, sp);
+        row.setOnClickListener(v -> sw.toggle());
+        parent.addView(row, lp());
+        return sw;
+    }
+
+    /** rounded card that groups related rows */
+    private LinearLayout card() {
+        LinearLayout c = vbox();
+        c.setPadding(dp(16), dp(6), dp(16), dp(14));
+        c.setBackground(round(CARD, 16));
         return c;
+    }
+
+    private View divider() {
+        View v = new View(this);
+        v.setBackgroundColor(0x22FFFFFF);
+        v.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(1)));
+        return v;
+    }
+
+    /** menu row on the home page that opens a sub page */
+    private View navRow(String icon, String title, String sub, final Runnable go) {
+        LinearLayout row = hbox();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(12), 0, dp(12));
+        TextView ic = text(icon, 20, FG, false);
+        ic.setGravity(Gravity.CENTER);
+        row.addView(ic, new LinearLayout.LayoutParams(dp(36), -2));
+        LinearLayout t = vbox();
+        t.addView(text(title, 15, FG, true));
+        TextView d = text(sub, 12, MUTED, false);
+        d.setPadding(0, dp(2), 0, 0);
+        t.addView(d);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1f);
+        tp.leftMargin = dp(6);
+        row.addView(t, tp);
+        row.addView(text("›", 24, MUTED, true));
+        row.setOnClickListener(v -> go.run());
+        return row;
+    }
+
+    /** a sub page with a back arrow and a title; shown with showPage(id) */
+    private LinearLayout newPage(String id, String title) {
+        LinearLayout p = vbox();
+        LinearLayout bar = hbox();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = text("←", 24, ACCENT, true);
+        back.setPadding(dp(4), dp(4), dp(16), dp(4));
+        back.setOnClickListener(v -> showPage("home"));
+        bar.addView(back);
+        bar.addView(text(title, 20, FG, true));
+        p.addView(bar, lp());
+        pages.put(id, p);
+        return p;
+    }
+
+    private void showPage(String id) {
+        LinearLayout p = pages.get(id);
+        if (p == null) { id = "home"; p = pages.get("home"); }
+        body.removeAllViews();
+        body.addView(p, lp());
+        page = id;
+        sv.scrollTo(0, 0);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!"home".equals(page)) { showPage("home"); return; }
+        super.onBackPressed();
     }
 
     /** two buttons side by side with a gap */
