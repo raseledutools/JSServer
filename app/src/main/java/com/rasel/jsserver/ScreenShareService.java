@@ -195,7 +195,7 @@ public class ScreenShareService extends Service {
         try { if (vd != null) vd.release(); } catch (Throwable ignored) { }
         try { if (reader != null) reader.close(); } catch (Throwable ignored) { }
         try { if (projection != null) projection.stop(); } catch (Throwable ignored) { }
-        vd = null; reader = null; projection = null;
+        vd = null; reader = null; projection = null; surfaceOn = true;
     }
 
     private long lastCopy = 0, capAt = 0;
@@ -207,7 +207,7 @@ public class ScreenShareService extends Service {
             img = rd.acquireLatestImage();
             if (img == null) return;
             long now = System.currentTimeMillis();
-            if (stop || !prefs.getBoolean("scr_share", false) || now - lastCopy < 90) return;
+            if (stop || !prefs.getBoolean("scr_share", false) || now - lastCopy < (want ? 90 : 3000)) return;   // nobody watching: almost no work
             Image.Plane pl = img.getPlanes()[0];
             ByteBuffer buf = pl.getBuffer();
             int bw = pl.getRowStride() / pl.getPixelStride();
@@ -240,17 +240,35 @@ public class ScreenShareService extends Service {
     }
 
     /** Every half second: if the controller is watching but the screen did not change (so no new picture), send the last one again. */
+    private boolean surfaceOn = true;
+    private long lastWantAt = 0;
+
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
             if (stop || h == null) return;
             long now = System.currentTimeMillis();
-            if (want && !sending && vd != null && now - lastSent >= 900) {
+            if (want) lastWantAt = now;
+            try {
+                // nobody watching for 5 s: stop the screen from being drawn into our buffer (saves GPU / CPU / battery); back on as soon as someone watches
+                if (vd != null && reader != null) {
+                    if (!want && surfaceOn && now - lastWantAt > 5000) {
+                        vd.setSurface(null);
+                        surfaceOn = false;
+                    } else if (want && !surfaceOn) {
+                        vd.setSurface(reader.getSurface());
+                        surfaceOn = true;
+                        vd.resize(cw, ch, getResources().getDisplayMetrics().densityDpi + ((nudge++ & 1) == 0 ? 1 : 0));   // forces a fresh picture
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (want && !sending && vd != null && surfaceOn && now - lastSent >= 900) {
                 if (bmp == null && now - capAt > 2000) {          // Android sent no picture at all (still screen): poke the display so it draws again
                     try { vd.resize(cw, ch, getResources().getDisplayMetrics().densityDpi + ((nudge++ & 1) == 0 ? 1 : 0)); } catch (Throwable ignored) { }
                 } else sendBmp(now);
             }
-            h.postDelayed(this, 500);
+            h.postDelayed(this, want ? 500 : 1500);
         }
     };
 
