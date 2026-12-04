@@ -266,6 +266,7 @@ module.exports = function createTelephone(opt) {
   const FLASHW = /flash|torch|light|ফ্ল্যাশ|ফ্লাশ|ফ্লেশ|টর্চ|লাইট/;
   const TOG = [                                            // [config key, words, name]; order matters (first match wins)
     ['motionTorch', /(motion|মোশন).*(flash|torch|light|লাইট|ফ্ল্যাশ|ফ্লাশ|টর্চ)|(flash|torch|light|লাইট|ফ্ল্যাশ|ফ্লাশ|টর্চ).*(motion|মোশন)/, 'মোশনে অটো লাইট'],
+    ['voice', /voice|ভয়েস|ঘোষণা|সতর্কবাণী|warn(ing)? ?speak/, 'সার্ভার ফোনের বাংলা ভয়েস সতর্কবাণী'],
     ['stranger', /stranger|অচেনা/, 'অচেনা মানুষ এলার্ট'],
     ['lineCross', /line ?cross|লাইন/, 'লাইন পার হওয়ার এলার্ট'],
     ['loiter', /loiter|ঘোরাঘুরি|ঘুরঘুর/, 'ঘোরাঘুরির এলার্ট'],
@@ -959,12 +960,12 @@ module.exports = function createTelephone(opt) {
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'voice', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
     motion: true, motionTorch: true, motionSens: 'mid', motionHold: 3, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion',
     dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left',
-    stranger: false, lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
+    stranger: false, voice: false, lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
     photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false };
   const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
@@ -1005,7 +1006,7 @@ module.exports = function createTelephone(opt) {
   function cfgSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
-    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'].forEach(flag);
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'voice', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'].forEach(flag);
     if (d.lineDir === 'lr' || d.lineDir === 'rl') camCfg.lineDir = d.lineDir;
     if (typeof d.loiterSecs === 'number' && d.loiterSecs >= 5 && d.loiterSecs <= 300) camCfg.loiterSecs = Math.round(d.loiterSecs);
     if (['left', 'center', 'right'].indexOf(d.zonePart) >= 0) camCfg.zonePart = d.zonePart;

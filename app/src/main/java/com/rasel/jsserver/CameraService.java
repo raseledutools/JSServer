@@ -102,6 +102,7 @@ public class CameraService extends Service {
     private volatile long lastMotionAt = 0;
     private volatile int motionHold = 3;                  // seconds the light stays on after it was switched on by a detection
     private volatile long torchOnAt = 0, torchOffAt = 0;  // when the detection light went on / off (no blinking: a pause before it may light again)
+    private volatile boolean voiceWarn = false;               // the camera phone itself speaks a loud Bangla warning for a person who is not allowed
     private volatile org.json.JSONArray peopleCache = null;   // last named / allowed list that was read from the chat server
     private volatile long lastKnownPost = 0;              // last quiet photo of an allowed person
     private volatile boolean torchWantedNow = false;
@@ -458,6 +459,7 @@ public class CameraService extends Service {
         devWarn = j.optBoolean("devWarn", false);
         gapMs = Math.max(10, Math.min(600, j.optInt("motionGap", 60))) * 1000L;
         stranger = j.optBoolean("stranger", false);
+        voiceWarn = j.optBoolean("voice", false);
         lineCross = j.optBoolean("lineCross", false);
         lineLR = !"rl".equals(j.optString("lineDir", "lr"));
         loiter = j.optBoolean("loiter", false);
@@ -947,6 +949,7 @@ public class CameraService extends Service {
                 }
             }
         }
+        if (voiceWarn && people > 0 && !known) VoiceWarn.speak(getApplicationContext());   // loud Bangla warning from this phone (recording goes on as usual)
         final long now = SystemClock.elapsedRealtime();
         lastMotionAt = now;                                              // keeps the light on while the person is there
         if (crossed) { kind = "cross"; txt = "🚶 কেউ লাইন পার হয়েছে (" + (lineLR ? "বাম→ডান" : "ডান→বাম") + ")"; }
@@ -1648,6 +1651,7 @@ public class CameraService extends Service {
 
     @Override
     public void onDestroy() {
+        VoiceWarn.stop();
         stopped = true;
         running = false;
         synchronized (lock) {

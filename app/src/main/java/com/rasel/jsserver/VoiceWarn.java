@@ -1,0 +1,111 @@
+package com.rasel.jsserver;
+
+import android.content.Context;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.os.SystemClock;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+
+import java.util.Locale;
+
+/**
+ * Spoken warning on the CCTV (server) phone itself: when a person who is not allowed walks in front of the camera, the phone says
+ * a loud warning in Bangla (the alarm volume is raised to the maximum while it speaks and put back after). Owner switch: "voice".
+ * Needs a Bangla voice in the phone's text-to-speech (Google TTS: bn-BD / bn-IN); without one it speaks English so it is never silent.
+ * Recording and the normal alert are not touched: this only adds the voice.
+ */
+final class VoiceWarn {
+    private static final long GAP_MS = 20000;                  // not again and again while he stands there
+    private static final String[] BN = {
+            "সতর্কতা! সতর্কতা! আপনি অনুমতি ছাড়া এই ঘরে প্রবেশ করেছেন। এখানকার সবকিছু ক্যামেরায় রেকর্ড হচ্ছে। এখনই বেরিয়ে যান।",
+            "সাবধান! এখানে অচেনা মানুষ ঢুকেছে। আপনার ছবি ও ভিডিও রেকর্ড করা হচ্ছে। মালিককে জানানো হয়েছে। দয়া করে এখনই চলে যান।",
+    };
+    private static final String EN = "Warning! Warning! You have entered without permission. Everything here is being recorded. Leave immediately.";
+
+    private static TextToSpeech tts;
+    private static boolean ready = false, bn = false, pending = false;
+    private static long lastAt = 0;
+    private static int idx = 0, savedVol = -1;
+    private static AudioManager am;
+    private static Context app;
+
+    private VoiceWarn() { }
+
+    static synchronized void speak(Context c) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastAt < GAP_MS) return;
+        lastAt = now;
+        app = c.getApplicationContext();
+        if (tts == null) {
+            pending = true;
+            try {
+                tts = new TextToSpeech(app, st -> {
+                    synchronized (VoiceWarn.class) {
+                        if (st != TextToSpeech.SUCCESS || tts == null) { tts = null; return; }
+                        bn = setLang(new Locale("bn", "BD")) || setLang(new Locale("bn", "IN"));
+                        if (!bn) setLang(Locale.US);
+                        try {
+                            tts.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+                            tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                                @Override public void onStart(String id) { }
+                                @Override public void onDone(String id) { restoreVolume(); }
+                                @Override public void onError(String id) { restoreVolume(); }
+                            });
+                        } catch (Throwable ignored) { }
+                        ready = true;
+                        if (pending) { pending = false; say(); }
+                    }
+                });
+            } catch (Throwable e) {
+                tts = null;
+            }
+            return;
+        }
+        if (ready) say();
+    }
+
+    private static boolean setLang(Locale l) {
+        try {
+            int r = tts.isLanguageAvailable(l);
+            if (r >= TextToSpeech.LANG_AVAILABLE) return tts.setLanguage(l) >= TextToSpeech.LANG_AVAILABLE;
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    private static void say() {
+        try {
+            boostVolume();
+            String t = bn ? BN[idx++ % BN.length] : EN;
+            tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "vw1");
+            tts.speak(t, TextToSpeech.QUEUE_ADD, null, "vw2");      // said twice, so it is heard even when the first words are missed
+        } catch (Throwable e) {
+            restoreVolume();
+        }
+    }
+
+    private static void boostVolume() {
+        try {
+            if (am == null) am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null && savedVol < 0) {
+                savedVol = am.getStreamVolume(AudioManager.STREAM_ALARM);
+                am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static synchronized void restoreVolume() {
+        try {
+            if (tts != null && tts.isSpeaking()) return;           // the second sentence is still coming
+            if (am != null && savedVol >= 0) { am.setStreamVolume(AudioManager.STREAM_ALARM, savedVol, 0); }
+        } catch (Throwable ignored) { }
+        savedVol = -1;
+    }
+
+    static synchronized void stop() {
+        try { if (tts != null) { tts.stop(); tts.shutdown(); } } catch (Throwable ignored) { }
+        tts = null; ready = false; pending = false;
+        restoreVolume();
+    }
+}
