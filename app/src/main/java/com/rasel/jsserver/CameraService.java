@@ -102,6 +102,7 @@ public class CameraService extends Service {
     private volatile long lastMotionAt = 0;
     private volatile int motionHold = 3;                  // seconds the light stays on after it was switched on by a detection
     private volatile long torchOnAt = 0, torchOffAt = 0;  // when the detection light went on / off (no blinking: a pause before it may light again)
+    private volatile org.json.JSONArray peopleCache = null;   // last named / allowed list that was read from the chat server
     private volatile long lastKnownPost = 0;              // last quiet photo of an allowed person
     private volatile boolean torchWantedNow = false;
     private long lastMotionPost = 0;
@@ -904,6 +905,7 @@ public class CameraService extends Service {
                     java.util.LinkedHashSet<String> nm = new java.util.LinkedHashSet<>();
                     java.util.LinkedHashSet<String> okNames = new java.util.LinkedHashSet<>();
                     org.json.JSONArray known0 = fetchPeople(port);
+                    if (known0 == null) known0 = peopleCache; else peopleCache = known0;   // chat server busy for a moment: use the last list, do not raise a false siren
                     for (float[] e : embs) {
                         org.json.JSONObject best = null; double bs = PersonDetector.MATCH;
                         for (int i = 0; known0 != null && i < known0.length(); i++) {

@@ -1086,22 +1086,32 @@ module.exports = function createTelephone(opt) {
     const h = String(req.headers['x-emb'] || '');
     return h.split(',').map((s) => s.trim()).filter((s) => /^[A-Za-z0-9+/=]{200,3000}$/.test(s)).slice(0, 3);
   }
-  // POST /tel/cam/person { id: <photo message id>, name: '...', allow: bool } (owner only). Saves the biggest person of that photo.
+  // POST /tel/cam/person { id: <photo message id>, name: '...', allow: bool } (owner only). Saves the biggest person of that photo
+  // AND every other kept photo that shows the same person (so one tap learns him from all the angles / clothes / light we have seen).
+  const PEOPLE_MAX_EMB = 24, PEOPLE_JOIN = 0.70;
   function personSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const list = embByMsg[String(d.id || '')];
     if (!list || !list.length) return fail(res, 404, 'no person data');
     const name = clean(d.name, 40), allow = d.allow === true;
     if (!name && !allow) return fail(res, 400, 'name or allow');
-    const ex = findPerson(list[0]);
+    const me0 = list[0], v0 = unpackEmb(me0);
+    const found = [me0];                                      // this photo first, then the same person in the other kept photos
+    Object.keys(embByMsg).forEach((k) => {
+      (embByMsg[k] || []).forEach((x) => { if (found.indexOf(x) < 0 && cosine(v0, unpackEmb(x)) >= PEOPLE_JOIN) found.push(x); });
+    });
+    let ex = findPerson(me0);
     if (ex) {
-      ex.name = name || ex.name; ex.allow = allow;
-      if (ex.e.indexOf(list[0]) < 0) ex.e = ex.e.concat([list[0]]).slice(-8);
+      ex.name = name || ex.name;
+      if (allow) ex.allow = true;                             // naming an allowed person later must not switch the allow off
     } else {
-      people.push({ id: newId(), name, allow, e: [list[0]], ts: Date.now() });
+      ex = { id: newId(), name, allow, e: [], ts: Date.now() };
+      people.push(ex);
     }
+    found.forEach((x) => { if (ex.e.indexOf(x) < 0) ex.e.push(x); });
+    if (ex.e.length > PEOPLE_MAX_EMB) ex.e = ex.e.slice(-PEOPLE_MAX_EMB);
     savePeople();
-    json(res, 200, { ok: true, name: name || (ex && ex.name) || '', allow, known: !!ex });
+    json(res, 200, { ok: true, name: ex.name || '', allow: !!ex.allow, pics: found.length });
   }
   // GET /tel/cam/people (127.0.0.1 only): what the camera app matches against.
   function peopleGet(req, res) {
