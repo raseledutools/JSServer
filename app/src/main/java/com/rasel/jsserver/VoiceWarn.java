@@ -33,40 +33,46 @@ final class VoiceWarn {
 
     private VoiceWarn() { }
 
+    /** Loads the voice in advance (when the switch is turned on), so the first warning does not wait for the speech engine to start. */
+    static synchronized void prepare(Context c) {
+        app = c.getApplicationContext();
+        if (tts == null) { pending = false; init(); }
+    }
+
     /** custom = the sentence the owner wrote in the controller's CCTV settings (empty = the built-in warnings). */
     static synchronized void speak(Context c, String custom) {
-        mine = custom == null ? "" : custom.trim();
         long now = SystemClock.elapsedRealtime();
         if (now - lastAt < GAP_MS) return;
         lastAt = now;
+        mine = custom == null ? "" : custom.trim();
         app = c.getApplicationContext();
-        if (tts == null) {
-            pending = true;
-            try {
-                tts = new TextToSpeech(app, st -> {
-                    synchronized (VoiceWarn.class) {
-                        if (st != TextToSpeech.SUCCESS || tts == null) { tts = null; return; }
-                        bn = setLang(new Locale("bn", "BD")) || setLang(new Locale("bn", "IN"));
-                        if (!bn) setLang(Locale.US);
-                        try {
-                            tts.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
-                            tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                                @Override public void onStart(String id) { }
-                                @Override public void onDone(String id) { restoreVolume(); }
-                                @Override public void onError(String id) { restoreVolume(); }
-                            });
-                        } catch (Throwable ignored) { }
-                        ready = true;
-                        if (pending) { pending = false; say(); }
-                    }
-                });
-            } catch (Throwable e) {
-                tts = null;
-            }
-            return;
+        if (tts == null) { pending = true; init(); return; }
+        if (ready) say(); else pending = true;
+    }
+
+    private static void init() {
+        try {
+            tts = new TextToSpeech(app, st -> {
+                synchronized (VoiceWarn.class) {
+                    if (st != TextToSpeech.SUCCESS || tts == null) { tts = null; return; }
+                    bn = setLang(new Locale("bn", "BD")) || setLang(new Locale("bn", "IN"));
+                    if (!bn) setLang(Locale.US);
+                    try {
+                        tts.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+                        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                            @Override public void onStart(String id) { }
+                            @Override public void onDone(String id) { restoreVolume(); }
+                            @Override public void onError(String id) { restoreVolume(); }
+                        });
+                    } catch (Throwable ignored) { }
+                    ready = true;
+                    if (pending) { pending = false; say(); }
+                }
+            });
+        } catch (Throwable e) {
+            tts = null;
         }
-        if (ready) say();
     }
 
     private static boolean setLang(Locale l) {

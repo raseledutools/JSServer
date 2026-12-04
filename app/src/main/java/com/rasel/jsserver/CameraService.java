@@ -104,6 +104,7 @@ public class CameraService extends Service {
     private volatile long torchOnAt = 0, torchOffAt = 0;  // when the detection light went on / off (no blinking: a pause before it may light again)
     private volatile String voiceText = "";                    // owner's own warning sentence (empty = built-in)
     private volatile boolean voiceWarn = false;               // the camera phone itself speaks a loud Bangla warning for a person who is not allowed
+    private volatile long peopleCacheAt = 0;
     private volatile org.json.JSONArray peopleCache = null;   // last named / allowed list that was read from the chat server
     private volatile long lastKnownPost = 0;              // last quiet photo of an allowed person
     private volatile boolean torchWantedNow = false;
@@ -462,6 +463,7 @@ public class CameraService extends Service {
         stranger = j.optBoolean("stranger", false);
         voiceWarn = j.optBoolean("voice", false);
         voiceText = j.optString("voiceText", "");
+        if (voiceWarn) VoiceWarn.prepare(getApplicationContext());
         lineCross = j.optBoolean("lineCross", false);
         lineLR = !"rl".equals(j.optString("lineDir", "lr"));
         loiter = j.optBoolean("loiter", false);
@@ -794,7 +796,7 @@ public class CameraService extends Service {
     private long scanGapMs() {
         long gap = 120;
         long now = SystemClock.elapsedRealtime();
-        if (motionDet.sinceActivityMs() > 5000 && now - lastMotionAt > 8000 && now - lastMotionPost > 8000) gap = 900;
+        if (motionDet.sinceActivityMs() > 5000 && now - lastMotionAt > 8000 && now - lastMotionPost > 8000) gap = 450;
         try {
             if (android.os.Build.VERSION.SDK_INT >= 29) {
                 PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -885,11 +887,12 @@ public class CameraService extends Service {
                     return;                                              // a cat, a shadow, a curtain ...: no alarm
                 }
             }
+            if (n > 0 && voiceWarn) earlyVoice(n);                      // speak NOW; the best-photo wait below no longer delays the voice
             if (n > 0 && !personDet.faceUnavailable()) {                 // best shot: a picture with the face if one comes in ~2.5 s, else the big-body-part one
                 boolean face = personDet.hasFace(bmp, dark);
-                long wEnd = SystemClock.elapsedRealtime() + 2500;
+                long wEnd = SystemClock.elapsedRealtime() + 1000;
                 while (!face && !stopped && SystemClock.elapsedRealtime() < wEnd) {
-                    sleepQuietly(250);
+                    sleepQuietly(120);
                     Bitmap b2 = snapshot();
                     if (b2 == null) continue;
                     if (personDet.hasFace(b2, dark)) {
@@ -908,8 +911,7 @@ public class CameraService extends Service {
                     int allowed = 0, matched = 0;
                     java.util.LinkedHashSet<String> nm = new java.util.LinkedHashSet<>();
                     java.util.LinkedHashSet<String> okNames = new java.util.LinkedHashSet<>();
-                    org.json.JSONArray known0 = fetchPeople(port);
-                    if (known0 == null) known0 = peopleCache; else peopleCache = known0;   // chat server busy for a moment: use the last list, do not raise a false siren
+                    org.json.JSONArray known0 = people();
                     for (float[] e : embs) {
                         org.json.JSONObject best = null; double bs = PersonDetector.MATCH;
                         for (int i = 0; known0 != null && i < known0.length(); i++) {
@@ -1056,6 +1058,38 @@ public class CameraService extends Service {
         } catch (Throwable e) {
             return null;
         }
+    }
+
+    /** The named / allowed list, from a short-lived cache (no HTTP wait on every alarm; refreshed every 8 s, last good list if the server is busy). */
+    private org.json.JSONArray people() {
+        long t = SystemClock.elapsedRealtime();
+        org.json.JSONArray c = peopleCache;
+        if (c != null && t - peopleCacheAt < 8000) return c;
+        org.json.JSONArray f = fetchPeople(port);
+        if (f != null) { peopleCache = f; peopleCacheAt = t; return f; }
+        return c;
+    }
+
+    /** Voice warning the moment a person is seen: before the face wait, the photo and the upload. Allowed people are skipped (checked on the phone, no network). */
+    private void earlyVoice(int n) {
+        try {
+            java.util.List<float[]> es = personDet.lastEmbeddings();
+            org.json.JSONArray kn = people();
+            int allowed = 0;
+            for (float[] e : es) {
+                org.json.JSONObject best = null; double bs = PersonDetector.MATCH;
+                for (int i = 0; kn != null && i < kn.length(); i++) {
+                    org.json.JSONObject k = kn.optJSONObject(i);
+                    org.json.JSONArray ks = k == null ? null : k.optJSONArray("e");
+                    for (int j = 0; ks != null && j < ks.length(); j++) {
+                        double sc = PersonDetector.cosine(e, PersonDetector.unpack(ks.optString(j)));
+                        if (sc >= bs) { bs = sc; best = k; }
+                    }
+                }
+                if (best != null && best.optBoolean("a", false)) allowed++;
+            }
+            if (allowed < n) VoiceWarn.speak(getApplicationContext(), voiceText);
+        } catch (Throwable ignored) { }
     }
 
     /** Named / allowed people kept by the chat server (this phone): [{n: name, a: allowed, e: [base64 embeddings]}], null when unavailable. Blocking. */
