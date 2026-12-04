@@ -86,6 +86,18 @@ final class PersonDetector {
     synchronized float lastMaxScore() { return lastMax; }
     synchronized boolean isFailed() { return failed; }
     private float lastMax = 0f;
+    private int lastAnimals = 0, lastVehicles = 0, lastBags = 0;
+    private float lastBagX = -1f, lastBagY = -1f, lastCx = -1f;
+    private List<RectF> lastBoxes = new ArrayList<>();
+    int lastAnimals() { return lastAnimals; }
+    int lastVehicles() { return lastVehicles; }
+    int lastBags() { return lastBags; }
+    float lastBagX() { return lastBagX; }
+    float lastBagY() { return lastBagY; }
+    /** Middle (0..1 of the picture width) of the biggest person of the last count(), -1 if none. */
+    float lastCx() { return lastCx; }
+    /** Boxes of the people of the last count(), as 0..1 fractions of the picture (left, top, right, bottom). */
+    synchronized List<RectF> lastBoxes() { return new ArrayList<>(lastBoxes); }
     private volatile float zoneLo = 0f, zoneHi = 1f;               // only people whose middle is in this part of the picture width count
 
     /** lo..hi = part of the picture width (0..1) that is watched; 0,1 = everything. */
@@ -93,7 +105,8 @@ final class PersonDetector {
 
     /** Same, with the lowest score that still counts as a person (lower = also people seen from behind / the side / only head and shoulders). */
     synchronized int count(Bitmap src, boolean dark, float min) {
-        lastMax = 0f;
+        lastMax = 0f; lastAnimals = 0; lastVehicles = 0; lastBags = 0; lastBagX = -1f; lastBagY = -1f; lastCx = -1f;
+        lastBoxes = new ArrayList<>();
         if (failed || src == null) return -1;
         lastEmbs = new ArrayList<>();
         try {
@@ -104,7 +117,7 @@ final class PersonDetector {
                         .setRunningMode(RunningMode.IMAGE)
                         .setScoreThreshold(0.12f)
                         .setMaxResults(10)
-                        .setCategoryAllowlist(Collections.singletonList("person"))
+                        .setCategoryAllowlist(java.util.Arrays.asList("person", "cat", "dog", "car", "motorcycle", "bus", "truck", "backpack", "handbag", "suitcase"))
                         .build();
                 det = ObjectDetector.createFromOptions(app, o);
             }
@@ -126,6 +139,19 @@ final class PersonDetector {
             List<Detection> hits = new ArrayList<>();
             for (Detection d : r.detections()) {
                 if (d.categories().isEmpty()) continue;
+                String cn = d.categories().get(0).categoryName();
+                if (cn != null && !"person".equals(cn)) {                      // not a person: animals, vehicles, bags (only clear ones)
+                    if (d.categories().get(0).score() < 0.45f) continue;
+                    if ("cat".equals(cn) || "dog".equals(cn)) lastAnimals++;
+                    else if ("car".equals(cn) || "motorcycle".equals(cn) || "bus".equals(cn) || "truck".equals(cn)) lastVehicles++;
+                    else {
+                        lastBags++;
+                        RectF ob = d.boundingBox();
+                        lastBagX = (ob.left + ob.right) / 2f / Math.max(1, b.getWidth());
+                        lastBagY = (ob.top + ob.bottom) / 2f / Math.max(1, b.getHeight());
+                    }
+                    continue;
+                }
                 float zx = (d.boundingBox().left + d.boundingBox().right) / 2f / Math.max(1, b.getWidth());
                 if (zx < zoneLo || zx > zoneHi) continue;                  // outside the watched zone
                 float sc = d.categories().get(0).score();
@@ -134,6 +160,15 @@ final class PersonDetector {
             }
             // biggest (= closest) person first; the owner names / allows that one from the photo
             Collections.sort(hits, (x, y) -> Float.compare(area(y.boundingBox()), area(x.boundingBox())));
+            if (!hits.isEmpty()) {
+                RectF bg = hits.get(0).boundingBox();
+                lastCx = (bg.left + bg.right) / 2f / Math.max(1, b.getWidth());
+            }
+            for (Detection hd : hits) {
+                RectF q = hd.boundingBox();
+                float bw = Math.max(1, b.getWidth()), bh = Math.max(1, b.getHeight());
+                lastBoxes.add(new RectF(Math.max(0f, q.left / bw), Math.max(0f, q.top / bh), Math.min(1f, q.right / bw), Math.min(1f, q.bottom / bh)));
+            }
             for (int i = 0; i < hits.size() && i < MAX_EMB; i++) {
                 float[] e = embedCrop(b, hits.get(i).boundingBox());
                 if (e == null) break;                                  // embedder not available: plain person count only

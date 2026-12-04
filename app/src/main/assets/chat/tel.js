@@ -834,11 +834,12 @@ module.exports = function createTelephone(opt) {
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
     motion: true, motionTorch: true, motionSens: 'mid', motionHold: 20, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion',
-    dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left' };
+    dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left',
+    stranger: false, lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false };
   const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
@@ -876,7 +877,9 @@ module.exports = function createTelephone(opt) {
   function cfgSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
-    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone'].forEach(flag);
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag'].forEach(flag);
+    if (d.lineDir === 'lr' || d.lineDir === 'rl') camCfg.lineDir = d.lineDir;
+    if (typeof d.loiterSecs === 'number' && d.loiterSecs >= 5 && d.loiterSecs <= 300) camCfg.loiterSecs = Math.round(d.loiterSecs);
     if (['left', 'center', 'right'].indexOf(d.zonePart) >= 0) camCfg.zonePart = d.zonePart;
     if (['low', 'mid', 'high'].indexOf(d.motionSens) >= 0) camCfg.motionSens = d.motionSens;
     if (d.detMode === 'motion' || d.detMode === 'person') camCfg.detMode = d.detMode;     // exactly one of: movement (then person check) / person only
@@ -907,16 +910,17 @@ module.exports = function createTelephone(opt) {
   // Motion seen by the camera phone (127.0.0.1 only): one alert message in the CCTV group (members' phones get a notification from it),
   // at most one per motionGap seconds. The torch itself is switched by the app on the camera phone.
   let lastMotionMsg = 0;
-  function alertText(n, names) {
+  const lastMsgAt = {};                                       // per alert kind: when the last message was made
+  function alertText(n, names, txt) {
     const t = new Date(Date.now() + 6 * 3600000);          // Bangladesh time (UTC+6), whatever the phone's zone is
     const pad = (x) => String(x).padStart(2, '0');
     const hh = t.getUTCHours(), ap = hh >= 12 ? 'PM' : 'AM';
-    const who = names
+    const who = txt ? txt : names
       ? names + ' ধরা পড়েছেন' + (n > 0 && n > names.split(', ').length ? ' (সাথে আরও ' + (n - names.split(', ').length) + ' জন)' : '')
       : n > 0 ? 'মানুষ ধরা পড়েছে' + (n > 1 ? ' (' + n + ' জন)' : '') : 'সামনে নড়াচড়া ধরা পড়েছে';
     return '🚨 CCTV: ' + who
       + ' (' + pad(hh % 12 || 12) + ':' + pad(t.getUTCMinutes()) + ':' + pad(t.getUTCSeconds()) + ' ' + ap + ')'
-      + (camCfg.motionTorch ? ' · লাইট জ্বলেছে' : '');
+      + (camCfg.motionTorch && !txt ? ' · লাইট জ্বলেছে' : '');
   }
 
   // ---- Named / allowed people. The camera phone sends the appearance (embedding) of every person in an alert photo (header X-Emb,
@@ -998,21 +1002,28 @@ module.exports = function createTelephone(opt) {
     if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
     const now = Date.now();
     camState.motionAt = now; camState.motionCount++;
-    if (!camCfg.motion) { req.resume(); return json(res, 200, { ok: true, off: true }); }
-    if (now - lastMotionMsg < camCfg.motionGap * 1000) { req.resume(); return json(res, 200, { ok: true, skip: true }); }
+    // kinds: '' = normal person / movement alert; stranger / cross / loiter / object = special alerts with their own text and their own message gap;
+    // sys = a status message (battery, network) without siren; extra = one more photo of the same event (no siren, no gap)
+    const k = String(u.searchParams.get('kind') || '');
+    const kind = ['stranger', 'cross', 'loiter', 'object', 'sys', 'extra'].indexOf(k) >= 0 ? k : '';
+    const gaps = { '': camCfg.motionGap * 1000, stranger: 10000, cross: 8000, loiter: 20000, object: camCfg.motionGap * 1000, sys: 0, extra: 0 };
+    if (!camCfg.motion && kind !== 'sys') { req.resume(); return json(res, 200, { ok: true, off: true }); }
+    if (gaps[kind] && now - (lastMsgAt[kind] || 0) < gaps[kind]) { req.resume(); return json(res, 200, { ok: true, skip: true }); }
     if (!ensureCctv()) { req.resume(); return fail(res, 409, 'no users yet'); }
+    lastMsgAt[kind] = now;
     lastMotionMsg = now;
+    const isAlert = kind !== 'sys' && kind !== 'extra';
     const n = Math.max(0, Math.min(30, parseInt(u.searchParams.get('n'), 10) || 0));
-    const text = alertText(n, clean(u.searchParams.get('names'), 120));
+    const text = kind === 'extra' ? '📷' : alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120));
     const embs = parseEmbHeader(req);
-    const sendText = () => { const m = { from: CCTV_USER, to: CCTV, type: 'text', text, alert: true }; addMsg(m); json(res, 200, { ok: true, id: m.id }); };
+    const sendText = () => { const m = { from: CCTV_USER, to: CCTV, type: 'text', text, alert: isAlert }; addMsg(m); json(res, 200, { ok: true, id: m.id }); };
     if (String(req.headers['content-type'] || '').indexOf('image/') !== 0) {
       return readJson(req, res, () => sendText());
     }
     opt.receive(req, res, 'cctv-' + now + '.jpg', (file) => {
       if (!file.image) { opt.removeFile(file.stored); return sendText(); }        // not a picture after all: text only
       delete file.image;
-      const m = { from: CCTV_USER, to: CCTV, type: 'image', text, file, alert: true };
+      const m = { from: CCTV_USER, to: CCTV, type: 'image', text, file, alert: isAlert };
       if (embs.length) m.person = true;                                           // the photo can be named / allowed (long press)
       addMsg(m);
       if (embs.length) rememberEmb(m.id, embs);

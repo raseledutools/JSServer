@@ -110,6 +110,13 @@ public class CameraService extends Service {
     private volatile boolean detOn = true;                 // owner: detection switched on
     private volatile String detSens = "mid";
     private Thread personThread;
+    private volatile boolean stranger = false, lineCross = false, lineLR = true, loiter = false, objAnimal = false, objVehicle = false, objBag = false;
+    private volatile int loiterSecs = 20;
+    private float prevCx = -1f;                            // line cross: where the biggest person was a moment ago
+    private long prevCxT = 0, presenceStart = 0, presenceLast = 0, bagSince = 0, bagLastSeen = 0;
+    private boolean loiterDone = false, bagDone = false;
+    private float bagX = -1f, bagY = -1f;
+    private final long[] objSeen = new long[2];            // last time an animal / a vehicle was seen
     private volatile boolean dSched = false;               // detection only inside a time window
     private volatile int dFromMin = 22 * 60, dToMin = 6 * 60;
     private int scanWeak = 0;                              // person-only scan: weak hits in a row
@@ -432,6 +439,14 @@ public class CameraService extends Service {
     private void applyMotionCfg(JSONObject j) {
         boolean on = j.optBoolean("motion", true);
         detOn = on;
+        stranger = j.optBoolean("stranger", false);
+        lineCross = j.optBoolean("lineCross", false);
+        lineLR = !"rl".equals(j.optString("lineDir", "lr"));
+        loiter = j.optBoolean("loiter", false);
+        loiterSecs = Math.max(5, Math.min(300, j.optInt("loiterSecs", 20)));
+        objAnimal = j.optBoolean("objAnimal", false);
+        objVehicle = j.optBoolean("objVehicle", false);
+        objBag = j.optBoolean("objBag", false);
         dSched = j.optBoolean("dSched", false);
         dFromMin = hhmm(j.optString("dFrom", "22:00"), 22 * 60);
         dToMin = hhmm(j.optString("dTo", "06:00"), 6 * 60);
@@ -459,6 +474,54 @@ public class CameraService extends Service {
     private synchronized PersonDetector pd() {
         if (personDet == null) personDet = new PersonDetector(this);
         return personDet;
+    }
+
+    /** The alert photo as JPEG bytes (brightened when it is dark and no light helped), null if there is no picture. */
+    private byte[] jpegOf(Bitmap bmp, boolean dark) {
+        if (bmp == null) return null;
+        try {
+            Bitmap out = bmp;
+            if (dark && !motionTorchActive) out = PersonDetector.brighten(bmp);   // no light: at least make the dark photo visible
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(96 * 1024);
+            out.compress(Bitmap.CompressFormat.JPEG, 85, bo);
+            return bo.toByteArray();
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** A special alert (loiter / object ...) with its own text: photo + message, on its own thread. */
+    private void postKind(Bitmap bmp, String kind, String txt, boolean dark) {
+        final byte[] jpg = motionPhoto ? jpegOf(bmp, dark) : null;
+        final int fport = port;
+        final String fk = kind, ft = txt;
+        new Thread(() -> postAlert(fport, 0, jpg, "", null, fk, ft), "cc-alert2").start();
+    }
+
+    /** Animals / vehicles / a bag left behind (only when no person is in the picture). Each is its own switch. */
+    private void handleObjects(Bitmap bmp, boolean scan, boolean dark) {
+        if (bmp == null || !(objAnimal || objVehicle || objBag)) return;
+        long now = SystemClock.elapsedRealtime();
+        String what = null;
+        if (objAnimal && personDet.lastAnimals() > 0) {
+            if (now - objSeen[0] > 30000) what = "🐾 জীবজন্তু (বিড়াল/কুকুর) ধরা পড়েছে";     // only when it newly appears
+            objSeen[0] = now;
+        }
+        if (objVehicle && personDet.lastVehicles() > 0) {
+            if (what == null && now - objSeen[1] > 30000) what = "🚗 গাড়ি / মোটরসাইকেল ধরা পড়েছে";
+            objSeen[1] = now;
+        }
+        if (scan && objBag) {
+            if (personDet.lastBags() > 0) {
+                float bx = personDet.lastBagX(), by = personDet.lastBagY();
+                bagLastSeen = now;
+                if (bagSince == 0 || Math.abs(bx - bagX) > 0.08f || Math.abs(by - bagY) > 0.08f) { bagX = bx; bagY = by; bagSince = now; bagDone = false; }
+                else if (!bagDone && now - bagSince >= 20000) { bagDone = true; if (what == null) what = "🎒 ব্যাগ / প্যাকেজ রেখে যাওয়া হয়েছে"; }
+            } else if (now - bagLastSeen > 5000) {
+                bagSince = 0;
+            }
+        }
+        if (what != null) postKind(bmp, "object", what, dark);
     }
 
     private static int hhmm(String s, int def) {
@@ -550,6 +613,8 @@ public class CameraService extends Service {
         int people = 0;                                                  // 0 = unknown (plain motion)
         java.util.List<float[]> embs = new java.util.ArrayList<>();      // who is in the picture (for naming / allowing it later)
         String names = "";                                               // people the owner has named
+        boolean crossed = false;                                         // person-only + line cross: just crossed the line
+        String kind = "", txt = "";                                      // what kind of alert this is (server: own message gap, own text)
         if (scan || motionPerson || motionPhoto) bmp = snapshot();
         if (scan || motionPerson) {
             pd();
@@ -557,14 +622,33 @@ public class CameraService extends Service {
             int n = bmp != null ? personDet.count(bmp, dark, pm) : -1;
             if (scan) {
                 if (n <= 0) {
+                    if (n == 0) handleObjects(bmp, true, dark);
                     // a weak 'maybe a person' in two scans in a row counts as a person (head / back / side view)
                     if (n == 0 && personDet.lastMaxScore() >= pm * 0.6f && ++scanWeak >= 2) { n = 1; scanWeak = 0; }
                     else { if (n == 0 && personDet.lastMaxScore() < pm * 0.6f) scanWeak = 0; return; }
                 } else {
                     scanWeak = 0;
                 }
-                if (SystemClock.elapsedRealtime() - lastMotionPost < 4000) {   // already reported: just keep the light on while he stays
-                    lastMotionAt = SystemClock.elapsedRealtime();
+                final long t0 = SystemClock.elapsedRealtime();
+                if (loiter) {                                            // somebody stays in front of the camera
+                    if (t0 - presenceLast > 2500) { presenceStart = t0; loiterDone = false; }
+                    presenceLast = t0;
+                    if (!loiterDone && t0 - presenceStart >= loiterSecs * 1000L) {
+                        loiterDone = true;
+                        postKind(bmp, "loiter", "⏱️ কেউ " + loiterSecs + " সেকেন্ডের বেশি ধরে ক্যামেরার সামনে আছে", dark);
+                    }
+                }
+                if (lineCross) {                                         // only a person crossing the middle line (in the chosen direction) raises the alarm
+                    float cx = personDet.lastCx();
+                    if (cx >= 0f) {
+                        if (prevCx >= 0f && t0 - prevCxT < 1500) crossed = lineLR ? (prevCx < 0.5f && cx >= 0.5f) : (prevCx > 0.5f && cx <= 0.5f);
+                        prevCx = cx;
+                        prevCxT = t0;
+                    }
+                    if (!crossed) return;
+                }
+                if (!crossed && t0 - lastMotionPost < 4000) {            // already reported: just keep the light on while he stays
+                    lastMotionAt = t0;
                     return;
                 }
             }
@@ -577,6 +661,7 @@ public class CameraService extends Service {
                 n = n2;
             }
             if (n == 0) {
+                handleObjects(bmp, false, dark);
                 if (dark && !lightPossible) {
                     // too dark for the model to trust and no light to help: an unnoticed intruder is worse than a false alarm -> plain motion alarm
                 } else {
@@ -589,7 +674,7 @@ public class CameraService extends Service {
                 embs = personDet.lastEmbeddings();
                 if (!embs.isEmpty()) {
                     // named / allowed people (set by the owner from the CCTV group photo): allowed ones raise no alarm, named ones are called by name
-                    int allowed = 0;
+                    int allowed = 0, matched = 0;
                     java.util.LinkedHashSet<String> nm = new java.util.LinkedHashSet<>();
                     org.json.JSONArray known = fetchPeople(port);
                     for (float[] e : embs) {
@@ -603,6 +688,7 @@ public class CameraService extends Service {
                             }
                         }
                         if (best == null) continue;
+                        matched++;
                         if (best.optBoolean("a", false)) allowed++;
                         else if (best.optString("n", "").length() > 0) nm.add(best.optString("n"));
                     }
@@ -612,26 +698,23 @@ public class CameraService extends Service {
                     }
                     people = n - allowed;
                     names = android.text.TextUtils.join(", ", nm);
+                    int unknown = embs.size() - matched;                 // nobody the owner has named or allowed
+                    if (stranger && known != null && known.length() > 0 && unknown > 0) {
+                        kind = "stranger";
+                        txt = "⚠️ অচেনা মানুষ ধরা পড়েছে" + (unknown > 1 ? " (" + unknown + " জন)" : "");
+                    }
                 }
             }
         }
         final long now = SystemClock.elapsedRealtime();
         lastMotionAt = now;                                              // keeps the light on while the person is there
-        if (now - lastMotionPost > 4000) {                               // the server sends one message per motionGap anyway
+        if (crossed) { kind = "cross"; txt = "🚶 কেউ লাইন পার হয়েছে (" + (lineLR ? "বাম→ডান" : "ডান→বাম") + ")"; }
+        if (crossed || now - lastMotionPost > 4000) {                    // the server sends one message per motionGap anyway
             lastMotionPost = now;
-            byte[] jpg = null;
-            if (motionPhoto && bmp != null) {
-                try {
-                    Bitmap out = bmp;
-                    if (dark && !motionTorchActive) out = PersonDetector.brighten(bmp);   // no light: at least make the dark photo visible
-                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(96 * 1024);
-                    out.compress(Bitmap.CompressFormat.JPEG, 85, bo);
-                    jpg = bo.toByteArray();
-                } catch (Throwable ignored) {
-                }
-            }
+            byte[] jpg = motionPhoto ? jpegOf(bmp, dark) : null;
             final byte[] fj = jpg; final int fp = people; final String fn = names; final java.util.List<float[]> fe = jpg != null ? embs : null; final int fport = port;
-            new Thread(() -> postAlert(fport, fp, fj, fn, fe), "cc-alert").start();   // upload does not hold up the next look
+            final String fk = kind, ft = txt;
+            new Thread(() -> postAlert(fport, fp, fj, fn, fe, fk, ft), "cc-alert").start();   // upload does not hold up the next look
         }
         if (motionTorchWanted && !motionTorchActive) {
             motionTorchActive = true;
@@ -751,13 +834,15 @@ public class CameraService extends Service {
 
     /** Tells the chat server (this phone) about the alert: with a JPEG body it becomes a photo message in the CCTV group.
      *  names = people the owner named (shown in the text); embs = appearance of the people in the photo, so the owner can name / allow them. Blocking: not on the main thread. */
-    private static void postAlert(int p, int people, byte[] jpg, String names, java.util.List<float[]> embs) {
+    private static void postAlert(int p, int people, byte[] jpg, String names, java.util.List<float[]> embs, String kind, String txt) {
         if (p <= 0) return;
         HttpURLConnection c = null;
         try {
             byte[] b = jpg != null ? jpg : "{}".getBytes("UTF-8");
             String q = "n=" + Math.max(0, people);
             if (names != null && names.length() > 0) q += "&names=" + java.net.URLEncoder.encode(names, "UTF-8");
+            if (kind != null && kind.length() > 0) q += "&kind=" + kind;
+            if (txt != null && txt.length() > 0) q += "&txt=" + java.net.URLEncoder.encode(txt, "UTF-8");
             c = (HttpURLConnection) new URL("http://127.0.0.1:" + p + "/tel/cam/motion?" + q).openConnection();
             if (embs != null && !embs.isEmpty()) {
                 StringBuilder sb = new StringBuilder();
