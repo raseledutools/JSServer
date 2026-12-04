@@ -247,6 +247,29 @@ public class MainActivity extends Activity {
         }), top(10));
         pServer.addView(c2, lp());
 
+        pServer.addView(section("কন্ট্রোলার নম্বর"), top(20));
+        LinearLayout cc = card();
+        ctlBox = vbox();
+        cc.addView(ctlBox, lp());
+        final EditText ctlName = field("নাম (যেমন: আব্বু)");
+        cc.addView(ctlName, top(10));
+        final EditText ctlNum = field("নম্বর (যেমন: 01XXXXXXXXX)");
+        ctlNum.setInputType(InputType.TYPE_CLASS_PHONE);
+        cc.addView(ctlNum, top(8));
+        cc.addView(btn("➕ কন্ট্রোলার যোগ করুন", BG, ACCENT, v -> {
+            String num = ctlNum.getText().toString().trim();
+            if (num.replaceAll("\\D", "").length() < 6) { toast("সঠিক নম্বর দিন"); return; }
+            try {
+                JSONObject a = new JSONObject().put("num", num).put("name", ctlName.getText().toString().trim());
+                ctlCall(new JSONObject().put("add", a));
+                ctlNum.setText("");
+                ctlName.setText("");
+            } catch (Exception e) { toast("সমস্যা হয়েছে"); }
+        }), top(10));
+        cc.addView(text("একাধিক নম্বর দেওয়া যাবে। এই নম্বর দিয়ে চ্যাটে লগইন করলে সে কন্ট্রোলার হবে (CCTV, স্ক্রিন, সেটিং)। কোনো নম্বর না দিলে প্রথম রেজিস্টার করা ইউজারই কন্ট্রোলার।", 12, MUTED, false), top(8));
+        pServer.addView(cc, lp());
+        ctlCall(null);
+
         remoteCb.setOnCheckedChangeListener((cb, on) -> {
             String pin = pinEdit.getText().toString().trim();
             if (pin.isEmpty()) pin = ServerPass.DEFAULT;
@@ -582,13 +605,20 @@ public class MainActivity extends Activity {
 
     // "Backup": every file still on this phone goes to Drive, then the chat data (JSON) is saved there. The phone is left without media.
     private String localCall(String method, int port, String path) throws Exception {
+        return localCall(method, port, path, null);
+    }
+
+    private String localCall(String method, int port, String path, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
         c.setRequestMethod(method);
         c.setConnectTimeout(5000);
         c.setReadTimeout(20000);
         if ("POST".equals(method)) {
             c.setDoOutput(true);
-            c.getOutputStream().close();
+            if (body != null) c.setRequestProperty("Content-Type", "application/json");
+            java.io.OutputStream os = c.getOutputStream();
+            if (body != null) os.write(body.getBytes("UTF-8"));
+            os.close();
         }
         try (InputStream in = c.getInputStream()) {
             java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
@@ -648,6 +678,50 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> msg.setText(m));
             }
         }).start();
+    }
+
+    private LinearLayout ctlBox;
+
+    /** controllers kept by the chat server on this phone: body == null reads the list, otherwise {add:{num,name}} / {del:num} */
+    private void ctlCall(final JSONObject body) {
+        if (Slots.slotOf(this, "chat") < 0) {
+            ctlBox.removeAllViews();
+            ctlBox.addView(text("সার্ভার চালু করলে এখানে কন্ট্রোলার দেখাবে ও যোগ করা যাবে।", 13, MUTED, false), lp());
+            if (body != null) toast("আগে chat সার্ভার চালু করুন।");
+            return;
+        }
+        final int p = Slots.portOf(this, "chat", port());
+        io.execute(() -> {
+            try {
+                String r = body == null ? localCall("GET", p, "/tel/ctl") : localCall("POST", p, "/tel/ctl", body.toString());
+                final JSONObject o = new JSONObject(r);
+                runOnUiThread(() -> showControllers(o));
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("কন্ট্রোলার সেভ/লোড হয়নি। সার্ভার চালু আছে কি দেখুন।"));
+            }
+        });
+    }
+
+    private void showControllers(JSONObject o) {
+        ctlBox.removeAllViews();
+        org.json.JSONArray a = o.optJSONArray("list");
+        if (a == null || a.length() == 0) {
+            String f = o.optString("first", "");
+            ctlBox.addView(text(f.isEmpty() ? "কোনো কন্ট্রোলার নেই।" : "এখন কন্ট্রোলার: " + f + " (প্রথম ইউজার)", 14, FG, false), lp());
+            return;
+        }
+        for (int i = 0; i < a.length(); i++) {
+            final JSONObject c = a.optJSONObject(i);
+            if (c == null) continue;
+            LinearLayout row = hbox();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            String nm = c.optString("name", "");
+            row.addView(text((nm.isEmpty() ? "" : nm + "  ·  ") + c.optString("num"), 14, FG, false), new LinearLayout.LayoutParams(0, -2, 1f));
+            row.addView(btn("✕", BG, ACCENT, v -> {
+                try { ctlCall(new JSONObject().put("del", c.optString("num"))); } catch (Exception ignored) { }
+            }), new LinearLayout.LayoutParams(dp(56), -2));
+            ctlBox.addView(row, lp());
+        }
     }
 
     private void openBrowser() {

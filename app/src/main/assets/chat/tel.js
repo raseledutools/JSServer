@@ -985,10 +985,28 @@ module.exports = function createTelephone(opt) {
     if (!sv.holdV3) camCfg.motionHold = 3;                  // one time: the detection light now goes off 3 s after it came on
   } catch (e) {}
   const cfgWaiters = new Set();
-  const ownerNum = () => Object.keys(db.users).filter((n) => n !== CCTV_USER && n !== BOT)
+  // Controllers (owners): numbers added on this phone with a name. None added = the first registered user (old behaviour).
+  const CTL_FILE = path.join(DIR, 'controllers.json');
+  let controllers = [];
+  try { controllers = JSON.parse(fs.readFileSync(CTL_FILE, 'utf8')).filter((c) => c && c.num); } catch (e) {}
+  const ctlNorm = (v) => { let n = String(v || '').replace(/\D/g, ''); if (n.startsWith('880') && n.length === 13) n = '0' + n.slice(3); return n; };
+  const firstUser = () => Object.keys(db.users).filter((n) => n !== CCTV_USER && n !== BOT)
     .sort((a, b) => (db.users[a].createdAt || 0) - (db.users[b].createdAt || 0))[0] || '';
-  const isOwner = (n, req) => !!n && (n === ownerNum() || (!!req && isLocal(req)));      // first user, or the app on this phone itself
+  const ownerNum = () => { if (!controllers.length) return firstUser(); const c = controllers.find((x) => db.users[x.num]); return c ? c.num : controllers[0].num; };
+  const isOwner = (n, req) => !!n && ((controllers.length ? controllers.some((c) => c.num === n) : n === firstUser()) || (!!req && isLocal(req)));      // a listed controller (or the first user if none listed), or the app on this phone itself
   const ownerHint = () => { const n = ownerNum(); return n.length > 6 ? n.slice(0, 4) + '***' + n.slice(-3) : ''; };
+  function ctlSet(res, d) {                       // POST { add: {num,name} } | { del: num } -- 127.0.0.1 only (the app on this phone)
+    if (d.add) {
+      const num = ctlNorm(d.add.num), name = String(d.add.name || '').trim().slice(0, 40);
+      if (num.length < 6 || num.length > 15) return fail(res, 400, 'bad number');
+      const c = controllers.find((x) => x.num === num);
+      if (c) c.name = name || c.name; else controllers.push({ num, name });
+    }
+    if (d.del) controllers = controllers.filter((x) => x.num !== ctlNorm(d.del));
+    fs.writeFile(CTL_FILE, JSON.stringify(controllers), () => {});
+    cfgChanged();
+    json(res, 200, { list: controllers, first: controllers.length ? '' : firstUser() });
+  }
   function cfgChanged() {
     camCfg.rev = Math.max(camCfg.rev + 1, Date.now());
     const sv = { holdV3: true }; CFG_SAVED.forEach((k) => { sv[k] = camCfg[k]; });
@@ -1473,6 +1491,12 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'scr/push') { scrPush(req, res, u); return true; }
     if (req.method === 'POST' && op === 'scr/state') { scrState(req, res); return true; }
     if (req.method === 'GET' && op === 'scr/poll') { scrPoll(req, res); return true; }
+    if (op === 'ctl') {
+      if (!isLocal(req)) { fail(res, 403, 'local only'); return true; }
+      if (req.method === 'GET') json(res, 200, { list: controllers, first: controllers.length ? '' : firstUser() });
+      else readJson(req, res, (d) => ctlSet(res, d));
+      return true;
+    }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
     if (req.method === 'GET' && op === 'cam/info') { camInfo(res, me, req); return true; }
