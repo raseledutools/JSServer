@@ -580,7 +580,7 @@ public class CameraService extends Service {
     private void clipLoop() {
         while (!stopped) {
             try {
-                Thread.sleep(500);
+                Thread.sleep(motionDet.sinceActivityMs() > 5000 ? 1000 : 500);   // quiet room: half the picture grabs
                 if (!clipOn || paused || !detActive()) {
                     synchronized (clipRing) { clipRing.clear(); }
                     continue;
@@ -775,12 +775,30 @@ public class CameraService extends Service {
                     try { detect(true); } catch (Throwable ignored) { } finally { checking.set(false); }
                 }
                 long el = SystemClock.elapsedRealtime() - t0;
-                if (el < 120) Thread.sleep(120 - el);
+                long gap = scanGapMs();
+                if (el < gap) Thread.sleep(gap - el);
             } catch (InterruptedException e) {
                 return;
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /** Pause between two person-only scans. Fast (8/s) while something moves or a person was just seen; a quiet room is only looked at
+     *  about once a second (the heavy model is what heats the phone and drains the battery); slower still when the phone is hot. */
+    private long scanGapMs() {
+        long gap = 120;
+        long now = SystemClock.elapsedRealtime();
+        if (motionDet.sinceActivityMs() > 5000 && now - lastMotionAt > 8000 && now - lastMotionPost > 8000) gap = 900;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                int th = pm == null ? 0 : pm.getCurrentThermalStatus();
+                if (th >= PowerManager.THERMAL_STATUS_SEVERE) gap = Math.max(gap, 1500);
+                else if (th >= PowerManager.THERMAL_STATUS_MODERATE) gap = Math.max(gap, 500);
+            }
+        } catch (Throwable ignored) { }
+        return gap;
     }
 
     /** scan = person-only mode (called by personLoop), else called after movement. */

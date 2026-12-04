@@ -51,6 +51,10 @@ final class MotionDetector {
         hits = 0;
     }
 
+    private volatile long lastActivity = 0;
+    /** Milliseconds since the picture last changed noticeably (a quiet room = a big number). */
+    long sinceActivityMs() { return System.currentTimeMillis() - lastActivity; }
+
     /** True when it is time to look at the next picture (so the caller can skip the work for the other frames). */
     boolean wantFrame() {
         if (!enabled) return false;
@@ -111,6 +115,7 @@ final class MotionDetector {
             // a flash of the whole picture (changed almost everywhere) is a light / exposure jump, not a person
             boolean motion = changed >= minCells && changed < CELLS * 0.85;
             boolean strong = motion && changed >= minCells * 2;          // big movement: no need to wait for a second picture
+            if (changed >= Math.max(3, minCells / 3)) lastActivity = System.currentTimeMillis();   // even a weak change: something is going on
             hits = motion ? hits + 1 : 0;
             if (hits >= 2 || strong) {                                    // two pictures in a row (or one clearly big change): ignores a single flicker
                 hits = 0;
