@@ -39,7 +39,6 @@ public class ChatActivity extends Activity {
     private static final int REQ_FILE = 21, REQ_PERM = 22, REQ_CAM = 23;
     private static final String PAGE_HOST = "raseledutools.github.io";
     private static final String PAGE_URL = "https://" + PAGE_HOST + "/telephone/";
-    private static final String SERVER_PASSWORD = "1111";
 
     /** true while this chat screen is alive and the server password was entered correctly. */
     static volatile boolean unlocked = false;
@@ -325,14 +324,14 @@ public class ChatActivity extends Activity {
 
     private void askServerPassword() {
         final EditText e = new EditText(this);
-        e.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         e.setHint("Password");
         new AlertDialog.Builder(this)
                 .setTitle("Server")
                 .setMessage("Server এ ঢুকতে password দিন")
                 .setView(e)
                 .setPositiveButton("ঢুকুন", (d, w) -> {
-                    if (SERVER_PASSWORD.equals(e.getText().toString().trim())) {
+                    if (ServerPass.check(this, e.getText().toString())) {
                         unlocked = true;
                         startActivity(new Intent(this, MainActivity.class));
                     } else {

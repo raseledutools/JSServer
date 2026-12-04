@@ -94,3 +94,12 @@ Controller (মালিক) থেকে ⋮ → **ফাইল সেভ ম�
 - **ডাটা** (`telephone.json` = মেসেজ/ইউজার/গ্রুপ, `cctv_people.json`, `cctv_emb.json`): প্রতি পরিবর্তনের ~৬ সেকেন্ডের মধ্যে **Firebase Realtime Database** (`jsserver/data/*`) এ কপি হয়। সার্ভার চালুর সময় Firebase নতুন হলে সেখান থেকে ফেরত নেয় (ফোন বদলালে/মুছলে সব ফিরে আসে)। মোড বদলের সময় Firebase লেখা যায় কি না দেখে মেসেজ দেয়।
 - Firebase Rules এ এটা লাগবে: `"jsserver": { ".read": "auth != null", ".write": "auth != null" }` (anonymous login যেমন RemoteService করে)।
 - `bot.json` (AI key) Firebase এ যায় না।
+
+## Server পাসওয়ার্ড = Controller PIN
+Server পেজে ঢোকার পাসওয়ার্ড আর Controller (ওয়েব পেজ) এর PIN এখন একই নম্বর। ডিফল্ট `1111` (`ServerPass.DEFAULT`)। Server পেজের সেটিংসে নম্বর বদলে \"পাসওয়ার্ড সেভ করুন\" চাপলে দুই জায়গাতেই নতুন নম্বর লাগবে।
+
+## Remote screen (Controller ফোনকে পুরো কন্ট্রোল করে)
+Server পেজের সেটিংসে দুটো আলাদা টগল (দুটোই ডিফল্টে বন্ধ):
+- **স্ক্রিন শেয়ার**: চাপলে Android নিজে \"স্ক্রিন রেকর্ড/কাস্ট\" অনুমতি চায় (একবার ফোনেই দিতে হয়)। তারপর অন্য অ্যাপ, হোম স্ক্রিন সহ পুরো স্ক্রিন Controller লাইভ দেখে (`ScreenShareService`, ছবি শুধু কেউ দেখলে তৈরি হয়)।
+- **Controller কে ইনপুট দিতে দিন**: টাচ, সোয়াইপ, লং-প্রেস, টাইপ, Back/Home/Recents/Notification/Lock। এর জন্য Accessibility → \"JS Server Remote Control\" একবার চালু করতে হয় (`ControlAccessibilityService`)।
+Controller: Telephone মেনু (⋮) → \"🖥 ফোন কন্ট্রোল\" (শুধু মালিক)। এন্ডপয়েন্ট: `/tel/scr/info`, `/tel/scr/frame`, `/tel/scr/input` (মালিক), আর `/tel/scr/push|state|poll` (শুধু 127.0.0.1)। ফোনের টগল বন্ধ থাকলে সার্ভার ও অ্যাপ দুই জায়গাতেই ইনপুট ফেলে দেয়। `ui.html` বদলেছে, তাই `raseledutools.github.io/telephone/index.html` এও কপি করুন।

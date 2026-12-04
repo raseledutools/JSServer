@@ -153,13 +153,14 @@ public class MainActivity extends Activity {
         remoteCb.setChecked(prefs.getBoolean("remote", false));
         set.addView(remoteCb, top(2));
 
-        final EditText pinEdit = field("PIN (পেজেও একই দিতে হবে)");
+        final EditText pinEdit = field("Server পাসওয়ার্ড = Controller PIN (ডিফল্ট 1111)");
         pinEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        pinEdit.setText(prefs.getString("remote_pin", ""));
+        pinEdit.setText(ServerPass.get(this));
         set.addView(pinEdit, top(6));
 
         remoteCb.setOnCheckedChangeListener((cb, on) -> {
             String pin = pinEdit.getText().toString().trim();
+            if (pin.isEmpty()) pin = ServerPass.DEFAULT;
             if (on && pin.length() < 4) {
                 toast("কমপক্ষে ৪ অক্ষরের PIN দিন");
                 remoteCb.setChecked(false);
@@ -179,6 +180,48 @@ public class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
             else startService(ri);
         }
+
+        set.addView(btn("পাসওয়ার্ড সেভ করুন", CARD, ACCENT, v -> {
+            String np = pinEdit.getText().toString().trim();
+            if (np.length() < 4) { toast("কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড দিন"); return; }
+            ServerPass.set(this, np);
+            toast("সেভ হয়েছে। Controller এও এই নম্বর দিতে হবে");
+        }), top(6));
+
+        // ---- remote screen: controller sees this screen live / touches it (both off until switched on here)
+        final CheckBox shareCb = check("স্ক্রিন শেয়ার (Controller লাইভ দেখবে)");
+        shareCb.setChecked(prefs.getBoolean("scr_share", false) && ScreenShareService.running());
+        final CheckBox inputCb = check("Controller কে ইনপুট দিতে দিন (টাচ, টাইপ, Back/Home)");
+        inputCb.setChecked(prefs.getBoolean("scr_input", false) && ControlAccessibilityService.enabled());
+        set.addView(shareCb, top(10));
+        set.addView(inputCb, top(2));
+        shareCb.setOnCheckedChangeListener((cb, on) -> {
+            prefs.edit().putBoolean("scr_share", on).apply();
+            if (on) {
+                startActivity(new Intent(this, ScreenShareActivity.class));          // Android asks for permission, then the service starts
+            } else if (prefs.getBoolean("scr_input", false)) {
+                ScreenShareService.start(this, 0, null);                              // input stays: restart without capture
+            } else {
+                ScreenShareService.stopAll(this);
+            }
+        });
+        inputCb.setOnCheckedChangeListener((cb, on) -> {
+            if (on && !ControlAccessibilityService.enabled()) {
+                prefs.edit().putBoolean("scr_input", false).apply();
+                inputCb.setChecked(false);
+                toast("Accessibility তে \"JS Server Remote Control\" চালু করে ফিরে এসে আবার টিক দিন");
+                startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                return;
+            }
+            prefs.edit().putBoolean("scr_input", on).apply();
+            if (on) {
+                ScreenShareService.start(this, 0, null);
+            } else if (!prefs.getBoolean("scr_share", false)) {
+                ScreenShareService.stopAll(this);
+            } else {
+                ScreenShareService.start(this, 0, null);                              // refresh the report
+            }
+        });
 
         autoCb = check("Wi-Fi তে অটো আপডেট");
         autoCb.setChecked(prefs.getBoolean("autoUpdate", true));

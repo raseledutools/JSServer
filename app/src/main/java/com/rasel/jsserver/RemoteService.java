@@ -180,8 +180,7 @@ public class RemoteService extends Service {
         }
         if (ts == 0 || ts == baseline) return;
         baseline = ts;
-        String pin = prefs.getString("remote_pin", "");
-        if (pin.isEmpty()) return;
+        String pin = ServerPass.get(this);               // same number as the Server page password (default 1111)
         if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) return; // wrong PIN: ignore
         final boolean off = "stop".equals(cur.optString("cmd", ""));
         new Thread(new Runnable() {

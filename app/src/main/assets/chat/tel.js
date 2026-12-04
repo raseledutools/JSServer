@@ -1339,6 +1339,109 @@ module.exports = function createTelephone(opt) {
     res.on('close', () => { cam.waiters.delete(w); clearTimeout(w.timer); });
   }
 
+  // ---------- Remote screen: the controller (owner) watches THIS phone's screen live and can touch / type on it ----------
+  // The app on this phone (ScreenShareService) pushes JPEG pictures of the screen to /tel/scr/push (127.0.0.1 only) while someone watches,
+  // and long-polls /tel/scr/poll (127.0.0.1 only) for input commands. Both switches (screen share, input) are set on THIS phone in the app;
+  // the controller can only use what the phone allows. Coordinates are 0..1 of the screen, so any viewer size works.
+  const scr = { jpg: null, seq: 0, at: 0, w: 0, h: 0, share: false, input: false, a11y: false, waiters: new Set(), pollers: new Set(), cmds: [], viewAt: 0, polledAt: 0, stateAt: 0 };
+  const SCR_STALE = 6000;
+  const scrLive = () => scr.share && !!scr.jpg && Date.now() - scr.at < SCR_STALE;
+  const scrWant = () => Date.now() - scr.viewAt < 8000;
+  const scrInputOk = () => scr.input && scr.a11y && Date.now() - scr.stateAt < 30000;
+  function scrPush(req, res, u) {
+    if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
+    const parts = []; let n = 0, bad = false;
+    req.on('data', (c) => { n += c.length; if (n > 3 * 1024 * 1024) { bad = true; req.destroy(); return; } parts.push(c); });
+    req.on('end', () => {
+      if (bad) return;
+      const jpg = Buffer.concat(parts);
+      if (jpg.length < 100) return fail(res, 400, 'jpeg');
+      scr.jpg = jpg; scr.seq++; scr.at = Date.now(); scr.share = true;
+      scr.w = Math.max(0, Math.min(10000, +u.searchParams.get('w') || scr.w));
+      scr.h = Math.max(0, Math.min(10000, +u.searchParams.get('h') || scr.h));
+      scr.waiters.forEach((w) => w());
+      json(res, 200, { ok: true, want: scrWant() });
+    });
+    req.on('error', () => {});
+  }
+  function scrState(req, res) {
+    if (!isLocal(req)) { req.resume(); return fail(res, 403, 'local only'); }
+    readJson(req, res, (d) => {
+      if (typeof d.share === 'boolean') { scr.share = d.share; if (!d.share) scr.jpg = null; }
+      if (typeof d.input === 'boolean') scr.input = d.input;
+      if (typeof d.a11y === 'boolean') scr.a11y = d.a11y;
+      if (d.w > 0) scr.w = Math.min(10000, +d.w);
+      if (d.h > 0) scr.h = Math.min(10000, +d.h);
+      scr.stateAt = Date.now();
+      scr.waiters.forEach((w) => w());
+      json(res, 200, { ok: true, want: scrWant() });
+    });
+  }
+  function scrPoll(req, res) {
+    if (!isLocal(req)) return fail(res, 403, 'local only');
+    scr.polledAt = Date.now();
+    const send = () => {
+      if (res.writableEnded) return;
+      scr.cmds = scr.cmds.filter((c) => Date.now() - c.at < 5000);
+      const out = scr.cmds.splice(0, 20).map((c) => c.d);
+      json(res, 200, { cmds: out, want: scrWant() });
+    };
+    if (scr.cmds.length) return send();
+    const w = () => { if (!scr.pollers.delete(w)) return; clearTimeout(w.timer); send(); };
+    w.timer = setTimeout(w, 15000);
+    scr.pollers.add(w);
+    res.on('close', () => { scr.pollers.delete(w); clearTimeout(w.timer); });
+  }
+  function scrInfo(res, me, req) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    json(res, 200, { app: Date.now() - scr.polledAt < 40000, share: scr.share, live: scrLive(), a11y: scr.a11y, inputAllowed: scr.input, input: scrInputOk(), w: scr.w, h: scr.h });
+  }
+  function scrFrame(req, res, me, u) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    scr.viewAt = Date.now();
+    const after = +u.searchParams.get('seq') || 0;
+    const send = () => {
+      if (res.writableEnded) return;
+      scr.viewAt = Date.now();
+      if (!scrLive()) { res.setHeader('Cache-Control', 'no-store'); return json(res, 200, { on: false, share: scr.share }); }
+      if (scr.seq === after) { res.writeHead(204, { 'Cache-Control': 'no-store', 'X-Seq': String(scr.seq) }); return res.end(); }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': scr.jpg.length, 'Cache-Control': 'no-store',
+        'X-Seq': String(scr.seq), 'X-W': String(scr.w), 'X-H': String(scr.h), 'Access-Control-Expose-Headers': 'X-Seq, X-W, X-H' });
+      res.end(scr.jpg);
+    };
+    if (!scrLive() || scr.seq !== after) return send();
+    const w = () => { if (!scr.waiters.delete(w)) return; clearTimeout(w.timer); send(); };
+    w.timer = setTimeout(w, 10000);
+    scr.waiters.add(w);
+    res.on('close', () => { scr.waiters.delete(w); clearTimeout(w.timer); });
+  }
+  const n01 = (v) => { v = +v; return isFinite(v) ? Math.max(0, Math.min(1, v)) : null; };
+  function scrInput(res, me, d, req) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    if (!scrInputOk()) return fail(res, 403, 'input off');             // the phone's own switch (and the accessibility permission) decide
+    let c = null;
+    const t = String(d.t || '');
+    if (t === 'tap' || t === 'long') {
+      const x = n01(d.x), y = n01(d.y);
+      if (x === null || y === null) return fail(res, 400, 'xy');
+      c = { t, x, y };
+    } else if (t === 'swipe') {
+      const x1 = n01(d.x1), y1 = n01(d.y1), x2 = n01(d.x2), y2 = n01(d.y2);
+      if ([x1, y1, x2, y2].some((v) => v === null)) return fail(res, 400, 'xy');
+      c = { t, x1, y1, x2, y2, ms: Math.max(50, Math.min(2000, Math.round(+d.ms || 250))) };
+    } else if (t === 'key') {
+      const k = String(d.k || '');
+      if (['back', 'home', 'recents', 'notif', 'lock'].indexOf(k) < 0) return fail(res, 400, 'key');
+      c = { t, k };
+    } else if (t === 'text') {
+      c = { t, s: String(d.s == null ? '' : d.s).slice(0, 500), del: !!d.del };
+    } else return fail(res, 400, 'cmd');
+    if (scr.cmds.length > 40) scr.cmds.shift();
+    scr.cmds.push({ at: Date.now(), d: c });
+    scr.pollers.forEach((w) => w());
+    json(res, 200, { ok: true });
+  }
+
   function handle(req, res) {
     const u = new URL(req.url, 'http://x');
     if (!u.pathname.startsWith('/tel/')) return false;
@@ -1356,9 +1459,15 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'GET' && op === 'cam/viewers') { if (!isLocal(req)) fail(res, 403, 'local only'); else { const t = cam.sent + cam.skipped; const cong = t ? cam.skipped / t : 0; cam.sent = 0; cam.skipped = 0; json(res, 200, { v: camViewers(), cong: Math.round(cong * 100) / 100 }); } return true; }
     if (req.method === 'GET' && op === 'cam/rtc/next') { rtcNext(req, res, u); return true; }
     if (req.method === 'POST' && op === 'cam/rtc/answer') { rtcAnswer(req, res); return true; }
+    if (req.method === 'POST' && op === 'scr/push') { scrPush(req, res, u); return true; }
+    if (req.method === 'POST' && op === 'scr/state') { scrState(req, res); return true; }
+    if (req.method === 'GET' && op === 'scr/poll') { scrPoll(req, res); return true; }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
     if (req.method === 'GET' && op === 'cam/info') { camInfo(res, me, req); return true; }
+    if (req.method === 'GET' && op === 'scr/info') { scrInfo(res, me, req); return true; }
+    if (req.method === 'GET' && op === 'scr/frame') { scrFrame(req, res, me, u); return true; }
+    if (req.method === 'POST' && op === 'scr/input') { readJson(req, res, (d) => scrInput(res, me, d, req)); return true; }
     if (req.method === 'GET' && op.startsWith('dltoken/')) { dltoken(req, res, me, decodeURIComponent(op.slice(8))); return true; }
     if ((req.method === 'GET' || req.method === 'HEAD') && op.startsWith('dlf/')) { dlf(req, res, me, decodeURIComponent(op.slice(4))); return true; }
     if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d, req)); return true; }

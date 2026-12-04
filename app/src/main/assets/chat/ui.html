@@ -980,6 +980,7 @@ function homeMenu() {
   d.btn('👥  New group', 'ghost', newGroup);
   d.btn('⭐  Starred messages', 'ghost', starredMenu);
   d.btn('📹  CC Camera (লাইভ দেখুন)', 'ghost', openCamera);
+  if (S.owner) d.btn('🖥  ফোন কন্ট্রোল (স্ক্রিন + ইনপুট)', 'ghost', openRemote);
   var camOk = false, camOn = false;
   if (window.JSApp && JSApp.camAvail) {
     try { camOk = JSApp.camAvail(); camOn = JSApp.camRunning(); } catch (e) {}
@@ -1579,6 +1580,109 @@ function openCamera() {
       });
   }
   run();
+}
+/* ---------- remote screen: watch the server phone's screen live and touch / type on it (owner only; the phone's own switches decide) ---------- */
+function openRemote() {
+  var alive = true, seq = 0, ctl = null, info = null, lastUrl = '', frameT = 0, infoT = 0, gotAt = 0, down = null;
+  var img = h('img', { class: 'camimg', alt: 'Phone screen', draggable: false });
+  img.style.maxWidth = '100%'; img.style.maxHeight = '100%'; img.style.touchAction = 'none'; img.style.userSelect = 'none'; img.style.visibility = 'hidden';
+  var msg = h('div', { class: 'cammsg', text: 'ফোনের স্ক্রিন খোঁজা হচ্ছে…' });
+  var stage = h('div', { class: 'camstage' }, img, msg);
+  var bar = h('div', { class: 'camctl' });
+  var info1 = h('div', { class: 'caminfo', text: '' });
+  var el = h('div', { class: 'full cam' });
+  var l = layer(el, function () { alive = false; clearTimeout(frameT); clearInterval(infoT); if (ctl) ctl.abort(); if (lastUrl) URL.revokeObjectURL(lastUrl); });
+  var txt = h('input', { type: 'text', placeholder: 'ফোনে টাইপ করুন…', maxlength: 200, 'aria-label': 'Type on phone' });
+  txt.style.cssText = 'flex:1;min-width:120px;padding:8px 12px;border-radius:18px;border:0;background:#ffffff1a;color:#fff;font-size:14px';
+  function cbtn(label, fn) { return h('button', { type: 'button', text: label, onclick: fn }); }
+  function say(t) { msg.textContent = t; msg.hidden = !t; img.style.visibility = t ? 'hidden' : 'visible'; }
+  function send(c) {
+    if (!base) return;
+    fetch(base + '/tel/scr/input', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(c), cache: 'no-store' })
+      .then(function (r) {
+        if (r.status === 401) { loggedOut(); return; }
+        if (r.status === 403) { toast('ফোনে \"ইনপুট দিতে দিন\" বন্ধ আছে (বা Accessibility চালু নেই)'); }
+      }).catch(function () {});
+  }
+  function key(k) { return function () { send({ t: 'key', k: k }); }; }
+  bar.appendChild(cbtn('◀ Back', key('back')));
+  bar.appendChild(cbtn('⬤ Home', key('home')));
+  bar.appendChild(cbtn('▢ Recents', key('recents')));
+  bar.appendChild(cbtn('🔔', key('notif')));
+  bar.appendChild(cbtn('🔒', key('lock')));
+  bar.appendChild(txt);
+  bar.appendChild(cbtn('পাঠান', function () { if (!txt.value) return; send({ t: 'text', s: txt.value }); txt.value = ''; }));
+  bar.appendChild(cbtn('⌫', function () { send({ t: 'text', s: '', del: true }); }));
+  txt.onkeydown = function (e) { if (e.key === 'Enter') { if (txt.value) send({ t: 'text', s: txt.value }); txt.value = ''; } };
+  add(el, [h('div', { class: 'camtop', text: '🖥 ফোন কন্ট্রোল' }), ib('close', 'Close', l.close, 'x'), stage, bar, h('div', { class: 'camfoot' }, info1)]);
+
+  function rel(e) {
+    var r = img.getBoundingClientRect();
+    return { x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) };
+  }
+  img.addEventListener('pointerdown', function (e) { e.preventDefault(); try { img.setPointerCapture(e.pointerId); } catch (x) {} var p = rel(e); down = { x: p.x, y: p.y, cx: e.clientX, cy: e.clientY, t: Date.now() }; });
+  img.addEventListener('pointerup', function (e) {
+    if (!down) return; e.preventDefault();
+    var p = rel(e), dt = Date.now() - down.t, dist = Math.hypot(e.clientX - down.cx, e.clientY - down.cy);
+    var d0 = down; down = null;
+    if (dist < 12) send({ t: dt > 550 ? 'long' : 'tap', x: d0.x, y: d0.y });
+    else send({ t: 'swipe', x1: d0.x, y1: d0.y, x2: p.x, y2: p.y, ms: Math.max(120, Math.min(1200, dt)) });
+  });
+  img.addEventListener('pointercancel', function () { down = null; });
+  img.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  function status() {
+    if (!alive || !base) return;
+    fetch(base + '/tel/scr/info', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' })
+      .then(function (r) { if (r.status === 401) { loggedOut(); throw 'stop'; } if (r.status === 404) throw 'old'; if (r.status === 403) throw 'owner'; return r.json(); })
+      .then(function (j) {
+        info = j;
+        info1.textContent = (j.live ? '🟢 লাইভ' : '⚪ স্ক্রিন বন্ধ') + ' · ' + (j.input ? 'ইনপুট চালু ✅' : j.inputAllowed ? 'Accessibility চালু নেই ⚠' : 'ইনপুট বন্ধ ❌');
+      })
+      .catch(function (e) {
+        if (e === 'old') say('সার্ভার ফোনের JS Server অ্যাপ আপডেট করে সার্ভার আবার চালু করুন।');
+        else if (e === 'owner') say('শুধু মালিক (Controller) পারবেন।');
+      });
+  }
+  function next(ms) { clearTimeout(frameT); if (alive) frameT = setTimeout(frame, ms); }
+  function frame() {
+    if (!alive || !base) return next(1500);
+    ctl = new AbortController();
+    var to = setTimeout(function () { ctl.abort(); }, 20000);
+    fetch(base + '/tel/scr/frame?seq=' + seq, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', signal: ctl.signal })
+      .then(function (r) {
+        clearTimeout(to);
+        if (r.status === 401) { loggedOut(); throw 'stop'; }
+        if (r.status === 404 || r.status === 403) throw 'wait';
+        if (r.status === 204) { var s0 = +r.headers.get('X-Seq'); if (s0) seq = s0; return null; }
+        if ((r.headers.get('Content-Type') || '').indexOf('image/jpeg') < 0) return r.json().catch(function () { return {}; }).then(function (j) { throw { off: true, j: j }; });
+        var s = +r.headers.get('X-Seq') || 0;
+        return r.blob().then(function (b) { return { b: b, s: s }; });
+      })
+      .then(function (f) {
+        if (!alive) return;
+        if (f) {
+          seq = f.s; gotAt = Date.now();
+          var u = URL.createObjectURL(f.b), old = lastUrl; lastUrl = u; img.src = u; if (old) setTimeout(function () { URL.revokeObjectURL(old); }, 500);
+          say('');
+        }
+        next(20);
+      })
+      .catch(function (e) {
+        clearTimeout(to);
+        if (!alive || e === 'stop') return;
+        if (e && e.off) {
+          seq = 0;
+          say(!info || !info.app ? 'ফোনের JS Server অ্যাপ সাড়া দিচ্ছে না।\nঅ্যাপ চালু আছে কিনা দেখুন।' : 'স্ক্রিন শেয়ার বন্ধ আছে।\nসার্ভার ফোনে Server পেজ → \"স্ক্রিন শেয়ার\" টিক দিন।');
+          return next(2000);
+        }
+        if (e === 'wait') { say('সার্ভার ফোনের JS Server অ্যাপ আপডেট করে সার্ভার আবার চালু করুন।'); return next(4000); }
+        if (!gotAt || Date.now() - gotAt > 6000) say('সংযোগ নেই, আবার চেষ্টা হচ্ছে…');
+        next(2000);
+      });
+  }
+  status(); infoT = setInterval(status, 3000);
+  frame();
 }
 function askText(title, value, okLabel, fn) {
   var d = dialog(title), inp = h('input', { type: 'text', value: value, maxlength: 40, 'aria-label': title });

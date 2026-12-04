@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_label">JS Server Remote Control</string>
+    <string name="a11y_desc">Controller ফোনকে এই ফোনে টাচ, সোয়াইপ, টাইপ ও Back/Home করতে দেয়। শুধু JS Server অ্যাপে \"Controller কে ইনপুট দিন\" অন থাকলে কাজ করে।</string>
+</resources>
