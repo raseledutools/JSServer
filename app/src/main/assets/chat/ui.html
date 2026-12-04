@@ -1015,12 +1015,13 @@ function helperMenu() {
       .then(function (r) { if (!r.ok) throw r.status; return r.json(); });
   }
   req().then(function (c) {
-    var d = dialog('🤖 Helper সেটিং', 'একটা সার্ভিস বেছে তার API key দিন। Helper কে লেখা মেসেজ ওই সার্ভিসে যায়।');
+    var d = dialog('🤖 Helper সেটিং', 'প্রথম ফ্রি সার্ভিসে key লাগে না। অন্যগুলোতে নিজের API key দিন। Helper কে লেখা মেসেজ বাইরের ওই সার্ভিসে যায়, গোপন কিছু লিখবেন না।');
     var url = h('input', { type: 'text', value: c.base, placeholder: 'API ঠিকানা', autocomplete: 'off', spellcheck: false });
     var model = h('input', { type: 'text', value: c.model, placeholder: 'model', autocomplete: 'off', spellcheck: false });
     var key = h('input', { type: 'password', placeholder: c.hasKey ? 'key সেভ আছে (বদলাতে নতুনটা দিন)' : 'API key এখানে দিন', autocomplete: 'off' });
     var on = h('input', { type: 'checkbox' }); on.checked = c.on;
-    var PRE = [['ChatGPT open model · Groq (free সীমা আছে)', 'https://api.groq.com/openai/v1', 'openai/gpt-oss-20b', /^gsk_/],
+    var PRE = [['ফ্রি · key লাগে না (Pollinations)', 'https://text.pollinations.ai/openai', 'gpt-oss-20b', /^$a/],
+      ['ChatGPT open model · Groq (free সীমা আছে)', 'https://api.groq.com/openai/v1', 'openai/gpt-oss-20b', /^gsk_/],
       ['Gemini (free সীমা আছে)', 'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-3.5-flash-lite', /^(AIza|AQ\.)/],
       ['ChatGPT mini · OpenAI (টাকা লাগে)', 'https://api.openai.com/v1', 'gpt-5.4-mini', /^sk-/]];
     PRE.forEach(function (p) { d.btn(p[0], 'ghost', function () { url.value = p[1]; model.value = p[2]; }, true); });
@@ -1035,8 +1036,8 @@ function helperMenu() {
       req({ base: url.value.trim(), model: model.value.trim(), key: key.value.trim(), on: on.checked }).then(function (r) {
         key.value = '';
         if (r.test === 'ok') { d.close(); toast('Helper চালু হয়েছে ✅'); }
-        else if (!r.hasKey) toast('API key দিন');
         else if (r.test) toast('সেভ হয়েছে, কিন্তু: ' + r.test);
+        else if (!r.hasKey && r.on) toast('API key দিন');
         else { d.close(); toast('সেভ হয়েছে'); }
       }).catch(function () { toast('সেভ হয়নি। ঠিকানা ও model দেখুন।'); });
     }, true);

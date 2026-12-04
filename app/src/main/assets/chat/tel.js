@@ -217,7 +217,9 @@ module.exports = function createTelephone(opt) {
   // ---- Helper: an AI assistant in the chat. The owner gives an API key of any "OpenAI compatible" service; the key stays
   // in bot.json on this phone (never sent to any app, not part of the Drive backup). Each person's chat with it is private.
   const BOT_FILE = path.join(DIR, 'bot.json');
-  const botCfg = { on: true, base: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-20b', key: '' };     // OpenAI's open model, free plan on Groq
+  const KEYLESS = 'https://text.pollinations.ai/openai';          // free public service that answers without any key (default)
+  const botCfg = { on: true, base: KEYLESS, model: 'gpt-oss-20b', key: '' };
+  const ready = () => !!botCfg.key || botCfg.base === KEYLESS;
   try { Object.assign(botCfg, JSON.parse(fs.readFileSync(BOT_FILE, 'utf8'))); } catch (e) {}
   const botBusy = new Set();
   const botUsed = new Map();        // number -> [times]
@@ -232,7 +234,7 @@ module.exports = function createTelephone(opt) {
       try { u = new URL(cfg.base.replace(/\/+$/, '') + '/chat/completions'); } catch (e) { return reject(new Error('url')); }
       const body = Buffer.from(JSON.stringify({ model: cfg.model, messages }));
       const lib = u.protocol === 'http:' ? require('http') : require('https');
-      const r = lib.request(u, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json', 'Content-Length': body.length } }, (res) => {
+      const r = lib.request(u, { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json', 'Content-Length': body.length }, cfg.key ? { Authorization: 'Bearer ' + cfg.key } : {}) }, (res) => {
         const parts = []; let size = 0;
         res.on('data', (c) => { size += c.length; if (size > 1000000) r.destroy(new Error('too big')); else parts.push(c); });
         res.on('error', reject);
@@ -260,7 +262,7 @@ module.exports = function createTelephone(opt) {
     if (!last || last.from !== who) return;
     chat.forEach((m) => { if (m.from === who && m.read.indexOf(BOT) < 0) { m.dl.push(BOT); m.read.push(BOT); touch(m); } });
     if (!botCfg.on) return botSay(who, 'Helper এখন বন্ধ আছে।');
-    if (!botCfg.key) return botSay(who, 'Helper এখনো চালু হয়নি। মালিককে মেনু → "🤖 Helper সেটিং" থেকে API key দিতে বলুন।');
+    if (!ready()) return botSay(who, 'Helper এখনো চালু হয়নি। মালিককে মেনু → "🤖 Helper সেটিং" থেকে API key দিতে বলুন।');
     if (!last.text) return botSay(who, 'আমি এখন শুধু লেখা পড়তে পারি। লিখে পাঠান।');
     const now = Date.now(), used = (botUsed.get(who) || []).filter((t) => now - t < 600000);
     if (used.length >= 20) return botSay(who, 'অনেক প্রশ্ন হয়ে গেছে। কয়েক মিনিট পরে আবার লিখুন।');
@@ -296,7 +298,7 @@ module.exports = function createTelephone(opt) {
     Object.assign(botCfg, { base, model, on: d.on !== false });
     if (key) botCfg.key = key;
     try { fs.writeFileSync(BOT_FILE, JSON.stringify(botCfg), { mode: 0o600 }); } catch (e) { return fail(res, 500, 'disk'); }
-    if (!botCfg.key || !botCfg.on) return json(res, 200, Object.assign(botInfo(), { test: '' }));
+    if (!ready() || !botCfg.on) return json(res, 200, Object.assign(botInfo(), { test: '' }));
     askAI(botCfg, [{ role: 'user', content: 'Say OK' }]).then(() => json(res, 200, Object.assign(botInfo(), { test: 'ok' })),
       (e) => json(res, 200, Object.assign(botInfo(), { test: botWhy(e) })));
   }
