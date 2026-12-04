@@ -217,7 +217,7 @@ module.exports = function createTelephone(opt) {
   // ---- Helper: an AI assistant in the chat. The owner gives an API key of any "OpenAI compatible" service; the key stays
   // in bot.json on this phone (never sent to any app, not part of the Drive backup). Each person's chat with it is private.
   const BOT_FILE = path.join(DIR, 'bot.json');
-  const botCfg = { on: true, base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.5-flash-lite', key: '' };
+  const botCfg = { on: true, base: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-20b', key: '' };     // OpenAI's open model, free plan on Groq
   try { Object.assign(botCfg, JSON.parse(fs.readFileSync(BOT_FILE, 'utf8'))); } catch (e) {}
   const botBusy = new Set();
   const botUsed = new Map();        // number -> [times]

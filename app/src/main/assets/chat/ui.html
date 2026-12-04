@@ -1020,11 +1020,14 @@ function helperMenu() {
     var model = h('input', { type: 'text', value: c.model, placeholder: 'model', autocomplete: 'off', spellcheck: false });
     var key = h('input', { type: 'password', placeholder: c.hasKey ? 'key সেভ আছে (বদলাতে নতুনটা দিন)' : 'API key এখানে দিন', autocomplete: 'off' });
     var on = h('input', { type: 'checkbox' }); on.checked = c.on;
-    [['Gemini (free সীমা আছে)', 'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-3.5-flash-lite'],
-     ['Groq (free সীমা আছে)', 'https://api.groq.com/openai/v1', 'openai/gpt-oss-20b'],
-     ['ChatGPT mini (টাকা লাগে)', 'https://api.openai.com/v1', 'gpt-5.4-mini']].forEach(function (p) {
-      d.btn(p[0], 'ghost', function () { url.value = p[1]; model.value = p[2]; }, true);
-    });
+    var PRE = [['ChatGPT open model · Groq (free সীমা আছে)', 'https://api.groq.com/openai/v1', 'openai/gpt-oss-20b', /^gsk_/],
+      ['Gemini (free সীমা আছে)', 'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-3.5-flash-lite', /^(AIza|AQ\.)/],
+      ['ChatGPT mini · OpenAI (টাকা লাগে)', 'https://api.openai.com/v1', 'gpt-5.4-mini', /^sk-/]];
+    PRE.forEach(function (p) { d.btn(p[0], 'ghost', function () { url.value = p[1]; model.value = p[2]; }, true); });
+    key.oninput = function () {                         // pasting a key picks its service by itself
+      var v = key.value.trim();
+      PRE.forEach(function (p) { if (p[3].test(v) && url.value !== p[1]) { url.value = p[1]; model.value = p[2]; toast(p[0] + ' বেছে নেওয়া হলো'); } });
+    };
     d.add(url).add(model).add(key);
     d.add(h('label', { class: 'smrow' }, h('span', { class: 'sml' }, h('b', { text: 'Helper চালু' })), h('span', { class: 'smsw' }, on, h('i'))));
     d.btn('সেভ ও পরীক্ষা', 'primary', function () {
