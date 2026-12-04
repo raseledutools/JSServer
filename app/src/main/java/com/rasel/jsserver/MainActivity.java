@@ -60,6 +60,8 @@ public class MainActivity extends Activity {
     private TextView scrNote;
     private boolean syncScr = false;
     private Button updBtn;
+    private Button modeSrv, modeOff, modeBoth;           // server / CCTV mode buttons
+    private TextView modeNote;
     private Updater.Release latest;
     private boolean latestNewer = false;
     private boolean pendingUpdateTap = false;
@@ -254,6 +256,17 @@ public class MainActivity extends Activity {
         set.addView(autoCb, top(2));
         root.addView(set, lp());
 
+        // ---- server / CCTV mode: only server (CCTV off) / everything off / server + CCTV both on
+        root.addView(section("সার্ভার ও CCTV"), top(22));
+        modeSrv = btn("🖥 শুধু সার্ভার চালু (CCTV বন্ধ)", CARD, FG, v -> setCctvMode(1));
+        modeOff = btn("⏻ সার্ভার বন্ধ (CCTV-ও বন্ধ)", CARD, FG, v -> setCctvMode(0));
+        modeBoth = btn("🖥📹 সার্ভার + CCTV দুটোই চালু", CARD, FG, v -> setCctvMode(2));
+        modeNote = text("", 12, MUTED, false);
+        root.addView(modeSrv, lp());
+        root.addView(modeOff, top(8));
+        root.addView(modeBoth, top(8));
+        root.addView(modeNote, top(6));
+
         // ---- actions
         root.addView(section("অ্যাকশন"), top(22));
         root.addView(btn("Telephone সার্ভার চালু (পেজে লিংক যাবে)", ACCENT, BG, v -> startTelephone()), lp());
@@ -359,6 +372,46 @@ public class MainActivity extends Activity {
             lastSig = "";
             refresh();
         }, wasRunning ? 700 : 0);
+    }
+
+    /** Server / CCTV mode: 0 = everything off, 1 = server on + CCTV off, 2 = server and CCTV both on. */
+    private void setCctvMode(final int mode) {
+        if (mode == 0) {
+            stopCctv();
+            stopServer();
+            toast("সার্ভার ও CCTV বন্ধ");
+            return;
+        }
+        io.execute(() -> {
+            final boolean up = Slots.slotOf(this, "chat") >= 0 && Slots.portOpen(Slots.portOf(this, "chat", 0));
+            runOnUiThread(() -> {
+                if (!up) startTelephone();
+                if (mode == 1) {
+                    stopCctv();
+                    toast("সার্ভার চালু, CCTV বন্ধ");
+                } else {
+                    toast(up ? "CCTV চালু হচ্ছে…" : "সার্ভার চালু হচ্ছে, তারপর CCTV…");
+                    h.postDelayed(this::startCctv, up ? 300 : 7000);       // the camera needs the server to be there first
+                }
+                h.postDelayed(this::refresh, 1200);
+            });
+        });
+    }
+
+    private void stopCctv() {
+        try {
+            startService(new Intent(this, CameraService.class).setAction(CameraService.ACTION_STOP));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void startCctv() {
+        if (CameraService.running) return;
+        try {
+            startActivity(new Intent(this, CamStartActivity.class).putExtra("front", false).putExtra("rtc", true));
+        } catch (Throwable e) {
+            toast("CCTV চালু করা যায়নি");
+        }
     }
 
     /** Stops every running server. */
@@ -674,6 +727,12 @@ public class MainActivity extends Activity {
             status.setText(sb.toString() + (live > 0 ? "\n\n(কার্ডে ট্যাপ করলে লিংক কপি হবে)" : ""));
         }
 
+        boolean srvUp = Boolean.TRUE.equals(up.get("chat")), camUp = CameraService.running;
+        styleMode(modeSrv, srvUp && !camUp);
+        styleMode(modeOff, !srvUp && !camUp);
+        styleMode(modeBoth, srvUp && camUp);
+        if (modeNote != null) modeNote.setText("এখন: " + (srvUp ? "সার্ভার চালু" : "সার্ভার বন্ধ") + " · " + (camUp ? "CCTV চালু" : "CCTV বন্ধ"));
+
         List<String> names = ServerStore.list(this);
         String sig = names + "|" + up + "|" + starting;
         if (sig.equals(lastSig)) return;
@@ -785,6 +844,12 @@ public class MainActivity extends Activity {
         b.setBackground(ripple(bg, 12));
         b.setOnClickListener(l);
         return b;
+    }
+
+    private void styleMode(Button b, boolean on) {
+        if (b == null) return;
+        b.setBackground(ripple(on ? ACCENT : CARD, 12));
+        b.setTextColor(on ? BG : FG);
     }
 
     /** small button for the server rows */

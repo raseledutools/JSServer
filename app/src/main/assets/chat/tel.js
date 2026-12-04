@@ -960,13 +960,14 @@ module.exports = function createTelephone(opt) {
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'voice', 'voiceText', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'voice', 'voiceText', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe', 'sfVoice', 'sfClip', 'sfFlash', 'sfSiren', 'sfBox', 'sfFast'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
     motion: true, motionTorch: true, motionSens: 'mid', motionHold: 3, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion',
     dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left',
     stranger: false, voice: false, voiceText: '', lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
-    photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false, batterySafe: false };
+    photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false, batterySafe: false,
+    sfVoice: false, sfClip: true, sfFlash: false, sfSiren: true, sfBox: false, sfFast: false };      // battery safe mode options (owner switches)
   const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
@@ -1007,7 +1008,7 @@ module.exports = function createTelephone(opt) {
   function cfgSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
-    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'voice', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe'].forEach(flag);
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'voice', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe', 'sfVoice', 'sfClip', 'sfFlash', 'sfSiren', 'sfBox', 'sfFast'].forEach(flag);
     if (d.lineDir === 'lr' || d.lineDir === 'rl') camCfg.lineDir = d.lineDir;
     if (typeof d.loiterSecs === 'number' && d.loiterSecs >= 5 && d.loiterSecs <= 300) camCfg.loiterSecs = Math.round(d.loiterSecs);
     if (['left', 'center', 'right'].indexOf(d.zonePart) >= 0) camCfg.zonePart = d.zonePart;
@@ -1154,18 +1155,19 @@ module.exports = function createTelephone(opt) {
     if (!ensureCctv()) { req.resume(); return fail(res, 409, 'no users yet'); }
     lastMsgAt[kind] = now;
     lastMotionMsg = now;
-    const isAlert = kind !== 'sys' && kind !== 'extra' && kind !== 'known';        // known = an allowed person: a normal photo message, no siren
+    const isAlert = kind !== 'sys' && kind !== 'extra' && kind !== 'known';
+    const noSiren = !!camCfg.batterySafe && !camCfg.sfSiren;                     // battery safe mode option: no siren on the controller phones        // known = an allowed person: a normal photo message, no siren
     const n = Math.max(0, Math.min(30, parseInt(u.searchParams.get('n'), 10) || 0));
     const text = kind === 'extra' ? '📷' : kind === 'known' ? alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120)).replace('🚨 CCTV:', 'CCTV:') : alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120));
     const embs = parseEmbHeader(req);
-    const sendText = () => { const m = { from: CCTV_USER, to: CCTV, type: 'text', text, alert: isAlert }; addMsg(m); json(res, 200, { ok: true, id: m.id }); };
+    const sendText = () => { const m = { from: CCTV_USER, to: CCTV, type: 'text', text, alert: isAlert, nosiren: noSiren }; addMsg(m); json(res, 200, { ok: true, id: m.id }); };
     if (String(req.headers['content-type'] || '').indexOf('image/') !== 0) {
       return readJson(req, res, () => sendText());
     }
     opt.receive(req, res, 'cctv-' + now + '.jpg', (file) => {
       if (!file.image) { opt.removeFile(file.stored); return sendText(); }        // not a picture after all: text only
       delete file.image;
-      const m = { from: CCTV_USER, to: CCTV, type: 'image', text, file, alert: isAlert };
+      const m = { from: CCTV_USER, to: CCTV, type: 'image', text, file, alert: isAlert, nosiren: noSiren };
       if (embs.length) m.person = true;                                           // the photo can be named / allowed (long press)
       addMsg(m);
       if (embs.length) rememberEmb(m.id, embs);

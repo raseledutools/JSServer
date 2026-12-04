@@ -1436,6 +1436,16 @@ function openCamera() {
     vt.inp.maxLength = 300;
     add(panel, [
       h('div', { class: 'phead' }, h('b', { text: '⚙️ CCTV সেটিং' }), h('button', { type: 'button', class: 'pclose', 'aria-label': 'Close', text: '✕', onclick: closePanel })),
+      seg('📹 CCTV মোড (একটাই চালু)', 'নরমাল = লাইভ ভিডিও + সব ফিচার। ব্যাটারি সেফ = লাইভ বন্ধ, শুধু মানুষ ধরলে ছবি পাঠায় (কম ব্যাটারি)',
+        [['normal', '📹 নরমাল মোড'], ['safe', '🔋 ব্যাটারি সেফ']], cfg.batterySafe ? 'safe' : 'normal',
+        function (m) { if ((m === 'safe') !== !!cfg.batterySafe) { safeSwitch(); setTimeout(buildPanel, 700); } }),
+      cfg.batterySafe ? sec('🔋 ব্যাটারি সেফ মোড অপশন') : null,
+      cfg.batterySafe ? sw('🔊 ভয়েস সতর্কতা', 'sfVoice', 'মানুষ ধরলে সার্ভার ফোন নিজে জোরে সতর্কবাণী বলবে (ব্যাটারি একটু বেশি লাগে)। কথা বদলাতে নরমাল মোডের সেটিং দেখুন') : null,
+      cfg.batterySafe ? sw('🎞 ভিডিও ক্লিপ', 'sfClip', 'আগের ৫ + পরের ৫ সেকেন্ডের ক্লিপ CCTV গ্রুপে যাবে। বন্ধ থাকলে শুধু ছবি') : null,
+      cfg.batterySafe ? sw('💡 ফ্ল্যাশ', 'sfFlash', 'মানুষ ধরলে ক্যামেরা ফোনের ফ্ল্যাশ জ্বলবে, কিছুক্ষণ পর নিভবে') : null,
+      cfg.batterySafe ? sw('🚨 ফোনে সাইরেন', 'sfSiren', 'অ্যালার্ম এলে আপনার কন্ট্রোলার ফোনে সাইরেন বাজবে। বন্ধ থাকলে শুধু নোটিফিকেশন ও ছবি আসবে') : null,
+      cfg.batterySafe ? sw('🟥 রেড মার্ক ছবি', 'sfBox', 'মানুষের চারপাশে লাল বক্স + তারিখ-সময় বসিয়ে ছবি পাঠাবে') : null,
+      cfg.batterySafe ? sw('⚡ হাই ডিটেকশন (ফাস্ট রেসপন্স)', 'sfFast', 'বেশি সেনসিটিভ ও দ্রুত চেক করবে, ক্লিপ-ফ্রেমও ঘন হবে। ব্যাটারি বেশি খরচ হয়') : null,
       sec('ক্যামেরা'),
       seg('শেয়ারের ধরন', 'ক্যামেরা ফোন এখন যেভাবে ছবি পাঠাচ্ছে। বদলাতে চাপুন (কয়েক সেকেন্ড লাগে)।',
         [['rtc', 'WebRTC (স্মুথ ভিডিও)'], ['jpeg', 'JPEG (ছবি, ধীর নেটে ভালো)']], rtc ? 'rtc' : 'jpeg', function (m) { closePanel(); setMode(m); }),

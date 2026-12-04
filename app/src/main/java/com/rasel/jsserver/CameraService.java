@@ -101,6 +101,7 @@ public class CameraService extends Service {
     private Thread safeThread;
     private final Object safeWake = new Object();
     private volatile boolean motionPending = false;
+    private volatile boolean sfFast = false;              // safe mode option: high detection / fast response (checks more often, more sensitive)
     private volatile long clipAt = 0, clipDueAt = 0;      // safe mode: when the alert was, when its 5 s 'after' part is complete
     private volatile int cfgCode = 0;
     private volatile boolean serverGone = false;
@@ -544,10 +545,17 @@ public class CameraService extends Service {
         motionHold = Math.max(3, Math.min(300, j.optInt("motionHold", 3)));
         motionPerson = j.optBoolean("motionPerson", true);
         motionPhoto = j.optBoolean("motionPhoto", true);
-        if (safe) {                                   // battery safe mode: only 'person -> photo + clip', nothing else runs
-            voiceWarn = false; motionTorchWanted = false; photoMulti = false; photoBox = false; clipOn = true;
+        if (safe) {                                   // battery safe mode: 'person -> photo (+ clip)'; the extras are owner options (sf*)
+            voiceWarn = j.optBoolean("sfVoice", false);
+            if (voiceWarn) VoiceWarn.prepare(getApplicationContext());
+            motionTorchWanted = j.optBoolean("sfFlash", false);
+            photoBox = j.optBoolean("sfBox", false);
+            clipOn = j.optBoolean("sfClip", true);
+            sfFast = j.optBoolean("sfFast", false);
+            photoMulti = false;
             motionPerson = true; motionPhoto = true; detPerson = false; detOn = true;
             loiter = false; lineCross = false; objAnimal = false; objVehicle = false; objBag = false; devWarn = false;
+            if (sfFast) { detSens = "high"; motionDet.setSensitivity("high"); gapMs = Math.min(gapMs, 15000L); }
             motionDet.setEnabled(detActive());
             on = true;
         }
@@ -1357,7 +1365,7 @@ public class CameraService extends Service {
                     if (!night && m < 45) applyNight(true);
                     else if (night && m > 70) applyNight(false);
                     boolean hot = now - lastMotionAt < 10000 || motionDet.sinceActivityMs() < 3000 || clipDueAt > 0;
-                    if (now - lastRingAt >= (hot ? 250 : 1000)) { lastRingAt = now; safeRing(); }      // the last seconds, for the clip
+                    if (now - lastRingAt >= (hot ? (sfFast ? 120 : 250) : (sfFast ? 500 : 1000))) { lastRingAt = now; safeRing(); }      // the last seconds, for the clip
                     if (motionPending) {
                         motionPending = false;
                         lastCheck = SystemClock.elapsedRealtime();
@@ -1372,8 +1380,14 @@ public class CameraService extends Service {
                     }
                 }
                 now = SystemClock.elapsedRealtime();
+                if (motionTorchActive && now - torchOnAt > motionHold * 1000L) {      // flash option: light off again after the hold time
+                    motionTorchActive = false;
+                    torchOffAt = now;
+                    JSONObject lc = lastCfg;
+                    if (lc != null) applyCfg(lc);
+                }
                 if (now - lastFreeze >= 180000) { lastFreeze = now; freezeOthers(); }
-                long tick = active && (now - lastMotionAt < 10000 || clipDueAt > 0) ? 250 : 1000;
+                long tick = active && (now - lastMotionAt < 10000 || clipDueAt > 0 || motionTorchActive) ? (sfFast ? 120 : 250) : (sfFast ? 400 : 1000);
                 synchronized (safeWake) { if (!motionPending && !stopped && loopGen == lg) safeWake.wait(tick); }
             } catch (InterruptedException e) {
                 return;
