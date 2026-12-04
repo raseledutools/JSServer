@@ -153,7 +153,7 @@
   .dlg > button { display:block; width:100%; padding:12px 14px; border-radius:12px; margin-top:6px; font-size:15px; }
   .b-ghost { background:#ffffff0a; } .b-primary { background:var(--accent); color:var(--bg); font-weight:700; text-align:center !important; }
   .b-outline { border:1px solid var(--line) !important; text-align:center !important; } .b-red { background:var(--red); color:#fff; font-weight:700; text-align:center !important; }
-  .dlg input[type=text], .dlg textarea { width:100%; padding:11px 14px; border-radius:12px; border:1px solid var(--line); background:var(--bg); margin:4px 0; resize:none; }
+  .dlg input[type=text], .dlg input[type=password], .dlg textarea { width:100%; padding:11px 14px; border-radius:12px; border:1px solid var(--line); background:var(--bg); margin:4px 0; resize:none; }
   .emo { display:flex; justify-content:center; flex-wrap:wrap; } .emo button { font-size:26px; padding:6px 9px; border-radius:10px; }
   .picklist { max-height:260px; overflow-y:auto; }
   .picklist > * { display:flex; align-items:center; gap:12px; width:100%; padding:6px 4px; font-size:15px; cursor:pointer; }
@@ -938,8 +938,8 @@ function people() {
 function matches(n, q) { return !q || (nameOf(n) + ' ' + n).toLowerCase().indexOf(q) >= 0; }
 function userRow(n, calls) {
   return h('div', { class: 'row', tabindex: 0, onclick: function () { openChat(n); } }, avatar(n, 50),
-    h('div', { class: 'grow' }, h('div', { class: 'nm ell', text: nameOf(n) }), h('div', { class: 'l2', text: S.users[n] && S.users[n].name ? pretty(n) : 'On Telephone' })),
-    calls ? [ib('video', 'Video call', function (e) { e.stopPropagation(); openChat(n); startCall(n, true); }),
+    h('div', { class: 'grow' }, h('div', { class: 'nm ell', text: nameOf(n) }), h('div', { class: 'l2', text: n === 'helper' ? 'AI সহকারী' : S.users[n] && S.users[n].name ? pretty(n) : 'On Telephone' })),
+    calls && n !== 'helper' ? [ib('video', 'Video call', function (e) { e.stopPropagation(); openChat(n); startCall(n, true); }),
              ib('phone', 'Voice call', function (e) { e.stopPropagation(); openChat(n); startCall(n, false); })] : null);
 }
 function contactRows(list) {
@@ -987,6 +987,8 @@ function homeMenu() {
   if (window.JSApp && JSApp.remoteCamSetup && camOk) {
     d.btn('🔓  দূর থেকে ক্যামেরা চালুর অনুমতি' + (JSApp.remoteCamReady() ? ' ✅' : ' (দিতে হবে)'), 'ghost', function () { JSApp.remoteCamSetup(); });
   }
+  if (S.users.helper) d.btn('🤖  Helper এর সাথে চ্যাট', 'ghost', function () { openChat('helper'); });
+  if (S.owner) d.btn('⚙  Helper সেটিং (AI)', 'ghost', helperMenu);
   if (S.owner || window.JSApp) d.btn('📦  ফাইল সেভ মোড', 'ghost', storageMenu);
   d.btn('✏  Change my name', 'ghost', function () {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
@@ -1005,6 +1007,38 @@ function homeMenu() {
   if (window.JSApp) d.btn('🖥  Server', 'ghost', function () { JSApp.openServer(); });
   d.btn('🚪  Log out', 'red', logout);
   d.btn('Close', 'outline', function () {});
+}
+/* Helper (AI) settings: owner only; the key is kept on the server phone and never comes back to any screen */
+function helperMenu() {
+  function req(body) {
+    return fetch(base + '/tel/bot', { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw r.status; return r.json(); });
+  }
+  req().then(function (c) {
+    var d = dialog('🤖 Helper সেটিং', 'একটা সার্ভিস বেছে তার API key দিন। Helper কে লেখা মেসেজ ওই সার্ভিসে যায়।');
+    var url = h('input', { type: 'text', value: c.base, placeholder: 'API ঠিকানা', autocomplete: 'off', spellcheck: false });
+    var model = h('input', { type: 'text', value: c.model, placeholder: 'model', autocomplete: 'off', spellcheck: false });
+    var key = h('input', { type: 'password', placeholder: c.hasKey ? 'key সেভ আছে (বদলাতে নতুনটা দিন)' : 'API key এখানে দিন', autocomplete: 'off' });
+    var on = h('input', { type: 'checkbox' }); on.checked = c.on;
+    [['Gemini (free সীমা আছে)', 'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-3.5-flash-lite'],
+     ['Groq (free সীমা আছে)', 'https://api.groq.com/openai/v1', 'openai/gpt-oss-20b'],
+     ['ChatGPT mini (টাকা লাগে)', 'https://api.openai.com/v1', 'gpt-5.4-mini']].forEach(function (p) {
+      d.btn(p[0], 'ghost', function () { url.value = p[1]; model.value = p[2]; }, true);
+    });
+    d.add(url).add(model).add(key);
+    d.add(h('label', { class: 'smrow' }, h('span', { class: 'sml' }, h('b', { text: 'Helper চালু' })), h('span', { class: 'smsw' }, on, h('i'))));
+    d.btn('সেভ ও পরীক্ষা', 'primary', function () {
+      toast('পরীক্ষা হচ্ছে…');
+      req({ base: url.value.trim(), model: model.value.trim(), key: key.value.trim(), on: on.checked }).then(function (r) {
+        key.value = '';
+        if (r.test === 'ok') { d.close(); toast('Helper চালু হয়েছে ✅'); }
+        else if (!r.hasKey) toast('API key দিন');
+        else if (r.test) toast('সেভ হয়েছে, কিন্তু: ' + r.test);
+        else { d.close(); toast('সেভ হয়েছে'); }
+      }).catch(function () { toast('সেভ হয়নি। ঠিকানা ও model দেখুন।'); });
+    }, true);
+    d.btn('Close', 'outline', function () {});
+  }).catch(function (e) { toast(e === 404 ? 'সার্ভার ফোনে সার্ভার একবার বন্ধ করে আবার চালু করুন' : 'সেটিং খোলা যায়নি'); });
 }
 /* where files live - only the owner sees this; the choice is kept on the server phone and applies to everybody */
 function storageMenu() {
@@ -1552,7 +1586,7 @@ function renderChat() {
   var head = h('div', { class: 'chead' }, ib('back', 'Back', back), headAv,
     h('div', { class: 'grow', onclick: function () { if (isGroup(p)) groupInfo(p); } }, headName, headSub),
     isGroup(p) ? ib('people', 'Group info', function () { groupInfo(p); })
-      : [ib('video', 'Video call', function () { startCall(p, true); }), ib('phone', 'Voice call', function () { startCall(p, false); })],
+      : p === 'helper' ? null : [ib('video', 'Video call', function () { startCall(p, true); }), ib('phone', 'Voice call', function () { startCall(p, false); })],
     ib('more', 'Chat menu', function () { chatMenu(p); }));
   var msgs = h('div', { id: 'msgs' });
   var upInfo = h('span', { class: 'grow' }), up = h('div', { class: 'strip', hidden: true }, upInfo);

@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const MAIN = 'g_main';              // the old public "Group Chat": every member is in it
 const CCTV = 'g_cctv';              // CCTV recordings of the CC camera land here (posted by the pseudo user below)
 const CCTV_USER = 'cctv';
+const BOT = 'helper';                // the AI assistant everybody can chat with (pseudo user)
 const MAX_KEEP = 3000;
 const DAY = 24 * 3600 * 1000;
 
@@ -201,15 +202,105 @@ module.exports = function createTelephone(opt) {
     if (db.msgs.length > MAX_KEEP) db.msgs.splice(0, db.msgs.length - MAX_KEEP).forEach((x) => dropFile(x.file, true));
     typing.delete(m.to + '|' + m.from);
     touch(m);
+    if (m.to === BOT && m.from !== BOT && m.type !== 'call') setImmediate(() => botAnswer(m.from));
     return m;
   }
 
   function target(me, to) {        // a chat the user may write to
     to = String(to || '');
     if (isGroup(to)) return inGroup(group(to), me) ? to : '';
+    if (to === BOT) return user(BOT) ? BOT : '';
     const n = normNum(to);
     return n && n !== me ? n : '';
   }
+
+  // ---- Helper: an AI assistant in the chat. The owner gives an API key of any "OpenAI compatible" service; the key stays
+  // in bot.json on this phone (never sent to any app, not part of the Drive backup). Each person's chat with it is private.
+  const BOT_FILE = path.join(DIR, 'bot.json');
+  const botCfg = { on: true, base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.5-flash-lite', key: '' };
+  try { Object.assign(botCfg, JSON.parse(fs.readFileSync(BOT_FILE, 'utf8'))); } catch (e) {}
+  const botBusy = new Set();
+  const botUsed = new Map();        // number -> [times]
+  function ensureBot() {            // only beside real people: an otherwise empty database must stay 'empty' (auto restore)
+    if (db.users[BOT] || !Object.keys(db.users).some((n) => n !== BOT && n !== CCTV_USER)) return;
+    db.users[BOT] = { name: 'Helper 🤖', salt: '', hash: '', tokens: [], createdAt: Date.now(), seen: 0 };
+    changed();
+  }
+  function askAI(cfg, messages) {
+    return new Promise((resolve, reject) => {
+      let u;
+      try { u = new URL(cfg.base.replace(/\/+$/, '') + '/chat/completions'); } catch (e) { return reject(new Error('url')); }
+      const body = Buffer.from(JSON.stringify({ model: cfg.model, messages }));
+      const lib = u.protocol === 'http:' ? require('http') : require('https');
+      const r = lib.request(u, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json', 'Content-Length': body.length } }, (res) => {
+        const parts = []; let size = 0;
+        res.on('data', (c) => { size += c.length; if (size > 1000000) r.destroy(new Error('too big')); else parts.push(c); });
+        res.on('error', reject);
+        res.on('end', () => {
+          let j = null; try { j = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch (e) {}
+          if (res.statusCode !== 200) { const e = new Error('http ' + res.statusCode); e.status = res.statusCode; return reject(e); }
+          const t = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+          if (typeof t !== 'string' || !t.trim()) return reject(new Error('empty answer'));
+          resolve(t.trim());
+        });
+      });
+      const timer = setTimeout(() => r.destroy(new Error('timeout')), 60000);
+      r.on('close', () => clearTimeout(timer));
+      r.on('error', reject);
+      r.end(body);
+    });
+  }
+  const botWhy = (e) => e.status === 401 || e.status === 403 ? 'API key ভুল বা অনুমতি নেই' : e.status === 404 ? 'model বা ঠিকানা ভুল'
+    : e.status === 429 ? 'API এর সীমা শেষ, পরে চেষ্টা করুন' : e.status ? 'সার্ভিস সমস্যা (' + e.status + ')' : 'ইন্টারনেট বা সার্ভিসে যোগাযোগ হচ্ছে না';
+  function botSay(to, text) { addMsg({ from: BOT, to, type: 'text', text: clean(text, 4000) || '…' }); }
+  function botAnswer(who) {
+    if (botBusy.has(who) || !user(BOT)) return;                    // newer messages are picked up when the running answer ends
+    const chat = db.msgs.filter((m) => !m.del && (m.from === who && m.to === BOT || m.from === BOT && m.to === who));
+    const last = chat[chat.length - 1];
+    if (!last || last.from !== who) return;
+    chat.forEach((m) => { if (m.from === who && m.read.indexOf(BOT) < 0) { m.dl.push(BOT); m.read.push(BOT); touch(m); } });
+    if (!botCfg.on) return botSay(who, 'Helper এখন বন্ধ আছে।');
+    if (!botCfg.key) return botSay(who, 'Helper এখনো চালু হয়নি। মালিককে মেনু → "🤖 Helper সেটিং" থেকে API key দিতে বলুন।');
+    if (!last.text) return botSay(who, 'আমি এখন শুধু লেখা পড়তে পারি। লিখে পাঠান।');
+    const now = Date.now(), used = (botUsed.get(who) || []).filter((t) => now - t < 600000);
+    if (used.length >= 20) return botSay(who, 'অনেক প্রশ্ন হয়ে গেছে। কয়েক মিনিট পরে আবার লিখুন।');
+    used.push(now); botUsed.set(who, used);
+    const messages = [{ role: 'system', content: 'You are Helper, a friendly assistant inside a private chat app. Answer in the language the person writes (Bangla by default). Keep answers short and clear, in plain text without markdown.' }]
+      .concat(chat.filter((m) => m.text).slice(-12).map((m) => ({ role: m.from === BOT ? 'assistant' : 'user', content: m.text })));
+    botBusy.add(who);
+    const typingOn = () => { typing.set(who + '|' + BOT, Date.now()); db.rev++; wake([who]); };
+    typingOn();
+    const tick = setInterval(typingOn, 3000);
+    const done = (text) => {
+      clearInterval(tick); botBusy.delete(who); typing.delete(who + '|' + BOT);
+      const newer = db.msgs.some((m) => m.from === who && m.to === BOT && !m.del && m.read.indexOf(BOT) < 0);
+      botSay(who, text);
+      if (newer) botAnswer2(who);
+    };
+    askAI(botCfg, messages).then(done, (e) => { console.log('helper: ' + e.message); done('⚠ উত্তর দিতে পারলাম না: ' + botWhy(e)); });
+  }
+  // a message that arrived while the last answer was being made: put it after that answer and answer it too
+  function botAnswer2(who) {
+    const m = db.msgs.filter((x) => x.from === who && x.to === BOT && !x.del && x.read.indexOf(BOT) < 0).pop();
+    if (!m) return;
+    db.msgs.splice(db.msgs.indexOf(m), 1); db.msgs.push(m);
+    botAnswer(who);
+  }
+  const botInfo = () => ({ on: botCfg.on, base: botCfg.base, model: botCfg.model, hasKey: !!botCfg.key });
+  function botSet(res, me, d, req) {
+    if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    const base = clean(d.base, 200).replace(/\/+$/, ''), model = clean(d.model, 80), key = clean(d.key, 400);
+    if (!/^https:\/\/[^\s]+$/.test(base) && !/^http:\/\/127\.0\.0\.1[:\/]/.test(base)) return fail(res, 400, 'url');
+    if (!model) return fail(res, 400, 'model');
+    if (base !== botCfg.base && !key) botCfg.key = '';             // a saved key is never sent to another service
+    Object.assign(botCfg, { base, model, on: d.on !== false });
+    if (key) botCfg.key = key;
+    try { fs.writeFileSync(BOT_FILE, JSON.stringify(botCfg), { mode: 0o600 }); } catch (e) { return fail(res, 500, 'disk'); }
+    if (!botCfg.key || !botCfg.on) return json(res, 200, Object.assign(botInfo(), { test: '' }));
+    askAI(botCfg, [{ role: 'user', content: 'Say OK' }]).then(() => json(res, 200, Object.assign(botInfo(), { test: 'ok' })),
+      (e) => json(res, 200, Object.assign(botInfo(), { test: botWhy(e) })));
+  }
+  setImmediate(ensureBot);
 
   function purgeStories() {
     const old = db.stories.filter((s) => Date.now() - s.ts > DAY);
@@ -227,7 +318,7 @@ module.exports = function createTelephone(opt) {
     const users = Object.keys(db.users).map((n) => {
       const u = db.users[n];
       const hide = u.hideSeen && n !== me;
-      return { num: n, name: u.name, on: !hide && now - (lastPoll.get(n) || 0) < 35000, seen: hide ? 0 : u.seen || 0 };
+      return { num: n, name: u.name, on: n === BOT || !hide && now - (lastPoll.get(n) || 0) < 35000, seen: hide ? 0 : u.seen || 0 };
     });
     const groups = Object.keys(db.groups).map((k) => db.groups[k]).filter((g) => inGroup(g, me))
       .map((g) => ({ id: g.id, name: g.name, admin: g.admin, members: g.id === MAIN ? Object.keys(db.users) : g.members }));
@@ -301,6 +392,7 @@ module.exports = function createTelephone(opt) {
     fails.delete(num);
     const name = clean(d.name, 30);
     if (name) u.name = name;
+    ensureBot();
     const token = num + ':' + crypto.randomBytes(24).toString('hex');
     u.tokens.push(sha(token));
     if (u.tokens.length > 10) u.tokens.shift();
@@ -760,7 +852,7 @@ module.exports = function createTelephone(opt) {
     CFG_SAVED.forEach((k) => { if (has(sv, k) && typeof sv[k] === typeof camCfg[k]) camCfg[k] = sv[k]; });
   } catch (e) {}
   const cfgWaiters = new Set();
-  const ownerNum = () => Object.keys(db.users).filter((n) => n !== CCTV_USER)
+  const ownerNum = () => Object.keys(db.users).filter((n) => n !== CCTV_USER && n !== BOT)
     .sort((a, b) => (db.users[a].createdAt || 0) - (db.users[b].createdAt || 0))[0] || '';
   const isOwner = (n, req) => !!n && (n === ownerNum() || (!!req && isLocal(req)));      // first user, or the app on this phone itself
   const ownerHint = () => { const n = ownerNum(); return n.length > 6 ? n.slice(0, 4) + '***' + n.slice(-3) : ''; };
@@ -798,7 +890,7 @@ module.exports = function createTelephone(opt) {
   // "CCTV" group; the normal Drive queue (pump) then moves it to Drive and frees the phone. Footage stays private (see keepsName).
   // The group starts with the first registered user as its only member; members can add others from the group screen.
   function ensureCctv() {
-    const real = Object.keys(db.users).filter((n) => n !== CCTV_USER)
+    const real = Object.keys(db.users).filter((n) => n !== CCTV_USER && n !== BOT)
       .sort((a, b) => (db.users[a].createdAt || 0) - (db.users[b].createdAt || 0));
     if (!real.length) return false;
     let ch = false;
@@ -1087,6 +1179,8 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'GET' && op.startsWith('dltoken/')) { dltoken(req, res, me, decodeURIComponent(op.slice(8))); return true; }
     if ((req.method === 'GET' || req.method === 'HEAD') && op.startsWith('dlf/')) { dlf(req, res, me, decodeURIComponent(op.slice(4))); return true; }
     if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d, req)); return true; }
+    if (req.method === 'GET' && op === 'bot') { if (!isOwner(me, req)) fail(res, 403, 'owner only'); else json(res, 200, botInfo()); return true; }
+    if (req.method === 'POST' && op === 'bot') { readJson(req, res, (d) => botSet(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/start') { readJson(req, res, (d) => camStartAsk(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/person') { readJson(req, res, (d) => personSet(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/person-del') { readJson(req, res, (d) => personDel(res, me, d, req)); return true; }
