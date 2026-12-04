@@ -135,7 +135,7 @@ final class RtcCamera {
             helper = SurfaceTextureHelper.create("cc-capture", egl.getEglBaseContext());
             source = factory.createVideoSource(false);
             capturer.initialize(helper, app, source.getCapturerObserver());
-            capturer.startCapture(1280, 720, 30);
+            capturer.startCapture(1280, 720, 20);          // 20 fps (was 30): fewer frames to scale, encode and stream = cooler phone; the recorder keeps ~10 fps
             track = factory.createVideoTrack("cc-video", source);
             if (CctvRecorder.ENABLED) {                 // CCTV: record this camera into 15 min files, uploaded to the CCTV group
                 try {
