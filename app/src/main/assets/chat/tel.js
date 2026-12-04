@@ -967,7 +967,7 @@ module.exports = function createTelephone(opt) {
     dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left',
     stranger: false, voice: false, voiceText: '', lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
     photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false, batterySafe: false,
-    sfVoice: false, sfClip: true, sfFlash: false, sfSiren: true, sfBox: false, sfFast: false };      // battery safe mode options (owner switches)
+    sfVoice: false, sfClip: true, sfFlash: true, sfSiren: true, sfBox: false, sfFast: true };      // battery safe mode options (owner switches)
   const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.

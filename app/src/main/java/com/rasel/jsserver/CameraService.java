@@ -957,7 +957,7 @@ public class CameraService extends Service {
                 }
             }
             for (int retry = 0; !scan && dark && n == 0 && retry < 2 && !stopped; retry++) {
-                sleepQuietly(250);
+                sleepQuietly(safe && sfFast ? 120 : 250);
                 Bitmap b2 = snapshot();
                 if (b2 == null) break;
                 int n2 = personDet.count(b2, true, pm);
@@ -976,7 +976,7 @@ public class CameraService extends Service {
             if (n > 0 && voiceWarn) earlyVoice(n);                      // speak NOW; the best-photo wait below no longer delays the voice
             if (n > 0 && !personDet.faceUnavailable()) {                 // best shot: a picture with the face if one comes in ~2.5 s, else the big-body-part one
                 boolean face = personDet.hasFace(bmp, dark);
-                long wEnd = SystemClock.elapsedRealtime() + 1000;
+                long wEnd = SystemClock.elapsedRealtime() + (safe && sfFast ? 300 : 1000);   // safe + fast: send sooner (the photo is always the full frame, never cropped)
                 while (!face && !stopped && SystemClock.elapsedRealtime() < wEnd) {
                     sleepQuietly(120);
                     Bitmap b2 = snapshot();
