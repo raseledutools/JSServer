@@ -60,6 +60,7 @@ public class MainActivity extends Activity {
     private ScrollView sv;
     private LinearLayout body;
     private String page = "home";
+    private TextView badgeServer, badgeScreen, badgeUpdate;
     private final java.util.HashMap<String, LinearLayout> pages = new java.util.HashMap<>();
     private TextView scrNote;
     private boolean syncScr = false;
@@ -81,6 +82,7 @@ public class MainActivity extends Activity {
         public void run() {
             refresh();
             updateBtnText();
+            updateBadges();
             h.postDelayed(this, 2000);
         }
     };
@@ -156,18 +158,21 @@ public class MainActivity extends Activity {
         // navigation to the separate pages
         home.addView(section("সেটিংস"), top(22));
         LinearLayout nav1 = card();
-        nav1.addView(navRow("🌐", "সার্ভার ও নেটওয়ার্ক", "Port, বাইরের লিংক, রিমোট চালু, পাসওয়ার্ড", () -> showPage("server")));
+        badgeServer = badge();
+        nav1.addView(navRow("🌐", "সার্ভার ও নেটওয়ার্ক", "Port, বাইরের লিংক, রিমোট চালু, পাসওয়ার্ড", badgeServer, () -> showPage("server")));
         nav1.addView(divider());
-        nav1.addView(navRow("🖥", "রিমোট স্ক্রিন", "স্ক্রিন শেয়ার, টাচ ইনপুট, ডিসপ্লে অফ", () -> showPage("screen")));
+        badgeScreen = badge();
+        nav1.addView(navRow("🖥", "রিমোট স্ক্রিন", "স্ক্রিন শেয়ার, টাচ ইনপুট, ডিসপ্লে অফ", badgeScreen, () -> showPage("screen")));
         nav1.addView(divider());
-        nav1.addView(navRow("🔄", "আপডেট ও ব্যাকআপ", "অটো আপডেট, Google Drive, Backup", () -> showPage("update")));
+        badgeUpdate = badge();
+        nav1.addView(navRow("🔄", "আপডেট ও ব্যাকআপ", "অটো আপডেট, Google Drive, Backup", badgeUpdate, () -> showPage("update")));
         home.addView(nav1, lp());
 
         home.addView(section("আরও"), top(22));
         LinearLayout nav2 = card();
-        nav2.addView(navRow("📂", "আপনার সার্ভারগুলো", "চালু/বন্ধ, ফাইল যোগ, Telephone সার্ভার", () -> showPage("servers")));
+        nav2.addView(navRow("📂", "আপনার সার্ভারগুলো", "চালু/বন্ধ, ফাইল যোগ, Telephone সার্ভার", null, () -> showPage("servers")));
         nav2.addView(divider());
-        nav2.addView(navRow("🧰", "টুলস", "ব্রাউজার, লগ, লিংক শেয়ার, ব্যাটারি", () -> showPage("tools")));
+        nav2.addView(navRow("🧰", "টুলস", "ব্রাউজার, লগ, লিংক শেয়ার, ব্যাটারি", null, () -> showPage("tools")));
         home.addView(nav2, lp());
 
         home.addView(btn("← Telephone চ্যাটে ফিরুন", CARD, FG, v -> startActivity(new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP))), top(18));
@@ -971,9 +976,45 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-2, -2);
         sp.leftMargin = dp(12);
         row.addView(sw, sp);
+        row.setBackground(rowRipple());
         row.setOnClickListener(v -> sw.toggle());
         parent.addView(row, lp());
         return sw;
+    }
+
+    private android.graphics.drawable.Drawable rowRipple() {
+        return new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x22FFFFFF), null, new android.graphics.drawable.ColorDrawable(0xFFFFFFFF));
+    }
+
+    /** small status pill on a home menu row; hidden while empty */
+    private TextView badge() {
+        TextView b = text("", 11, BG, true);
+        b.setPadding(dp(8), dp(2), dp(8), dp(2));
+        b.setBackground(round(OK, 10));
+        b.setVisibility(View.GONE);
+        return b;
+    }
+
+    private void setBadge(TextView b, String txt, int color) {
+        if (b == null) return;
+        if (txt == null || txt.isEmpty()) { b.setVisibility(View.GONE); return; }
+        b.setText(txt);
+        b.setBackground(round(color, 10));
+        b.setVisibility(View.VISIBLE);
+    }
+
+    private void updateBadges() {
+        try {
+            String srv = "";
+            if (prefs.getBoolean("remote", false)) srv = "রিমোট ✓";
+            setBadge(badgeServer, srv, OK);
+            boolean share = prefs.getBoolean("scr_share", false) && ScreenShareService.running();
+            boolean input = prefs.getBoolean("scr_input", false) && ControlAccessibilityService.enabled();
+            setBadge(badgeScreen, share && input ? "শেয়ার + ইনপুট" : share ? "শেয়ার ✓" : input ? "ইনপুট ✓" : "", OK);
+            setBadge(badgeUpdate, latestNewer ? "নতুন ভার্সন" : "", ACCENT);
+        } catch (Throwable ignored) {
+        }
     }
 
     /** rounded card that groups related rows */
@@ -992,7 +1033,7 @@ public class MainActivity extends Activity {
     }
 
     /** menu row on the home page that opens a sub page */
-    private View navRow(String icon, String title, String sub, final Runnable go) {
+    private View navRow(String icon, String title, String sub, TextView badge, final Runnable go) {
         LinearLayout row = hbox();
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(12), 0, dp(12));
@@ -1007,7 +1048,11 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1f);
         tp.leftMargin = dp(6);
         row.addView(t, tp);
-        row.addView(text("›", 24, MUTED, true));
+        if (badge != null) row.addView(badge);
+        TextView chev = text("›", 24, MUTED, true);
+        chev.setPadding(dp(8), 0, 0, 0);
+        row.addView(chev);
+        row.setBackground(rowRipple());
         row.setOnClickListener(v -> go.run());
         return row;
     }
@@ -1018,7 +1063,8 @@ public class MainActivity extends Activity {
         LinearLayout bar = hbox();
         bar.setGravity(Gravity.CENTER_VERTICAL);
         TextView back = text("←", 24, ACCENT, true);
-        back.setPadding(dp(4), dp(4), dp(16), dp(4));
+        back.setPadding(dp(10), dp(6), dp(14), dp(6));
+        back.setBackground(rowRipple());
         back.setOnClickListener(v -> showPage("home"));
         bar.addView(back);
         bar.addView(text(title, 20, FG, true));
@@ -1034,6 +1080,9 @@ public class MainActivity extends Activity {
         body.addView(p, lp());
         page = id;
         sv.scrollTo(0, 0);
+        body.setAlpha(0f);
+        body.animate().alpha(1f).setDuration(140).start();
+        updateBadges();
     }
 
     @Override
