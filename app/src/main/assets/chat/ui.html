@@ -1430,7 +1430,7 @@ function openCamera() {
         [['motion', 'নড়াচড়া'], ['person', 'শুধু মানুষ']], cfg.detMode === 'person' ? 'person' : 'motion',
         function (v) { setCfg({ detMode: v }).then(buildPanel); }),
       sec('🧠 স্মার্ট ডিটেকশন (প্রতিটার আলাদা সুইচ)'),
-      sw('অচেনা মানুষ আলাদা অ্যালার্ম', 'stranger', 'যাদের নাম দেওয়া বা allowed করা নেই তারা এলে আলাদা "⚠️ অচেনা মানুষ" অ্যালার্ম (১০ সেকেন্ডের মধ্যেও আবার আসবে)। CCTV গ্রুপের ছবিতে চেপে ধরে কাউকে নাম/allowed দিলে কাজ করে'),
+      sw('অচেনা মানুষ আলাদা অ্যালার্ম', 'stranger', 'যাদের নাম দেওয়া বা allowed করা নেই তারা এলে সাইরেনসহ "⚠️ অচেনা মানুষ" অ্যালার্ম। Allowed ব্যক্তি এলে নামসহ ছবি যায়, সাইরেন বাজে না। CCTV গ্রুপের ছবিতে চেপে ধরে নাম/allowed দিন'),
       sw('লাইন ক্রস (ঢোকা/পার হওয়া)', 'lineCross', 'শুধু "শুধু মানুষ" মোডে। চালু থাকলে ছবির মাঝের লাইন নির্বাচিত দিকে পার হলেই অ্যালার্ম, অন্য কিছুতে নয়'),
       cfg.lineCross ? seg('লাইন পার হওয়ার দিক', 'ছবির মাঝের লাইন', [['lr', 'বাম → ডান'], ['rl', 'ডান → বাম']], cfg.lineDir || 'lr',
         function (v) { setCfg({ lineDir: v }).then(buildPanel); }) : null,
@@ -1447,10 +1447,10 @@ function openCamera() {
       sw('ব্যাটারি / নেট সতর্কতা', 'devWarn', 'ক্যামেরা ফোনের ব্যাটারি ২০% ও ১০% এ নামলে (চার্জে না থাকলে) এবং ওয়াই-ফাই চলে গেলে মেসেজ'),
       sw('ক্যামেরা অফলাইন সতর্কতা', 'offlineWarn', 'ক্যামেরা অ্যাপ নিজে নিজে বন্ধ বা সংযোগ হারালে (ফোন বন্ধ, অ্যাপ কিল) ১.৫ মিনিটের মধ্যে CCTV গ্রুপে সতর্কতা, ফিরলে আরেকটা। সার্ভার ফোন চালু থাকলে কাজ করে; আপনি নিজে ক্যামেরা বন্ধ করলে আসে না'),
       sw('অ্যালার্মের ছবি পাঠান', 'motionPhoto', 'ধরা পড়ার মুহূর্তের ছবি CCTV গ্রুপে যাবে (জমা হয়ে ফোন থেকে মুছে যায়)'),
-      sw('নড়াচড়ায় ক্যামেরা ফোনের লাইট জ্বালান', 'motionTorch', 'পেছনের ক্যামেরায় কাজ করে; নড়াচড়া থামলে নিজে নিভে যায়'),
-      seg('সংবেদনশীলতা', 'কম = শুধু বড় নড়াচড়া, বেশি = ছোট নড়াচড়াও ধরবে', [['low', 'কম'], ['mid', 'মাঝারি'], ['high', 'বেশি']], cfg.motionSens || 'mid',
+      sw('নড়াচড়ায় ক্যামেরা ফোনের লাইট জ্বালান', 'motionTorch', 'পেছনের ক্যামেরায় কাজ করে; জ্বলার পর নিজে নিভে যায় (বারবার জ্বলে না)'),
+      seg('সংবেদনশীলতা', 'কম = শুধু বড় অংশ/নড়াচড়া, বেশি = একটু ছোট অংশও ধরবে (হাত/মাথার মতো ছোট অংশ কখনোই না)', [['low', 'কম'], ['mid', 'মাঝারি'], ['high', 'বেশি']], cfg.motionSens || 'mid',
         function (v) { setCfg({ motionSens: v }).then(buildPanel); }),
-      seg('লাইট কতক্ষণ থাকবে', 'শেষ নড়াচড়ার পর', [[10, '১০ সে.'], [20, '২০ সে.'], [60, '১ মি.'], [120, '২ মি.']], cfg.motionHold || 20,
+      seg('লাইট কতক্ষণ জ্বলবে', 'জ্বলে ওঠার পর', [[3, '৩ সে.'], [10, '১০ সে.'], [20, '২০ সে.'], [60, '১ মি.']], cfg.motionHold || 3,
         function (v) { setCfg({ motionHold: v }).then(buildPanel); }),
       seg('মেসেজের বিরতি', 'একটানা নড়াচড়ায় কত সময় পরপর মেসেজ', [[10, '১০ সে.'], [30, '৩০ সে.'], [60, '১ মি.'], [180, '৩ মি.'], [300, '৫ মি.']], cfg.motionGap || 60,
         function (v) { setCfg({ motionGap: v }).then(buildPanel); }),
@@ -2243,7 +2243,7 @@ function msgMenu(m) {
   d.btn('↩  Reply', 'primary', function () { setReply(m); });
   if (m.person && m.type === 'image') {                       // CCTV alert photo: name the person / allow him (no more photos of him)
     d.btn('🏷  নাম দিন (পরে এই নামে নোটিফিকেশন)', 'primary', function () { personDialog(m, false); });
-    d.btn('✅  Allow (এই ব্যক্তির ছবি আর পাঠাবে না)', 'outline', function () { personDialog(m, true); });
+    d.btn('✅  Allow (নামসহ ছবি আসবে, সাইরেন বাজবে না)', 'outline', function () { personDialog(m, true); });
     d.btn('↩️  চেনা তালিকা থেকে বাদ দিন', 'outline', function () {
       api('cam/person-del', { id: m.id }).then(function () { toast('বাদ দেওয়া হয়েছে'); })
         .catch(function (e) { toast(e && e.message === 'unknown person' ? 'এই ব্যক্তি তালিকায় নেই' : e && e.message === 'owner only' ? 'শুধু মালিক পারবেন' : 'হয়নি। আবার চেষ্টা করুন।'); });
@@ -2258,13 +2258,13 @@ function msgMenu(m) {
 }
 function personDialog(m, allow) {
   var d = dialog(allow ? '✅ Allow করুন' : '🏷 ছবির নাম দিন', allow
-    ? 'এই ব্যক্তি ক্যামেরার সামনে এলে আর ছবি তুলে পাঠানো হবে না। নাম দিতে পারেন (ঐচ্ছিক)।'
+    ? 'এই ব্যক্তি ক্যামেরার সামনে এলে নামসহ ছবি যাবে, কিন্তু সাইরেন বাজবে না। অন্য কেউ এলে সাইরেন বাজবে। নাম লিখুন।'
     : 'এই ব্যক্তিকে ক্যামেরার সামনে দেখলেই এই নামে নোটিফিকেশন যাবে।');
   var inp = h('input', { type: 'text', placeholder: 'নাম', maxlength: 40, autocomplete: 'off', 'aria-label': 'নাম' });
   d.add(inp);
   d.btn('সেভ করুন', 'primary', function () {
     var n = inp.value.trim();
-    if (!allow && !n) { toast('নাম লিখুন'); return; }
+    if (!n) { toast('নাম লিখুন'); return; }
     d.close();
     api('cam/person', { id: m.id, name: n, allow: !!allow }).then(function () { toast(allow ? 'Allow করা হয়েছে' : 'নাম সেভ হয়েছে'); })
       .catch(function (e) { toast(e && e.message === 'owner only' ? 'শুধু মালিক পারবেন' : e && e.message === 'no person data' ? 'এই ছবিতে ব্যক্তির তথ্য নেই (পুরনো ছবি)' : 'হয়নি। আবার চেষ্টা করুন।'); });

@@ -100,6 +100,13 @@ final class PersonDetector {
     synchronized List<RectF> lastBoxes() { return new ArrayList<>(lastBoxes); }
     private volatile float zoneLo = 0f, zoneHi = 1f;               // only people whose middle is in this part of the picture width count
 
+    private volatile float minArea = 0.05f, minHeight = 0.28f;      // a person's visible part must be at least this big (fractions of the picture)
+
+    /** Smallest visible body part that still counts as a person: its box covers at least `area` of the picture, or is at least `height`
+     *  of the picture tall (a far away whole person). A hand, an arm or a peeping head is smaller and is ignored.
+     *  Roughly: chest-to-neck or waist-to-feet close up passes, small parts do not. */
+    void setBody(float area, float height) { minArea = area; minHeight = height; }
+
     /** lo..hi = part of the picture width (0..1) that is watched; 0,1 = everything. */
     void setZone(float lo, float hi) { zoneLo = lo; zoneHi = hi; }
 
@@ -154,6 +161,8 @@ final class PersonDetector {
                 }
                 float zx = (d.boundingBox().left + d.boundingBox().right) / 2f / Math.max(1, b.getWidth());
                 if (zx < zoneLo || zx > zoneHi) continue;                  // outside the watched zone
+                float fw = d.boundingBox().width() / Math.max(1, b.getWidth()), fh = d.boundingBox().height() / Math.max(1, b.getHeight());
+                if (!(fw * fh >= minArea || (fh >= minHeight && fw >= 0.08f))) continue;   // only a small body part (hand, arm, head): no person
                 float sc = d.categories().get(0).score();
                 if (sc > lastMax) lastMax = sc;
                 if (sc >= min) { n++; hits.add(d); }

@@ -962,7 +962,7 @@ module.exports = function createTelephone(opt) {
   const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
-    motion: true, motionTorch: true, motionSens: 'mid', motionHold: 20, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion',
+    motion: true, motionTorch: true, motionSens: 'mid', motionHold: 3, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion',
     dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left',
     stranger: false, lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
     photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false };
@@ -980,6 +980,7 @@ module.exports = function createTelephone(opt) {
   try {
     const sv = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'));
     CFG_SAVED.forEach((k) => { if (has(sv, k) && typeof sv[k] === typeof camCfg[k]) camCfg[k] = sv[k]; });
+    if (!sv.holdV3) camCfg.motionHold = 3;                  // one time: the detection light now goes off 3 s after it came on
   } catch (e) {}
   const cfgWaiters = new Set();
   const ownerNum = () => Object.keys(db.users).filter((n) => n !== CCTV_USER && n !== BOT)
@@ -988,7 +989,7 @@ module.exports = function createTelephone(opt) {
   const ownerHint = () => { const n = ownerNum(); return n.length > 6 ? n.slice(0, 4) + '***' + n.slice(-3) : ''; };
   function cfgChanged() {
     camCfg.rev = Math.max(camCfg.rev + 1, Date.now());
-    const sv = {}; CFG_SAVED.forEach((k) => { sv[k] = camCfg[k]; });
+    const sv = { holdV3: true }; CFG_SAVED.forEach((k) => { sv[k] = camCfg[k]; });
     fs.writeFile(CFG_FILE, JSON.stringify(sv), () => {});
     Array.from(cfgWaiters).forEach((w) => w());
   }
@@ -1010,7 +1011,7 @@ module.exports = function createTelephone(opt) {
     if (['left', 'center', 'right'].indexOf(d.zonePart) >= 0) camCfg.zonePart = d.zonePart;
     if (['low', 'mid', 'high'].indexOf(d.motionSens) >= 0) camCfg.motionSens = d.motionSens;
     if (d.detMode === 'motion' || d.detMode === 'person') camCfg.detMode = d.detMode;     // exactly one of: movement (then person check) / person only
-    if (typeof d.motionHold === 'number' && d.motionHold >= 5 && d.motionHold <= 300) camCfg.motionHold = Math.round(d.motionHold);
+    if (typeof d.motionHold === 'number' && d.motionHold >= 3 && d.motionHold <= 300) camCfg.motionHold = Math.round(d.motionHold);
     if (typeof d.motionGap === 'number' && d.motionGap >= 10 && d.motionGap <= 600) camCfg.motionGap = Math.round(d.motionGap);
     ['from', 'to', 'dFrom', 'dTo'].forEach((k) => { if (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(d[k]))) camCfg[k] = String(d[k]); });
     if (['low', 'mid', 'high'].indexOf(d.quality) >= 0) camCfg.quality = d.quality;
@@ -1132,16 +1133,16 @@ module.exports = function createTelephone(opt) {
     // kinds: '' = normal person / movement alert; stranger / cross / loiter / object = special alerts with their own text and their own message gap;
     // sys = a status message (battery, network) without siren; extra = one more photo of the same event (no siren, no gap)
     const k = String(u.searchParams.get('kind') || '');
-    const kind = ['stranger', 'cross', 'loiter', 'object', 'sys', 'extra'].indexOf(k) >= 0 ? k : '';
-    const gaps = { '': camCfg.motionGap * 1000, stranger: 10000, cross: 8000, loiter: 20000, object: camCfg.motionGap * 1000, sys: 0, extra: 0 };
+    const kind = ['stranger', 'cross', 'loiter', 'object', 'sys', 'extra', 'known'].indexOf(k) >= 0 ? k : '';
+    const gaps = { '': camCfg.motionGap * 1000, stranger: 10000, cross: 8000, loiter: 20000, object: camCfg.motionGap * 1000, sys: 0, extra: 0, known: 15000 };
     if (!camCfg.motion && kind !== 'sys') { req.resume(); return json(res, 200, { ok: true, off: true }); }
     if (gaps[kind] && now - (lastMsgAt[kind] || 0) < gaps[kind]) { req.resume(); return json(res, 200, { ok: true, skip: true }); }
     if (!ensureCctv()) { req.resume(); return fail(res, 409, 'no users yet'); }
     lastMsgAt[kind] = now;
     lastMotionMsg = now;
-    const isAlert = kind !== 'sys' && kind !== 'extra';
+    const isAlert = kind !== 'sys' && kind !== 'extra' && kind !== 'known';        // known = an allowed person: a normal photo message, no siren
     const n = Math.max(0, Math.min(30, parseInt(u.searchParams.get('n'), 10) || 0));
-    const text = kind === 'extra' ? '📷' : alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120));
+    const text = kind === 'extra' ? '📷' : kind === 'known' ? alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120)).replace('🚨 CCTV:', 'CCTV:') : alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120));
     const embs = parseEmbHeader(req);
     const sendText = () => { const m = { from: CCTV_USER, to: CCTV, type: 'text', text, alert: isAlert }; addMsg(m); json(res, 200, { ok: true, id: m.id }); };
     if (String(req.headers['content-type'] || '').indexOf('image/') !== 0) {

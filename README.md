@@ -81,3 +81,9 @@ Write a short command to **Helper** in the Telephone chat; the owner's phones ca
 
 Anything else that sounds like an order is passed to the AI, which may answer with one `[[CMD {json}]]` line; the server re-checks every field before acting.
 Only the owner (first registered user) can run commands. How it works: `tel.js` (`agentParse` / `agentRun`) -> `/tel/cam/wake` -> `CamWake.java` (flashlight, ring) and the existing camera settings long-poll (CCTV).
+
+## CCTV person alerts: body size, allowed people, light
+
+- A person counts only when a big part of the body is visible (chest-to-neck or waist-down close up, or a whole person that is tall enough in the picture). A hand, an arm or a peeping head is ignored. The "সংবেদনশীলতা" switch only moves this limit a little.
+- Long-press an alert photo in the CCTV group: **Allow** (with a name) or **name** the person. An allowed person in front of the camera gives a normal photo message with the name and **no siren** (one per 30 s at most); anybody else still raises the siren alert. Named-but-not-allowed people keep the alarm and are called by name.
+- The movement light (if switched on) goes off 3 s after it came on (setting "লাইট কতক্ষণ জ্বলবে": 3 s default) and does not light again for 10 s, so it does not blink.

@@ -100,7 +100,9 @@ public class CameraService extends Service {
     private volatile boolean motionTorchWanted = true;    // owner: light on when something moves
     private volatile boolean motionTorchActive = false;   // the light is on because of movement right now
     private volatile long lastMotionAt = 0;
-    private volatile int motionHold = 20;                 // seconds the light stays on after the last movement
+    private volatile int motionHold = 3;                  // seconds the light stays on after it was switched on by a detection
+    private volatile long torchOnAt = 0, torchOffAt = 0;  // when the detection light went on / off (no blinking: a pause before it may light again)
+    private volatile long lastKnownPost = 0;              // last quiet photo of an allowed person
     private volatile boolean torchWantedNow = false;
     private long lastMotionPost = 0;
     private Thread motionThread;
@@ -476,7 +478,7 @@ public class CameraService extends Service {
         motionDet.setSensitivity(detSens);
         motionDet.setEnabled(detActive());
         motionTorchWanted = j.optBoolean("motionTorch", true);
-        motionHold = Math.max(5, Math.min(300, j.optInt("motionHold", 20)));
+        motionHold = Math.max(3, Math.min(300, j.optInt("motionHold", 3)));
         motionPerson = j.optBoolean("motionPerson", true);
         motionPhoto = j.optBoolean("motionPhoto", true);
         if ((!on || !motionTorchWanted) && motionTorchActive) {          // switched off from the controller while the light is on
@@ -788,8 +790,9 @@ public class CameraService extends Service {
         RtcCamera rcam = rtcCam;
         boolean lightPossible = motionTorchWanted && (rtcMode ? (rcam != null && !rcam.isFront()) : jpegFlash);
         boolean lightJustOn = false;
-        if (!scan && dark && lightPossible && !motionTorchActive) {
+        if (!scan && dark && lightPossible && !motionTorchActive && SystemClock.elapsedRealtime() - torchOffAt > 10000) {
             motionTorchActive = true;                                    // light before the photo
+            torchOnAt = SystemClock.elapsedRealtime();
             lightJustOn = true;
             lastMotionAt = SystemClock.elapsedRealtime();
             JSONObject lc = lastCfg;
@@ -801,10 +804,13 @@ public class CameraService extends Service {
         java.util.List<float[]> embs = new java.util.ArrayList<>();      // who is in the picture (for naming / allowing it later)
         String names = "";                                               // people the owner has named
         boolean crossed = false;                                         // person-only + line cross: just crossed the line
+        boolean known = false;                                           // only allowed people: quiet photo with the name, no siren
         String kind = "", txt = "";                                      // what kind of alert this is (server: own message gap, own text)
         if (scan || motionPerson || motionPhoto) bmp = snapshot();
         if (scan || motionPerson) {
             pd();
+            personDet.setBody("high".equals(detSens) ? 0.035f : "low".equals(detSens) ? 0.08f : 0.05f,      // only a big part of a body counts, not a hand or an arm
+                    "high".equals(detSens) ? 0.22f : "low".equals(detSens) ? 0.36f : 0.28f);
             float pm = personMin(scan, dark);
             int n = bmp != null ? personDet.count(bmp, dark, pm) : -1;
             if (scan) {
@@ -852,7 +858,7 @@ public class CameraService extends Service {
                 if (dark && !lightPossible) {
                     // too dark for the model to trust and no light to help: an unnoticed intruder is worse than a false alarm -> plain motion alarm
                 } else {
-                    if (lightJustOn) lastMotionAt = SystemClock.elapsedRealtime() - motionHold * 1000L + 3000;   // not a person: light off again in ~3 s
+                    if (lightJustOn) torchOnAt = SystemClock.elapsedRealtime() - motionHold * 1000L + 3000;   // not a person: light off again in ~3 s
                     return;                                              // a cat, a shadow, a curtain ...: no alarm
                 }
             }
@@ -863,11 +869,12 @@ public class CameraService extends Service {
                     // named / allowed people (set by the owner from the CCTV group photo): allowed ones raise no alarm, named ones are called by name
                     int allowed = 0, matched = 0;
                     java.util.LinkedHashSet<String> nm = new java.util.LinkedHashSet<>();
-                    org.json.JSONArray known = fetchPeople(port);
+                    java.util.LinkedHashSet<String> okNames = new java.util.LinkedHashSet<>();
+                    org.json.JSONArray known0 = fetchPeople(port);
                     for (float[] e : embs) {
                         org.json.JSONObject best = null; double bs = PersonDetector.MATCH;
-                        for (int i = 0; known != null && i < known.length(); i++) {
-                            org.json.JSONObject k = known.optJSONObject(i);
+                        for (int i = 0; known0 != null && i < known0.length(); i++) {
+                            org.json.JSONObject k = known0.optJSONObject(i);
                             org.json.JSONArray ks = k == null ? null : k.optJSONArray("e");
                             for (int j = 0; ks != null && j < ks.length(); j++) {
                                 double s = PersonDetector.cosine(e, PersonDetector.unpack(ks.optString(j)));
@@ -876,19 +883,31 @@ public class CameraService extends Service {
                         }
                         if (best == null) continue;
                         matched++;
-                        if (best.optBoolean("a", false)) allowed++;
-                        else if (best.optString("n", "").length() > 0) nm.add(best.optString("n"));
+                        if (best.optBoolean("a", false)) {
+                            allowed++;
+                            if (best.optString("n", "").length() > 0) okNames.add(best.optString("n"));
+                        } else if (best.optString("n", "").length() > 0) nm.add(best.optString("n"));
                     }
-                    if (allowed >= n) {                                  // only allowed people in front of the camera: no photo, no alarm
-                        if (lightJustOn) lastMotionAt = SystemClock.elapsedRealtime() - motionHold * 1000L + 3000;
-                        return;
-                    }
-                    people = n - allowed;
-                    names = android.text.TextUtils.join(", ", nm);
-                    int unknown = embs.size() - matched;                 // nobody the owner has named or allowed
-                    if (stranger && known != null && known.length() > 0 && unknown > 0) {
-                        kind = "stranger";
-                        txt = "⚠️ অচেনা মানুষ ধরা পড়েছে" + (unknown > 1 ? " (" + unknown + " জন)" : "");
+                    if (allowed >= n) {                                  // only allowed people: a quiet photo with the name, NO siren
+                        final long tk = SystemClock.elapsedRealtime();
+                        if (tk - lastKnownPost < Math.max(gapMs, 30000L)) {      // told already: not again and again while he stands there
+                            if (lightJustOn) torchOnAt = tk - motionHold * 1000L + 3000;
+                            return;
+                        }
+                        lastKnownPost = tk;
+                        known = true;
+                        people = n;
+                        names = android.text.TextUtils.join(", ", okNames);
+                        kind = "known";
+                        txt = names.length() > 0 ? "✅ " + names + " ক্যামেরার সামনে এসেছেন" : "✅ চেনা (allowed) ব্যক্তি ক্যামেরার সামনে এসেছেন";
+                    } else {
+                        people = n - allowed;
+                        names = android.text.TextUtils.join(", ", nm);
+                        int unknown = embs.size() - matched;             // nobody the owner has named or allowed
+                        if (stranger && known0 != null && known0.length() > 0 && unknown > 0) {
+                            kind = "stranger";
+                            txt = "⚠️ অচেনা মানুষ ধরা পড়েছে" + (unknown > 1 ? " (" + unknown + " জন)" : "");
+                        }
                     }
                 }
             }
@@ -902,10 +921,11 @@ public class CameraService extends Service {
             final byte[] fj = jpg; final int fp = people; final String fn = names; final java.util.List<float[]> fe = jpg != null ? embs : null; final int fport = port;
             final String fk = kind, ft = txt;
             new Thread(() -> postAlert(fport, fp, fj, fn, fe, fk, ft), "cc-alert").start();   // upload does not hold up the next look
-            afterAlert(dark);
+            if (!known) afterAlert(dark);                                // an allowed person: one photo is enough
         }
-        if (motionTorchWanted && !motionTorchActive) {
+        if (motionTorchWanted && !motionTorchActive && now - torchOffAt > 10000) {
             motionTorchActive = true;
+            torchOnAt = now;
             final JSONObject lc = lastCfg;
             if (lc != null) applyCfg(lc);
         }
@@ -1064,8 +1084,9 @@ public class CameraService extends Service {
             int m = motionDet.meanLuma();                                   // hysteresis: dark below 45, light again above 70
             if (!night && m < 45 && !motionTorchActive) applyNight(true);
             else if (night && m > 70 && !motionTorchActive) applyNight(false);
-            if (motionTorchActive && SystemClock.elapsedRealtime() - lastMotionAt > motionHold * 1000L) {
+            if (motionTorchActive && SystemClock.elapsedRealtime() - torchOnAt > motionHold * 1000L) {      // 3 s after the detection (default)
                 motionTorchActive = false;
+                torchOffAt = SystemClock.elapsedRealtime();
                 JSONObject lc = lastCfg;
                 if (lc != null) applyCfg(lc);
             }
