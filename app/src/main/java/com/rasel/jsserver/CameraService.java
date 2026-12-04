@@ -106,6 +106,11 @@ public class CameraService extends Service {
     private Thread motionThread;
     private volatile boolean motionPerson = true;          // owner: alarm only when a person is seen (else any movement)
     private volatile boolean motionPhoto = true;           // owner: send a photo with the alert
+    private volatile boolean detPerson = false;            // owner's mode: false = movement (then person check), true = person-only scan (no movement needed)
+    private volatile boolean detOn = true;                 // owner: detection switched on
+    private volatile String detSens = "mid";
+    private Thread personThread;
+    private int scanWeak = 0;                              // person-only scan: weak hits in a row
     private final ExecutorService motionExec = Executors.newSingleThreadExecutor();   // person check + photo upload, never on the camera thread
     private final AtomicBoolean checking = new AtomicBoolean(false);
     private PersonDetector personDet;
@@ -263,6 +268,8 @@ public class CameraService extends Service {
             cfgThread.start();
             motionThread = new Thread(this::motionLoop, "cc-motion");
             motionThread.start();
+            personThread = new Thread(this::personLoop, "cc-person");
+            personThread.start();
             if (rtcMode) {                              // WebRTC does its own camera handling (RtcCamera)
                 if (!startRtc()) stopSelf();
             } else {
@@ -422,7 +429,10 @@ public class CameraService extends Service {
 
     private void applyMotionCfg(JSONObject j) {
         boolean on = j.optBoolean("motion", true);
-        motionDet.setSensitivity(j.optString("motionSens", "mid"));
+        detOn = on;
+        detPerson = "person".equals(j.optString("detMode", "motion"));
+        detSens = j.optString("motionSens", "mid");
+        motionDet.setSensitivity(detSens);
         motionDet.setEnabled(on);
         motionTorchWanted = j.optBoolean("motionTorch", true);
         motionHold = Math.max(5, Math.min(300, j.optInt("motionHold", 20)));
@@ -438,8 +448,9 @@ public class CameraService extends Service {
     /** Called from the camera thread when something moved (two pictures in a row). Must be quick: the real work runs on motionExec. */
     private void onMotion() {
         if (stopped || paused) return;
+        if (detPerson && !(personDet != null && personDet.isFailed())) return;   // person-only mode: personLoop does the looking (movement alone is not enough)
         long now = SystemClock.elapsedRealtime();
-        if (now - lastCheck < 1500) return;                              // look at most every 1.5 s while things keep moving
+        if (now - lastCheck < 600) return;                               // look at most every 0.6 s while things keep moving
         if (!checking.compareAndSet(false, true)) return;
         lastCheck = now;
         try {
@@ -454,33 +465,80 @@ public class CameraService extends Service {
     /** Something moved: is it a person (if the owner wants that)? If so: photo + alert message + light.
      *  In the dark the light goes on FIRST (so the photo is not black), the picture is brightened for the person check, and a miss is
      *  tried again a moment later, because a person seen from behind or in shadow is easy to lose in one dark picture. */
-    private void checkMotion() {
+    private void checkMotion() { detect(false); }
+
+    /** Lowest person score that counts. Lower in person-only mode and with high sensitivity: people seen from behind, from the side or
+     *  only head / shoulders score low, and being missed is worse than a false alarm. Dark pictures are noisier, so a little lower still. */
+    private float personMin(boolean scan, boolean dark) {
+        float base = scan ? ("high".equals(detSens) ? 0.20f : "low".equals(detSens) ? 0.34f : 0.26f)
+                          : ("high".equals(detSens) ? 0.28f : "low".equals(detSens) ? 0.42f : 0.34f);
+        return dark ? base - 0.04f : base;
+    }
+
+    /** Person-only mode: looks at the live picture all the time (no movement needed), so someone walking past is caught too. */
+    private void personLoop() {
+        while (!stopped) {
+            try {
+                long t0 = SystemClock.elapsedRealtime();
+                if (!detPerson || !detOn || paused || (personDet != null && personDet.isFailed())) {
+                    scanWeak = 0;
+                    Thread.sleep(400);
+                    continue;
+                }
+                if (checking.compareAndSet(false, true)) {
+                    try { detect(true); } catch (Throwable ignored) { } finally { checking.set(false); }
+                }
+                long el = SystemClock.elapsedRealtime() - t0;
+                if (el < 120) Thread.sleep(120 - el);
+            } catch (InterruptedException e) {
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** scan = person-only mode (called by personLoop), else called after movement. */
+    private void detect(boolean scan) {
         if (stopped || paused) return;
         boolean dark = night || motionDet.meanLuma() < 55;
         RtcCamera rcam = rtcCam;
         boolean lightPossible = motionTorchWanted && (rtcMode ? (rcam != null && !rcam.isFront()) : jpegFlash);
         boolean lightJustOn = false;
-        if (dark && lightPossible && !motionTorchActive) {
+        if (!scan && dark && lightPossible && !motionTorchActive) {
             motionTorchActive = true;                                    // light before the photo
             lightJustOn = true;
             lastMotionAt = SystemClock.elapsedRealtime();
             JSONObject lc = lastCfg;
             if (lc != null) applyCfg(lc);
-            sleepQuietly(700);                                           // exposure needs a moment to follow the light
+            sleepQuietly(300);                                           // exposure follows the light while the first picture is taken
         }
         Bitmap bmp = null;
         int people = 0;                                                  // 0 = unknown (plain motion)
         java.util.List<float[]> embs = new java.util.ArrayList<>();      // who is in the picture (for naming / allowing it later)
         String names = "";                                               // people the owner has named
-        if (motionPerson || motionPhoto) bmp = snapshot();
-        if (motionPerson) {
+        if (scan || motionPerson || motionPhoto) bmp = snapshot();
+        if (scan || motionPerson) {
             if (personDet == null) personDet = new PersonDetector(this);
-            int n = bmp != null ? personDet.count(bmp, dark) : -1;
-            for (int retry = 0; dark && n == 0 && retry < 2 && !stopped; retry++) {
-                sleepQuietly(450);
+            float pm = personMin(scan, dark);
+            int n = bmp != null ? personDet.count(bmp, dark, pm) : -1;
+            if (scan) {
+                if (n <= 0) {
+                    // a weak 'maybe a person' in two scans in a row counts as a person (head / back / side view)
+                    if (n == 0 && personDet.lastMaxScore() >= pm * 0.6f && ++scanWeak >= 2) { n = 1; scanWeak = 0; }
+                    else { if (n == 0 && personDet.lastMaxScore() < pm * 0.6f) scanWeak = 0; return; }
+                } else {
+                    scanWeak = 0;
+                }
+                if (SystemClock.elapsedRealtime() - lastMotionPost < 4000) {   // already reported: just keep the light on while he stays
+                    lastMotionAt = SystemClock.elapsedRealtime();
+                    return;
+                }
+            }
+            for (int retry = 0; !scan && dark && n == 0 && retry < 2 && !stopped; retry++) {
+                sleepQuietly(250);
                 Bitmap b2 = snapshot();
                 if (b2 == null) break;
-                int n2 = personDet.count(b2, true);
+                int n2 = personDet.count(b2, true, pm);
                 bmp = b2;
                 n = n2;
             }
@@ -538,7 +596,8 @@ public class CameraService extends Service {
                 } catch (Throwable ignored) {
                 }
             }
-            postAlert(port, people, jpg, names, jpg != null ? embs : null);
+            final byte[] fj = jpg; final int fp = people; final String fn = names; final java.util.List<float[]> fe = jpg != null ? embs : null; final int fport = port;
+            new Thread(() -> postAlert(fport, fp, fj, fn, fe), "cc-alert").start();   // upload does not hold up the next look
         }
         if (motionTorchWanted && !motionTorchActive) {
             motionTorchActive = true;
@@ -1235,6 +1294,7 @@ public class CameraService extends Service {
         try { if (cfgThread != null) cfgThread.interrupt(); } catch (Throwable ignored) { }
         try { if (watchThread != null) watchThread.interrupt(); } catch (Throwable ignored) { }
         try { if (motionThread != null) motionThread.interrupt(); } catch (Throwable ignored) { }
+        try { if (personThread != null) personThread.interrupt(); } catch (Throwable ignored) { }
         try { motionExec.shutdownNow(); } catch (Throwable ignored) { }
         try { if (personDet != null) personDet.close(); } catch (Throwable ignored) { }
         final RtcCamera rc = rtcCam;

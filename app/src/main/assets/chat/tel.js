@@ -834,10 +834,10 @@ module.exports = function createTelephone(opt) {
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
-    motion: true, motionTorch: true, motionSens: 'mid', motionHold: 20, motionGap: 60, motionPerson: true, motionPhoto: true };
+    motion: true, motionTorch: true, motionSens: 'mid', motionHold: 20, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion' };
   const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
@@ -877,6 +877,7 @@ module.exports = function createTelephone(opt) {
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
     ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto'].forEach(flag);
     if (['low', 'mid', 'high'].indexOf(d.motionSens) >= 0) camCfg.motionSens = d.motionSens;
+    if (d.detMode === 'motion' || d.detMode === 'person') camCfg.detMode = d.detMode;     // exactly one of: movement (then person check) / person only
     if (typeof d.motionHold === 'number' && d.motionHold >= 5 && d.motionHold <= 300) camCfg.motionHold = Math.round(d.motionHold);
     if (typeof d.motionGap === 'number' && d.motionGap >= 10 && d.motionGap <= 600) camCfg.motionGap = Math.round(d.motionGap);
     ['from', 'to'].forEach((k) => { if (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(d[k]))) camCfg[k] = String(d[k]); });

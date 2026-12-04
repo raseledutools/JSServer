@@ -80,7 +80,16 @@ final class PersonDetector {
 
     /** People in the picture (0 = none), or -1 when detection is not available. Slow (~50-150 ms): never on the camera thread.
      *  dark = the scene is dark: the picture is brightened first and a lower score is accepted (people seen from behind or in shadow score low). */
-    synchronized int count(Bitmap src, boolean dark) {
+    synchronized int count(Bitmap src, boolean dark) { return count(src, dark, dark ? 0.30f : 0.40f); }
+
+    /** Highest person score of the last count() (also below the accepted threshold): a weak hit twice in a row still counts in person-only mode. */
+    synchronized float lastMaxScore() { return lastMax; }
+    synchronized boolean isFailed() { return failed; }
+    private float lastMax = 0f;
+
+    /** Same, with the lowest score that still counts as a person (lower = also people seen from behind / the side / only head and shoulders). */
+    synchronized int count(Bitmap src, boolean dark, float min) {
+        lastMax = 0f;
         if (failed || src == null) return -1;
         lastEmbs = new ArrayList<>();
         try {
@@ -89,7 +98,7 @@ final class PersonDetector {
                 ObjectDetector.ObjectDetectorOptions o = ObjectDetector.ObjectDetectorOptions.builder()
                         .setBaseOptions(base)
                         .setRunningMode(RunningMode.IMAGE)
-                        .setScoreThreshold(0.25f)
+                        .setScoreThreshold(0.12f)
                         .setMaxResults(10)
                         .setCategoryAllowlist(Collections.singletonList("person"))
                         .build();
@@ -109,11 +118,13 @@ final class PersonDetector {
             ObjectDetectorResult r = det.detect(img);
             lastEmbs = new ArrayList<>();
             if (r == null) { if (b != src) b.recycle(); return 0; }
-            float min = dark ? 0.30f : 0.40f;
             int n = 0;
             List<Detection> hits = new ArrayList<>();
             for (Detection d : r.detections()) {
-                if (!d.categories().isEmpty() && d.categories().get(0).score() >= min) { n++; hits.add(d); }
+                if (d.categories().isEmpty()) continue;
+                float sc = d.categories().get(0).score();
+                if (sc > lastMax) lastMax = sc;
+                if (sc >= min) { n++; hits.add(d); }
             }
             // biggest (= closest) person first; the owner names / allows that one from the photo
             Collections.sort(hits, (x, y) -> Float.compare(area(y.boundingBox()), area(x.boundingBox())));

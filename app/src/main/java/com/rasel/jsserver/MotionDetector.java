@@ -5,13 +5,13 @@ import java.nio.ByteBuffer;
 /**
  * Cheap motion detection on the camera phone. The picture's brightness (Y plane) is reduced to a 32 x 24 grid of averages and compared
  * with the previous grid. A slow overall brightness change (clouds, auto exposure, the torch) is removed first, so only real
- * movement in some part of the picture counts. Sampling is limited to ~4 grids per second: practically no CPU or battery use.
+ * movement in some part of the picture counts. Sampling is limited to ~8 grids per second: practically no CPU or battery use.
  */
 final class MotionDetector {
     interface Listener { void onMotion(); }
 
     private static final int GW = 32, GH = 24, CELLS = GW * GH;
-    private static final long STEP_MS = 250;
+    private static final long STEP_MS = 120;
 
     private final Listener listener;
     private final int[] prev = new int[CELLS], cur = new int[CELLS];
@@ -110,8 +110,9 @@ final class MotionDetector {
             prevMean = mean;
             // a flash of the whole picture (changed almost everywhere) is a light / exposure jump, not a person
             boolean motion = changed >= minCells && changed < CELLS * 0.85;
+            boolean strong = motion && changed >= minCells * 2;          // big movement: no need to wait for a second picture
             hits = motion ? hits + 1 : 0;
-            if (hits >= 2) {                                              // two pictures in a row: ignores a single flicker
+            if (hits >= 2 || strong) {                                    // two pictures in a row (or one clearly big change): ignores a single flicker
                 hits = 0;
                 fire = true;
             }
