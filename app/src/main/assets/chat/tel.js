@@ -1343,7 +1343,7 @@ module.exports = function createTelephone(opt) {
   // The app on this phone (ScreenShareService) pushes JPEG pictures of the screen to /tel/scr/push (127.0.0.1 only) while someone watches,
   // and long-polls /tel/scr/poll (127.0.0.1 only) for input commands. Both switches (screen share, input) are set on THIS phone in the app;
   // the controller can only use what the phone allows. Coordinates are 0..1 of the screen, so any viewer size works.
-  const scr = { jpg: null, seq: 0, at: 0, w: 0, h: 0, share: false, input: false, a11y: false, waiters: new Set(), pollers: new Set(), cmds: [], viewAt: 0, polledAt: 0, stateAt: 0 };
+  const scr = { jpg: null, seq: 0, at: 0, w: 0, h: 0, share: false, input: false, a11y: false, dim: false, waiters: new Set(), pollers: new Set(), cmds: [], viewAt: 0, polledAt: 0, stateAt: 0 };
   const SCR_STALE = 6000;
   const scrLive = () => scr.share && !!scr.jpg && Date.now() - scr.at < SCR_STALE;
   const scrWant = () => Date.now() - scr.viewAt < 8000;
@@ -1370,6 +1370,7 @@ module.exports = function createTelephone(opt) {
       if (typeof d.share === 'boolean') { scr.share = d.share; if (!d.share) scr.jpg = null; }
       if (typeof d.input === 'boolean') scr.input = d.input;
       if (typeof d.a11y === 'boolean') scr.a11y = d.a11y;
+      if (typeof d.dim === 'boolean') scr.dim = d.dim;
       if (d.w > 0) scr.w = Math.min(10000, +d.w);
       if (d.h > 0) scr.h = Math.min(10000, +d.h);
       scr.stateAt = Date.now();
@@ -1394,11 +1395,13 @@ module.exports = function createTelephone(opt) {
   }
   function scrInfo(res, me, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
-    json(res, 200, { app: Date.now() - scr.polledAt < 40000, share: scr.share, live: scrLive(), a11y: scr.a11y, inputAllowed: scr.input, input: scrInputOk(), w: scr.w, h: scr.h });
+    json(res, 200, { app: Date.now() - scr.polledAt < 40000, share: scr.share, live: scrLive(), a11y: scr.a11y, inputAllowed: scr.input, input: scrInputOk(), dim: scr.dim, w: scr.w, h: scr.h });
   }
   function scrFrame(req, res, me, u) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    const was = scrWant();
     scr.viewAt = Date.now();
+    if (!was) scr.pollers.forEach((w) => w());           // tell the phone at once that somebody is watching
     const after = +u.searchParams.get('seq') || 0;
     const send = () => {
       if (res.writableEnded) return;
@@ -1433,6 +1436,8 @@ module.exports = function createTelephone(opt) {
       const k = String(d.k || '');
       if (['back', 'home', 'recents', 'notif', 'lock'].indexOf(k) < 0) return fail(res, 400, 'key');
       c = { t, k };
+    } else if (t === 'dim') {
+      c = { t, on: !!d.on };
     } else if (t === 'text') {
       c = { t, s: String(d.s == null ? '' : d.s).slice(0, 500), del: !!d.del };
     } else return fail(res, 400, 'cmd');

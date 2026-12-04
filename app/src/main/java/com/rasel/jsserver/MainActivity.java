@@ -193,8 +193,22 @@ public class MainActivity extends Activity {
         shareCb.setChecked(prefs.getBoolean("scr_share", false) && ScreenShareService.running());
         final CheckBox inputCb = check("Controller কে ইনপুট দিতে দিন (টাচ, টাইপ, Back/Home)");
         inputCb.setChecked(prefs.getBoolean("scr_input", false) && ControlAccessibilityService.enabled());
+        final CheckBox dimCb = check("ডিসপ্লে অফ রাখুন (স্ক্রিন কালো দেখাবে, তবু সব কাজ চলবে)");
+        dimCb.setChecked(prefs.getBoolean("scr_dim", false));
         set.addView(shareCb, top(10));
         set.addView(inputCb, top(2));
+        set.addView(dimCb, top(2));
+        dimCb.setOnCheckedChangeListener((cb, on) -> {
+            if (on && !ControlAccessibilityService.enabled()) {
+                prefs.edit().putBoolean("scr_dim", false).apply();
+                dimCb.setChecked(false);
+                toast("আগে Accessibility তে \"JS Server Remote Control\" চালু করুন");
+                startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                return;
+            }
+            prefs.edit().putBoolean("scr_dim", on).apply();
+            ControlAccessibilityService.setDim(on && (prefs.getBoolean("scr_share", false) || prefs.getBoolean("scr_input", false)));
+        });
         shareCb.setOnCheckedChangeListener((cb, on) -> {
             prefs.edit().putBoolean("scr_share", on).apply();
             if (on) {

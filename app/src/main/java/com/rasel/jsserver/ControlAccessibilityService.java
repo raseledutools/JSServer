@@ -37,11 +37,41 @@ public class ControlAccessibilityService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        setDim(false);
         inst = null;
         super.onDestroy();
     }
 
     static boolean enabled() { return inst != null; }
+
+    private android.view.View dimView;
+
+    /** A 1x1 see-through window that asks Android for the lowest screen brightness and keeps the screen awake. The picture stays untouched (so the screen share still shows everything). */
+    static void setDim(final boolean on) {
+        final ControlAccessibilityService s = inst;
+        if (s == null) return;
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            try {
+                android.view.WindowManager wm = (android.view.WindowManager) s.getSystemService(WINDOW_SERVICE);
+                if (on && s.dimView == null) {
+                    android.view.WindowManager.LayoutParams lp = new android.view.WindowManager.LayoutParams(1, 1,
+                            android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                    | android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                            android.graphics.PixelFormat.TRANSLUCENT);
+                    lp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+                    lp.screenBrightness = 0f;
+                    android.view.View v = new android.view.View(s);
+                    wm.addView(v, lp);
+                    s.dimView = v;
+                } else if (!on && s.dimView != null) {
+                    wm.removeView(s.dimView);
+                    s.dimView = null;
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
 
     /** Runs one command from the controller. Safe to call from any thread. */
     static void run(JSONObject c) {

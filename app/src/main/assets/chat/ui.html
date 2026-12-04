@@ -1610,6 +1610,8 @@ function openRemote() {
   bar.appendChild(cbtn('▢ Recents', key('recents')));
   bar.appendChild(cbtn('🔔', key('notif')));
   bar.appendChild(cbtn('🔒', key('lock')));
+  var dimB = cbtn('🌑 ডিসপ্লে অফ', function () { send({ t: 'dim', on: !(info && info.dim) }); setTimeout(status, 1500); });
+  bar.appendChild(dimB);
   bar.appendChild(txt);
   bar.appendChild(cbtn('পাঠান', function () { if (!txt.value) return; send({ t: 'text', s: txt.value }); txt.value = ''; }));
   bar.appendChild(cbtn('⌫', function () { send({ t: 'text', s: '', del: true }); }));
@@ -1636,7 +1638,7 @@ function openRemote() {
     fetch(base + '/tel/scr/info', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' })
       .then(function (r) { if (r.status === 401) { loggedOut(); throw 'stop'; } if (r.status === 404) throw 'old'; if (r.status === 403) throw 'owner'; return r.json(); })
       .then(function (j) {
-        info = j;
+        info = j; dimB.textContent = j.dim ? '🌕 ডিসপ্লে অন' : '🌑 ডিসপ্লে অফ';
         info1.textContent = (j.live ? '🟢 লাইভ' : '⚪ স্ক্রিন বন্ধ') + ' · ' + (j.input ? 'ইনপুট চালু ✅' : j.inputAllowed ? 'Accessibility চালু নেই ⚠' : 'ইনপুট বন্ধ ❌');
       })
       .catch(function (e) {

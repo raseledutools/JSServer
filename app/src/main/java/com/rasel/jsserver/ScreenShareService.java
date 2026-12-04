@@ -166,6 +166,8 @@ public class ScreenShareService extends Service {
                 vd = projection.createVirtualDisplay("jsserver-screen", cw, ch, dm.densityDpi,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, h);
                 reader.setOnImageAvailableListener(rd -> onImage(rd), h);
+                h.removeCallbacks(tick);
+                h.postDelayed(tick, 500);
                 report();
             } catch (Throwable e) {
                 prefs.edit().putBoolean("scr_share", false).apply();
@@ -175,6 +177,7 @@ public class ScreenShareService extends Service {
     }
 
     private void releaseCapture() {
+        if (h != null) h.removeCallbacks(tick);
         try { if (reader != null) reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) { }
         try { if (vd != null) vd.release(); } catch (Throwable ignored) { }
         try { if (reader != null) reader.close(); } catch (Throwable ignored) { }
@@ -182,24 +185,36 @@ public class ScreenShareService extends Service {
         vd = null; reader = null; projection = null;
     }
 
+    private long lastCopy = 0;
+
     private void onImage(ImageReader rd) {
         Image img = null;
         try {
             img = rd.acquireLatestImage();
             if (img == null) return;
             long now = System.currentTimeMillis();
-            if (!want || sending || stop || !prefs.getBoolean("scr_share", false) || now - lastSent < FRAME_MS) return;
+            if (stop || !prefs.getBoolean("scr_share", false) || now - lastCopy < 90) return;
             Image.Plane pl = img.getPlanes()[0];
             ByteBuffer buf = pl.getBuffer();
-            int pxStride = pl.getPixelStride(), rowStride = pl.getRowStride();
-            int bw = rowStride / pxStride;
+            int bw = pl.getRowStride() / pl.getPixelStride();
             if (bmp == null || bmp.getWidth() != bw || bmp.getHeight() != ch) {
                 if (bmp != null) bmp.recycle();
                 bmp = Bitmap.createBitmap(bw, ch, Bitmap.Config.ARGB_8888);
             }
-            bmp.copyPixelsFromBuffer(buf);
+            bmp.copyPixelsFromBuffer(buf);       // always keep the newest picture: a still screen sends nothing new, so we resend this one
+            lastCopy = now;
+            if (want && !sending && now - lastSent >= FRAME_MS) sendBmp(now);
+        } catch (Throwable ignored) {
+        } finally {
+            if (img != null) img.close();
+        }
+    }
+
+    private void sendBmp(long now) {
+        try {
+            if (bmp == null) return;
             ByteArrayOutputStream bo = new ByteArrayOutputStream(60000);
-            Bitmap out = bw == cw ? bmp : Bitmap.createBitmap(bmp, 0, 0, cw, ch);
+            Bitmap out = bmp.getWidth() == cw ? bmp : Bitmap.createBitmap(bmp, 0, 0, cw, ch);
             out.compress(Bitmap.CompressFormat.JPEG, QUALITY, bo);
             if (out != bmp) out.recycle();
             lastSent = now;
@@ -207,10 +222,19 @@ public class ScreenShareService extends Service {
             sending = true;
             new Thread(() -> { try { push(jpg); } finally { sending = false; } }, "scr-push").start();
         } catch (Throwable ignored) {
-        } finally {
-            if (img != null) img.close();
         }
     }
+
+    /** Every half second: if the controller is watching but the screen did not change (so no new picture), send the last one again. */
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            if (stop || h == null) return;
+            long now = System.currentTimeMillis();
+            if (want && !sending && vd != null && now - lastSent >= 900) sendBmp(now);
+            h.postDelayed(this, 500);
+        }
+    };
 
     // ---- talking to the chat server (127.0.0.1) -------------------------------------------
 
@@ -280,18 +304,25 @@ public class ScreenShareService extends Service {
 
     /** Tells the server what this phone allows right now (the controller can only use what is on). */
     private void report() {
+        applyDim();
         new Thread(() -> {
             try {
                 JSONObject o = new JSONObject();
                 o.put("share", prefs.getBoolean("scr_share", false) && projection != null);
                 o.put("input", prefs.getBoolean("scr_input", false));
                 o.put("a11y", ControlAccessibilityService.enabled());
+                o.put("dim", prefs.getBoolean("scr_dim", false) && ControlAccessibilityService.enabled());
                 o.put("w", sw);
                 o.put("h", sh);
                 postJson("/tel/scr/state", o);
             } catch (Throwable ignored) {
             }
         }, "scr-state").start();
+    }
+
+    /** Display "off": the screen stays on (so capture and touch keep working) but goes as dark as the phone allows. */
+    private void applyDim() {
+        ControlAccessibilityService.setDim(!stop && prefs.getBoolean("scr_dim", false) && (prefs.getBoolean("scr_share", false) || prefs.getBoolean("scr_input", false)));
     }
 
     private void pollLoop() {
@@ -322,7 +353,14 @@ public class ScreenShareService extends Service {
                 JSONArray a = j.optJSONArray("cmds");
                 // commands are only carried out while the phone's input switch is on (checked again here, never trusted from the server)
                 if (a != null && prefs.getBoolean("scr_input", false) && ControlAccessibilityService.enabled()) {
-                    for (int i = 0; i < a.length(); i++) ControlAccessibilityService.run(a.getJSONObject(i));
+                    for (int i = 0; i < a.length(); i++) {
+                        JSONObject cmd = a.getJSONObject(i);
+                        if ("dim".equals(cmd.optString("t"))) {
+                            prefs.edit().putBoolean("scr_dim", cmd.optBoolean("on", false)).apply();
+                            applyDim();
+                            report();
+                        } else ControlAccessibilityService.run(cmd);
+                    }
                 }
                 if (a == null || a.length() == 0) Thread.sleep(150);
             } catch (InterruptedException e) {
@@ -340,6 +378,7 @@ public class ScreenShareService extends Service {
         stop = true;
         running = false;
         want = false;
+        ControlAccessibilityService.setDim(false);
         try {
             JSONObject o = new JSONObject();
             o.put("share", false);
@@ -358,6 +397,7 @@ public class ScreenShareService extends Service {
     public void onDestroy() {
         stop = true;
         running = false;
+        ControlAccessibilityService.setDim(false);
         releaseCapture();
         try { if (ht != null) ht.quitSafely(); } catch (Throwable ignored) { }
         super.onDestroy();
