@@ -3,18 +3,22 @@ package com.rasel.jsserver;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Handler;
 import android.os.Looper;
 
 /**
  * Ambulance-style siren (two alternating tones, "hi-lo") for a CCTV person alert. The sound is made in code, so no sound file is needed.
- * It plays on the MEDIA stream and follows the phone's media volume (the volume is never changed). It rings for {@link #MAX_MS}
- * and can be switched off for this phone in the Telephone menu.
+ * It plays on the MEDIA stream and follows the phone's media volume; only when the owner switches "boost" on is the volume raised to
+ * the maximum while it rings (and put back after). It rings for the chosen time (5 / 10 / 30 s or until stopped) and can be
+ * switched off for this phone in the Telephone menu.
  */
 final class Siren {
     private static final int RATE = 22050;
-    private static final long MAX_MS = 5000;
+    private static final long CAP_MS = 5 * 60 * 1000;          // "until stopped" still ends after 5 minutes
+    private static int savedVol = -1;                           // media volume before the boost
+    private static AudioManager boosted;
 
     private static AudioTrack track;
     private static final Handler main = new Handler(Looper.getMainLooper());
@@ -25,6 +29,12 @@ final class Siren {
     static synchronized boolean isOn() { return track != null; }
 
     static boolean enabled(Context c) { return c.getSharedPreferences("siren", Context.MODE_PRIVATE).getBoolean("on", true); }
+
+    static boolean boost(Context c) { return c.getSharedPreferences("siren", Context.MODE_PRIVATE).getBoolean("boost", false); }
+    static void setBoost(Context c, boolean on) { c.getSharedPreferences("siren", Context.MODE_PRIVATE).edit().putBoolean("boost", on).apply(); }
+    /** Seconds the siren rings: 5, 10, 30, or 0 = until it is stopped by hand. */
+    static int secs(Context c) { return c.getSharedPreferences("siren", Context.MODE_PRIVATE).getInt("secs", 5); }
+    static void setSecs(Context c, int s) { c.getSharedPreferences("siren", Context.MODE_PRIVATE).edit().putInt("secs", s == 0 ? 0 : Math.max(3, Math.min(120, s))).apply(); }
 
     static void setEnabled(Context c, boolean on) {
         c.getSharedPreferences("siren", Context.MODE_PRIVATE).edit().putBoolean("on", on).apply();
@@ -56,9 +66,20 @@ final class Siren {
                     .build();
             t.write(pcm, 0, pcm.length);
             t.setLoopPoints(0, pcm.length, -1);
+            if (boost(c)) {                                              // owner wants it loud whatever the media volume is: raised now, put back on stop
+                try {
+                    AudioManager am = (AudioManager) c.getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
+                    if (am != null && savedVol < 0) {
+                        savedVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                        boosted = am;
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), 0);
+                    }
+                } catch (Throwable ignored) { }
+            }
             t.play();
             track = t;
-            main.postDelayed(autoStop, MAX_MS);
+            int sc = secs(c);
+            main.postDelayed(autoStop, sc <= 0 ? CAP_MS : sc * 1000L);
         } catch (Throwable e) {
             track = null;
         }
@@ -66,6 +87,11 @@ final class Siren {
 
     static synchronized void stop() {
         main.removeCallbacks(autoStop);
+        if (savedVol >= 0 && boosted != null) {
+            try { boosted.setStreamVolume(AudioManager.STREAM_MUSIC, savedVol, 0); } catch (Throwable ignored) { }
+        }
+        savedVol = -1;
+        boosted = null;
         AudioTrack t = track;
         track = null;
         if (t != null) {

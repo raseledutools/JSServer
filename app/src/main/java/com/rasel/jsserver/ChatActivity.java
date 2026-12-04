@@ -185,6 +185,19 @@ public class ChatActivity extends Activity {
         @JavascriptInterface
         public void setSiren(boolean on) { Siren.setEnabled(ChatActivity.this, on); }
 
+        @JavascriptInterface
+        public boolean sirenBoost() { return Siren.boost(ChatActivity.this); }
+
+        @JavascriptInterface
+        public void setSirenBoost(boolean on) { Siren.setBoost(ChatActivity.this, on); }
+
+        /** Seconds the siren rings (0 = until stopped). */
+        @JavascriptInterface
+        public int sirenSecs() { return Siren.secs(ChatActivity.this); }
+
+        @JavascriptInterface
+        public void setSirenSecs(int s) { Siren.setSecs(ChatActivity.this, s); }
+
         /** True when this (camera) phone has what is needed to switch the camera on from the controller. */
         @JavascriptInterface
         public boolean remoteCamReady() { return CamStartActivity.ready(ChatActivity.this); }

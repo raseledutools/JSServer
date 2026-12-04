@@ -110,6 +110,8 @@ public class CameraService extends Service {
     private volatile boolean detOn = true;                 // owner: detection switched on
     private volatile String detSens = "mid";
     private Thread personThread;
+    private volatile boolean dSched = false;               // detection only inside a time window
+    private volatile int dFromMin = 22 * 60, dToMin = 6 * 60;
     private int scanWeak = 0;                              // person-only scan: weak hits in a row
     private final ExecutorService motionExec = Executors.newSingleThreadExecutor();   // person check + photo upload, never on the camera thread
     private final AtomicBoolean checking = new AtomicBoolean(false);
@@ -430,10 +432,19 @@ public class CameraService extends Service {
     private void applyMotionCfg(JSONObject j) {
         boolean on = j.optBoolean("motion", true);
         detOn = on;
+        dSched = j.optBoolean("dSched", false);
+        dFromMin = hhmm(j.optString("dFrom", "22:00"), 22 * 60);
+        dToMin = hhmm(j.optString("dTo", "06:00"), 6 * 60);
+        if (j.optBoolean("zone", false)) {
+            String zp = j.optString("zonePart", "left");
+            pd().setZone("left".equals(zp) ? 0f : "center".equals(zp) ? 0.333f : 0.667f, "left".equals(zp) ? 0.333f : "center".equals(zp) ? 0.667f : 1f);
+        } else if (personDet != null) {
+            personDet.setZone(0f, 1f);
+        }
         detPerson = "person".equals(j.optString("detMode", "motion"));
         detSens = j.optString("motionSens", "mid");
         motionDet.setSensitivity(detSens);
-        motionDet.setEnabled(on);
+        motionDet.setEnabled(detActive());
         motionTorchWanted = j.optBoolean("motionTorch", true);
         motionHold = Math.max(5, Math.min(300, j.optInt("motionHold", 20)));
         motionPerson = j.optBoolean("motionPerson", true);
@@ -443,6 +454,29 @@ public class CameraService extends Service {
             JSONObject lc = lastCfg;
             if (lc != null) { final JSONObject f = lc; new Thread(() -> applyCfg(f), "cc-motion-off").start(); }
         }
+    }
+
+    private synchronized PersonDetector pd() {
+        if (personDet == null) personDet = new PersonDetector(this);
+        return personDet;
+    }
+
+    private static int hhmm(String s, int def) {
+        try {
+            String[] p = s.split(":");
+            return Integer.parseInt(p[0]) * 60 + Integer.parseInt(p[1]);
+        } catch (Throwable e) {
+            return def;
+        }
+    }
+
+    /** Detection is on, and (if the owner set a time window) the phone's clock is inside it. */
+    private boolean detActive() {
+        if (!detOn) return false;
+        if (!dSched) return true;
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        int now = c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE);
+        return dFromMin <= dToMin ? (now >= dFromMin && now < dToMin) : (now >= dFromMin || now < dToMin);
     }
 
     /** Called from the camera thread when something moved (two pictures in a row). Must be quick: the real work runs on motionExec. */
@@ -480,7 +514,7 @@ public class CameraService extends Service {
         while (!stopped) {
             try {
                 long t0 = SystemClock.elapsedRealtime();
-                if (!detPerson || !detOn || paused || (personDet != null && personDet.isFailed())) {
+                if (!detPerson || !detActive() || paused || (personDet != null && personDet.isFailed())) {
                     scanWeak = 0;
                     Thread.sleep(400);
                     continue;
@@ -518,7 +552,7 @@ public class CameraService extends Service {
         String names = "";                                               // people the owner has named
         if (scan || motionPerson || motionPhoto) bmp = snapshot();
         if (scan || motionPerson) {
-            if (personDet == null) personDet = new PersonDetector(this);
+            pd();
             float pm = personMin(scan, dark);
             int n = bmp != null ? personDet.count(bmp, dark, pm) : -1;
             if (scan) {
@@ -752,6 +786,7 @@ public class CameraService extends Service {
             } catch (InterruptedException e) {
                 return;
             }
+            if (dSched) motionDet.setEnabled(detActive());                   // the time window opens / closes
             int m = motionDet.meanLuma();                                   // hysteresis: dark below 45, light again above 70
             if (!night && m < 45 && !motionTorchActive) applyNight(true);
             else if (night && m > 70 && !motionTorchActive) applyNight(false);

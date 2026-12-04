@@ -86,6 +86,10 @@ final class PersonDetector {
     synchronized float lastMaxScore() { return lastMax; }
     synchronized boolean isFailed() { return failed; }
     private float lastMax = 0f;
+    private volatile float zoneLo = 0f, zoneHi = 1f;               // only people whose middle is in this part of the picture width count
+
+    /** lo..hi = part of the picture width (0..1) that is watched; 0,1 = everything. */
+    void setZone(float lo, float hi) { zoneLo = lo; zoneHi = hi; }
 
     /** Same, with the lowest score that still counts as a person (lower = also people seen from behind / the side / only head and shoulders). */
     synchronized int count(Bitmap src, boolean dark, float min) {
@@ -122,6 +126,8 @@ final class PersonDetector {
             List<Detection> hits = new ArrayList<>();
             for (Detection d : r.detections()) {
                 if (d.categories().isEmpty()) continue;
+                float zx = (d.boundingBox().left + d.boundingBox().right) / 2f / Math.max(1, b.getWidth());
+                if (zx < zoneLo || zx > zoneHi) continue;                  // outside the watched zone
                 float sc = d.categories().get(0).score();
                 if (sc > lastMax) lastMax = sc;
                 if (sc >= min) { n++; hits.add(d); }

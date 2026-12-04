@@ -981,7 +981,7 @@ function homeMenu() {
   if (window.JSApp && JSApp.sirenOn) {
     var sOn = !!JSApp.sirenOn();
     d.btn('🚨  CCTV সাইরেন: ' + (sOn ? 'চালু ✅ (বন্ধ করতে চাপুন)' : 'বন্ধ ❌ (চালু করতে চাপুন)'), 'ghost', function () {
-      JSApp.setSiren(!sOn); toast(sOn ? 'এই ফোনে সাইরেন বন্ধ' : 'এই ফোনে সাইরেন চালু (৫ সেকেন্ড, media volume)');
+      JSApp.setSiren(!sOn); toast(sOn ? 'এই ফোনে সাইরেন বন্ধ' : 'এই ফোনে সাইরেন চালু (media volume)');
     });
   }
   if (window.JSApp && JSApp.remoteCamSetup && camOk) {
@@ -1396,8 +1396,22 @@ function openCamera() {
       window.JSApp && JSApp.sirenOn ? (function () {
         var inp = h('input', { type: 'checkbox' }); inp.checked = !!JSApp.sirenOn();
         inp.onchange = function () { JSApp.setSiren(inp.checked); };
-        return h('label', { class: 'prow' }, h('span', { class: 'pl' }, h('b', { text: 'এই ফোনে সাইরেন' }), h('small', { text: 'অ্যালার্মে ৫ সেকেন্ড বাজবে, ফোনের media volume অনুযায়ী' })), h('span', { class: 'sw' }, inp, h('i')));
+        return h('label', { class: 'prow' }, h('span', { class: 'pl' }, h('b', { text: 'এই ফোনে সাইরেন' }), h('small', { text: 'অ্যালার্মে বাজবে, ফোনের media volume অনুযায়ী' })), h('span', { class: 'sw' }, inp, h('i')));
       })() : null,
+      window.JSApp && JSApp.sirenBoost ? (function () {
+        var inp = h('input', { type: 'checkbox' }); inp.checked = !!JSApp.sirenBoost();
+        inp.onchange = function () { JSApp.setSirenBoost(inp.checked); };
+        return h('label', { class: 'prow' }, h('span', { class: 'pl' }, h('b', { text: 'সাইরেনে ভলিউম বুস্ট' }), h('small', { text: 'চালু থাকলে সাইরেন বাজার সময় media volume সর্বোচ্চ হবে, থামলে আগের ভলিউমে ফিরবে' })), h('span', { class: 'sw' }, inp, h('i')));
+      })() : null,
+      window.JSApp && JSApp.sirenSecs ? seg('সাইরেন কতক্ষণ বাজবে', 'এই ফোনে। "চালু" = আপনি বন্ধ না করা পর্যন্ত (সর্বোচ্চ ৫ মিনিট)',
+        [[5, '৫ সে.'], [10, '১০ সে.'], [30, '৩০ সে.'], [0, 'বন্ধ না করা পর্যন্ত']], JSApp.sirenSecs(),
+        function (v) { JSApp.setSirenSecs(v); buildPanel(); }) : null,
+      sw('ডিটেকশন শিডিউল', 'dSched', 'চালু করলে শুধু নিচের সময়ের মধ্যে ডিটেকশন চলবে (ক্যামেরা ফোনের ঘড়ি অনুযায়ী)। বন্ধ থাকলে সবসময়'),
+      cfg.dSched ? timeRow('ডিটেকশন শুরু', 'dFrom') : null,
+      cfg.dSched ? timeRow('ডিটেকশন শেষ', 'dTo') : null,
+      sw('জোন (ছবির একটা অংশ দেখুন)', 'zone', 'চালু থাকলে শুধু ছবির নির্বাচিত অংশে মানুষ থাকলে অ্যালার্ম, বাকি অংশ উপেক্ষা'),
+      cfg.zone ? seg('কোন অংশ', 'ছবির বাম / মাঝ / ডান তৃতীয়াংশ', [['left', 'বাম'], ['center', 'মাঝ'], ['right', 'ডান']], cfg.zonePart || 'left',
+        function (v) { setCfg({ zonePart: v }).then(buildPanel); }) : null,
       sw('নড়াচড়া ধরুন (ডিটেক্ট)', 'motion', 'ক্যামেরার সামনে কিছু নড়লে CCTV গ্রুপে মেসেজ যাবে ও আপনার ফোনে নোটিফিকেশন বাজবে'),
       seg('ডিটেকশন মোড (একটাই চালু থাকবে)', 'নড়াচড়া = কিছু নড়লে তার ভেতরে মানুষ পেলে অ্যালার্ম। শুধু মানুষ = নড়াচড়া লাগবে না, সামনে দিয়ে হেঁটে গেলেও, পেছন/পাশ/মাথা-গলা দেখা গেলেও ধরবে (ব্যাটারি একটু বেশি লাগে)',
         [['motion', 'নড়াচড়া'], ['person', 'শুধু মানুষ']], cfg.detMode === 'person' ? 'person' : 'motion',

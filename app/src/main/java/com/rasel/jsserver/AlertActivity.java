@@ -104,7 +104,8 @@ public class AlertActivity extends Activity {
         txt.setText(i.getStringExtra("text") == null ? "" : i.getStringExtra("text"));
         stop.setVisibility(Siren.isOn() ? View.VISIBLE : View.GONE);
         stop.removeCallbacks(hideStop);
-        stop.postDelayed(hideStop, 5500);              // the siren ends by itself after 5 s
+        int sc = Siren.secs(this);
+        stop.postDelayed(hideStop, (sc <= 0 ? 300 : sc) * 1000L + 500);   // the siren ends by itself after the chosen time
         pic.setImageBitmap(null);
         String path = i.getStringExtra("img");
         if (path != null) {
