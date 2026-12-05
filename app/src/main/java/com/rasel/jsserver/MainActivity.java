@@ -299,6 +299,7 @@ public class MainActivity extends Activity {
                         if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
                         else startService(ri);
                         updateBadges();
+                        askBatteryExemption();
                     })
                     .setNegativeButton("বাতিল", (d, w) -> setRemoteSwitch(false))
                     .setOnCancelListener(d -> setRemoteSwitch(false))
@@ -439,6 +440,7 @@ public class MainActivity extends Activity {
         if (!ready) return;
         setRemoteSwitch(RemoteArm.isArmed(this));     // another phone may have taken the master key meanwhile
         updateBadges();
+        if (RemoteArm.isArmed(this)) askBatteryExemption();
         if (shareBox != null) {                       // the real state may differ from the tick (permission refused, service stopped, error)
             syncScr = true;
             shareBox.setChecked(prefs.getBoolean("scr_share", false) && ScreenShareService.running());
@@ -764,6 +766,20 @@ public class MainActivity extends Activity {
     private void openBrowser() {
         int p = prefs.getInt("runningPort", port());
         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:" + p)));
+    }
+
+    private boolean askedBattery = false;
+
+    /** A server phone must not be put to sleep by Android: ask once per visit until the owner allows it. */
+    private void askBatteryExemption() {
+        if (askedBattery || Build.VERSION.SDK_INT < 23) return;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+            askedBattery = true;
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+        } catch (Exception ignored) {
+        }
     }
 
     private void batterySettings() {

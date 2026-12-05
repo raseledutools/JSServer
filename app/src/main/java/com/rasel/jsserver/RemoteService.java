@@ -52,6 +52,8 @@ public class RemoteService extends Service {
     private String lastUrl = null;
     private boolean baselineSet = false;
     private long baseline = 0;
+    private boolean justConnected = false;              // the next control value is the first one of this connection
+    private volatile String publishedUrl = null;        // the link the web page currently has from us
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -134,12 +136,12 @@ public class RemoteService extends Service {
                 } catch (Exception e) {
                     idToken = null; // anonymous sign-in unavailable: continue without auth (works if rules allow)
                 }
-                baselineSet = false;
                 c = (HttpURLConnection) new URL(DB + "/jsserver/control.json" + authQ()).openConnection();
                 c.setRequestProperty("Accept", "text/event-stream");
                 c.setConnectTimeout(15000);
                 c.setReadTimeout(70000);
                 if (c.getResponseCode() != 200) throw new Exception("http " + c.getResponseCode());
+                justConnected = true;
                 BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
                 JSONObject cur = new JSONObject();
                 String ev = "", line;
@@ -191,13 +193,17 @@ public class RemoteService extends Service {
 
     private void onControl(JSONObject cur) {
         long ts = cur.optLong("ts", 0);
-        if (!baselineSet) { // value present when we connected: not a request
+        boolean first = justConnected;
+        justConnected = false;
+        if (!baselineSet) { // value present when the service started: not a request
             baselineSet = true;
             baseline = ts;
             return;
         }
         if (ts == 0 || ts == baseline) return;
         baseline = ts;
+        // sent while the connection was down (phone asleep, network change): still obey it if it is recent
+        if (first && Math.abs(System.currentTimeMillis() - ts) > 180000) return;
         if (!RemoteArm.isArmed(this)) { shutDownUnarmed(); return; }   // master key off: obey nothing
         String pin = ServerPass.get(this);               // same number as the Server page password (default 1111)
         if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) return; // wrong PIN: ignore
@@ -349,7 +355,7 @@ public class RemoteService extends Service {
                         if (!RemoteArm.isArmed(RemoteService.this)) { shutDownUnarmed(); return; }
                         String nm = prefs.getString("remote_name", "chat");
                         if (Slots.slotOf(RemoteService.this, nm) < 0) { dead = 0; continue; }   // stopped on purpose / never started
-                        if (portOpen(Slots.portOf(RemoteService.this, nm, 0))) { dead = 0; continue; }
+                        if (portOpen(Slots.portOf(RemoteService.this, nm, 0))) { dead = 0; publishNewLink(nm); continue; }
                         if (System.currentTimeMillis() - lastStart < 90000) continue;           // still starting
                         if (++dead >= 2) {
                             dead = 0;
@@ -363,6 +369,21 @@ public class RemoteService extends Service {
         }, "remote-watchdog");
         w.setDaemon(true);
         w.start();
+    }
+
+    /** The free tunnel gets a NEW link whenever it reconnects: give it to the web page, or nobody can find this phone. */
+    private synchronized void publishNewLink(String nm) {
+        try {
+            if (!Slots.tunnelOf(this, nm)) return;
+            File uf = new File(new File(getFilesDir(), "tunnel"), nm + ".url");
+            if (!uf.isFile()) return;
+            String u = readFile(uf).trim();
+            if (!u.startsWith("https://") || u.equals(publishedUrl) || !isHost()) return;
+            lastUrl = u;
+            putServer("online", u);              // on failure publishedUrl stays old, so it is tried again in 20 s
+            notifyText(u);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void launchStart() {
@@ -503,7 +524,7 @@ public class RemoteService extends Service {
             OutputStream os = c.getOutputStream();
             os.write(o.toString().getBytes("UTF-8"));
             os.close();
-            c.getResponseCode();
+            if (c.getResponseCode() == 200) publishedUrl = url;
             c.disconnect();
         } catch (Exception ignored) {
         }
