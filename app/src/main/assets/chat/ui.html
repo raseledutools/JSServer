@@ -1418,6 +1418,28 @@ function openCamera() {
   }
   var QL = { low: '360p', mid: '720p', high: '1080p' }, QJ = { low: 'কম', mid: 'মাঝারি', high: 'ভালো' }, QNEXT = { low: 'mid', mid: 'high', high: 'low' };
   function cbtn(text, on, fn) { return h('button', { type: 'button', class: on ? 'on' : '', text: text, onclick: fn }); }
+  /* owner: test button - one picture of this very moment goes to the CCTV group at once (works in battery safe mode too) */
+  var testSeen = 0;
+  function testShot() {
+    fetch(base + '/tel/cam/test', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}', cache: 'no-store' })
+      .then(function (r) { if (r.status === 401) { loggedOut(); throw 'stop'; } return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (!j) return toast('টেস্ট পাঠানো যায়নি');
+        if (!j.ok) return toast('ক্যামেরা চালু নেই, আগে ক্যামেরা চালু করুন');
+        toast('📸 টেস্ট ছবি তোলা হচ্ছে…');
+        [2000, 4500, 8000, 14000].forEach(function (ms, i) {
+          setTimeout(function () {
+            if (!alive || testSeen === j.seq) return;
+            infoRefresh(function () {
+              if (testSeen === j.seq) return;
+              if (st && st.testAt >= j.seq) { testSeen = j.seq; toast(st.testErr ? '⚠️ ছবি তোলা যায়নি (' + st.testErr + ')' : '✅ টেস্ট ছবি CCTV গ্রুপে পাঠানো হয়েছে'); }
+              else if (i === 3) toast('⏳ সাড়া নেই: সার্ভার ফোনের অ্যাপ নতুন ভার্সনে আপডেট ও ক্যামেরা চালু আছে কিনা দেখুন');
+            });
+          }, ms);
+        });
+      })
+      .catch(function (e) { if (e !== 'stop') toast('টেস্ট পাঠানো যায়নি'); });
+  }
   function modeBadge() {
     var cur = cfg && cfg.batterySafe && !kind ? 'safe' : kind;
     var txt = switching ? '⏳ মোড বদলাচ্ছে…' : cur ? ({ rtc: '🟢 এখন: WebRTC (স্মুথ ভিডিও)', jpeg: '🟡 এখন: JPEG (ছবি)', safe: '🔋 এখন: ব্যাটারি সেফ মোড' })[cur] : '';
@@ -1431,6 +1453,7 @@ function openCamera() {
         var sOn = !!(st && st.safe);
         ctlbar.appendChild(cbtn(sOn ? '🔋 ব্যাটারি সেফ মোড চালু ✓ (বন্ধ করুন)' : '▶ ব্যাটারি সেফ মোডে ক্যামেরা চালু', true, sOn ? safeSwitch : function () { remoteStart(false); }));
         if (!sOn) ctlbar.appendChild(cbtn('✖ সেফ মোড বাতিল', false, safeSwitch));
+        if (sOn) ctlbar.appendChild(cbtn('📸 টেস্ট ছবি পাঠান', true, testShot));
         ctlbar.appendChild(cbtn('⚙️ সেটিং', false, openSettings));
         ctlbar.hidden = false;
       }
@@ -1501,6 +1524,10 @@ function openCamera() {
       h('div', { class: 'phead' }, h('b', { text: '⚙️ CCTV সেটিং' }), h('button', { type: 'button', class: 'pclose', 'aria-label': 'Close', text: '✕', onclick: closePanel })),
       seg('📹 CCTV মোড (একটাই চালু)', 'WebRTC = স্মুথ লাইভ ভিডিও। JPEG = ছবি (ধীর নেটে ভালো)। ব্যাটারি সেফ = লাইভ বন্ধ, শুধু মানুষ ধরলে ছবি পাঠায় (কম ব্যাটারি)। যেকোনো মোড থেকে যেকোনোটায় যাওয়া যায়, কয়েক সেকেন্ড লাগে।',
         [['rtc', 'WebRTC'], ['jpeg', 'JPEG'], ['safe', '🔋 সেফ']], cfg.batterySafe ? 'safe' : (kind === 'rtc' || kind === 'jpeg' ? kind : (cfg.mode === 'jpeg' ? 'jpeg' : cfg.mode === 'rtc' ? 'rtc' : (rtc ? 'rtc' : 'jpeg'))), pickMode),
+      sec('🚪 দরজা বিপ ও টেস্ট'),
+      sw('🔔 দরজা বিপ (টিট শব্দ)', 'doorBeep', 'কেউ ঢুকলেই সার্ভার ফোন সাথে সাথে "টিট" করে শব্দ করবে। WebRTC, JPEG ও সেফ — সব মোডে চালু থাকে। প্রতিটি ছবি সার্ভার ফোনেও জমা থাকে (Android/data/com.rasel.jsserver/files/entry_photos, শেষ ১০০০টি) আর CCTV গ্রুপেও যায়।'),
+      h('div', { class: 'prow col' }, h('span', { class: 'pl' }, h('b', { text: '📸 টেস্ট' }), h('small', { text: 'চাপলে সার্ভার ফোন এখনই একটা ছবি তুলে CCTV গ্রুপে পাঠাবে (সেফ মোডেও কাজ করে, কিছু সেকেন্ড লাগতে পারে)।' })),
+        h('div', { class: 'seg' }, h('button', { type: 'button', class: 'on', text: '📸 টেস্ট ছবি পাঠান', onclick: testShot }))),
       cfg.batterySafe ? sec('🔋 ব্যাটারি সেফ মোড অপশন') : null,
       cfg.batterySafe ? sw('🔊 ভয়েস সতর্কতা', 'sfVoice', 'মানুষ ধরলে সার্ভার ফোন নিজে জোরে সতর্কবাণী বলবে (ব্যাটারি একটু বেশি লাগে)। কথা বদলাতে নরমাল মোডের সেটিং দেখুন') : null,
       cfg.batterySafe ? sw('🎞 ভিডিও ক্লিপ', 'sfClip', 'আগের ৫ + পরের ৫ সেকেন্ডের ক্লিপ CCTV গ্রুপে যাবে। বন্ধ থাকলে শুধু ছবি') : null,

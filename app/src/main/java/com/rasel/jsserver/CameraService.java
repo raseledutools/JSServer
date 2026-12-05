@@ -126,6 +126,8 @@ public class CameraService extends Service {
     private volatile boolean motionPerson = true;          // owner: alarm only when a person is seen (else any movement)
     private volatile boolean motionPhoto = true;           // owner: send a photo with the alert
     private volatile boolean detPerson = false;            // owner's mode: false = movement (then person check), true = person-only scan (no movement needed)
+    private volatile boolean doorBeepOn = true;            // owner: "tit" beep + a kept copy of the picture when somebody enters (every mode)
+    private volatile long testDone = 0;                    // owner's test button: the newest test request already answered
     private volatile boolean detOn = true;                 // owner: detection switched on
     private volatile String detSens = "mid";
     private Thread personThread;
@@ -297,6 +299,7 @@ public class CameraService extends Service {
                 return;
             }
             livePort = port;
+            testDone = System.currentTimeMillis();                  // only test clicks made from now on
             postJson(port, "/tel/cam/state", "{\"reset\":true}");        // a fresh start is never 'paused' (the owner may have left it so)
             JSONObject c0 = fetchCfg(0, false);                       // battery safe mode must be known before the camera opens
             if (c0 != null) {
@@ -513,6 +516,7 @@ public class CameraService extends Service {
     private void applyMotionCfg(JSONObject j) {
         boolean on = j.optBoolean("motion", true);
         detOn = on;
+        doorBeepOn = j.optBoolean("doorBeep", true);
         photoBox = j.optBoolean("photoBox", false);
         photoMulti = j.optBoolean("photoMulti", false);
         clipOn = j.optBoolean("clip", false);
@@ -974,6 +978,7 @@ public class CameraService extends Service {
                     return;                                              // a cat, a shadow, a curtain ...: no alarm
                 }
             }
+            if (n > 0 && doorBeepOn) DoorBeep.play(getApplicationContext());          // "tit" at once: before the face wait, photo and upload
             if (n > 0 && voiceWarn) earlyVoice(n);                      // speak NOW; the best-photo wait below no longer delays the voice
             if (n > 0 && !personDet.faceUnavailable()) {                 // best shot: a picture with the face if one comes in ~2.5 s, else the big-body-part one
                 boolean face = personDet.hasFace(bmp, dark);
@@ -1047,9 +1052,12 @@ public class CameraService extends Service {
         if (crossed || now - lastMotionPost > 4000) {                    // the server sends one message per motionGap anyway
             lastMotionPost = now;
             byte[] jpg = motionPhoto ? jpegOf(bmp, dark) : null;
+            if (doorBeepOn && people == 0) DoorBeep.play(getApplicationContext());      // plain movement (no person check): beep too
+            final byte[] keepJ = doorBeepOn ? (jpg != null ? jpg : (bmp != null ? jpegOf(bmp, dark, false) : null)) : null;   // kept on this phone
+            final Context kctx = getApplicationContext();
             final byte[] fj = jpg; final int fp = people; final String fn = names; final java.util.List<float[]> fe = jpg != null ? embs : null; final int fport = port;
             final String fk = kind, ft = txt;
-            new Thread(() -> postAlert(fport, fp, fj, fn, fe, fk, ft), "cc-alert").start();   // upload does not hold up the next look
+            new Thread(() -> { if (keepJ != null) EntryPhotos.save(kctx, keepJ); postAlert(fport, fp, fj, fn, fe, fk, ft); }, "cc-alert").start();   // upload does not hold up the next look
             if (!known) afterAlert(dark);                                // an allowed person: one photo is enough
         }
         if (motionTorchWanted && !motionTorchActive && now - torchOffAt > 10000) {
@@ -1364,7 +1372,7 @@ public class CameraService extends Service {
                         safeRev = j.optLong("rev", safeRev);
                         lastCfg = j;
                         if (!j.optBoolean("batterySafe", false)) leaveSafe();      // the loop ends itself when the new loops start
-                        else applyMotionCfg(j);
+                        else { applyMotionCfg(j); checkTest(j); }
                     }
                 }
                 boolean active = !paused && !serverGone && detActive();
@@ -1529,6 +1537,7 @@ public class CameraService extends Service {
 
     private void applyCfg(JSONObject j0) {
         if (stopped) return;
+        checkTest(j0);
         if (safe) return;                                         // battery safe mode: safeLoop reads the settings itself
         if (j0.optBoolean("batterySafe", false)) { enterSafe(); return; }
         applyMotionCfg(j0);
@@ -1778,6 +1787,29 @@ public class CameraService extends Service {
                 stopJpeg();
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** The owner's test button (any mode, safe mode too): one picture of this very moment goes to the CCTV group at once. */
+    private void checkTest(JSONObject j) {
+        long t = j.optLong("testSeq", 0);
+        if (t <= testDone) return;
+        testDone = t;
+        new Thread(this::sendTest, "cc-test").start();
+    }
+
+    private void sendTest() {
+        try {
+            if (paused || stopped) { postJson(port, "/tel/cam/state", "{\"testErr\":\"camera off\"}"); return; }
+            Bitmap b = snapshot();
+            boolean dark = night || motionDet.meanLuma() < 55;
+            byte[] jpg = b != null ? jpegOf(b, dark, false) : null;
+            if (jpg == null) { postJson(port, "/tel/cam/state", "{\"testErr\":\"no picture\"}"); return; }
+            if (doorBeepOn) DoorBeep.play(getApplicationContext(), true);            // you also hear that the phone is alive
+            postAlert(port, 0, jpg, "", null, "test", "🧪 টেস্ট ছবি (" + (safe ? "সেফ" : rtcMode ? "WebRTC" : "JPEG") + " মোড)");
+            postJson(port, "/tel/cam/state", "{\"testOk\":true}");
+        } catch (Throwable e) {
+            postJson(port, "/tel/cam/state", "{\"testErr\":\"error\"}");
         }
     }
 
