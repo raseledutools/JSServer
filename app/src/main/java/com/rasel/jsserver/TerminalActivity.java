@@ -257,9 +257,10 @@ public class TerminalActivity extends Activity {
         return sb.toString();
     }
 
-    /** newest alpine-minirootfs file name on this mirror (yaml first, directory page second) */
-    private static String findRootfs(String base, String arch) {
+    /** newest alpine-minirootfs file name on this mirror (yaml first, directory page second); throws with the REAL reason */
+    private static String findRootfs(String base, String arch) throws Exception {
         String pat = "alpine-minirootfs-(\\d+\\.\\d+\\.\\d+)-" + arch + "\\.tar\\.gz";
+        StringBuilder why = new StringBuilder();
         for (String page : new String[]{"latest-releases.yaml", ""}) {
             try {
                 String txt = readAll(httpGet(base + page));
@@ -271,10 +272,12 @@ public class TerminalActivity extends Activity {
                     if (bv == null || v[0] > bv[0] || (v[0] == bv[0] && (v[1] > bv[1] || (v[1] == bv[1] && v[2] > bv[2])))) { bv = v; best = m.group(0); }
                 }
                 if (best != null) return best;
-            } catch (Exception ignored) {
+                why.append(page.isEmpty() ? "index" : "yaml").append(": ").append(txt.length()).append(" bytes, নাম নেই (").append(arch).append(") ");
+            } catch (Exception e) {
+                why.append(page.isEmpty() ? "index" : "yaml").append(": ").append(e.getClass().getSimpleName()).append(' ').append(e.getMessage()).append(' ');
             }
         }
-        return null;
+        throw new Exception(why.toString().trim());
     }
 
     private void installAlpine(Say say) throws Exception {
@@ -287,8 +290,16 @@ public class TerminalActivity extends Activity {
             String host = base.substring(8, base.indexOf('/', 8));
             try {
                 say.say(host + " এ যুক্ত হচ্ছে…");
-                String file = findRootfs(base, arch);
-                if (file == null) throw new Exception("ফাইলের তালিকা পাওয়া যায়নি");
+                String file = null;
+                try {
+                    file = findRootfs(base, arch);
+                } catch (Exception le) {
+                    // listing unavailable: try well-known names directly
+                    for (String v : new String[]{"3.22.2", "3.22.1", "3.22.0", "3.21.4", "3.21.3"}) {
+                        try { httpGet(base + "alpine-minirootfs-" + v + "-" + arch + ".tar.gz").disconnect(); file = "alpine-minirootfs-" + v + "-" + arch + ".tar.gz"; break; } catch (Exception ignored) { }
+                    }
+                    if (file == null) throw le;
+                }
                 java.net.HttpURLConnection c = httpGet(base + file);
                 long total = c.getContentLengthLong(), n0 = 0;
                 try (java.io.InputStream in = c.getInputStream(); java.io.FileOutputStream fo = new java.io.FileOutputStream(tgz)) {
