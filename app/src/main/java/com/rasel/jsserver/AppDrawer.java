@@ -88,7 +88,9 @@ final class AppDrawer {
         TextView sub = text("অ্যাপের মেনু", 12, MUTED, false);
         p.addView(sub);
         p.addView(space(18));
-        p.addView(item("⌨", "Terminal", "কমান্ড লিখে চালান (Termux এর মতো)", this::openTerminal));
+        p.addView(item("⌨", "Terminal", "কমান্ড লিখে চালান (Termux এর মতো)", () -> openTerminal(false)));
+        p.addView(space(10));
+        p.addView(item("🐧", "Linux", "pkg install / apk add দিয়ে প্যাকেজ (Alpine)", () -> openTerminal(true)));
 
         FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(dp(290), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START);
         layer.addView(p, plp);
@@ -116,7 +118,7 @@ final class AppDrawer {
         panel.animate().translationX(-dp(290)).setDuration(150).withEndAction(() -> root.removeView(l)).start();
     }
 
-    private void openTerminal() {
+    private void openTerminal(final boolean linux) {
         close();
         final EditText pin = new EditText(a);
         pin.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -124,7 +126,7 @@ final class AppDrawer {
         new AlertDialog.Builder(a).setTitle("Terminal").setView(pin)
                 .setPositiveButton("খুলুন", (dg, w) -> {
                     if (pin.getText().toString().trim().equals(ServerPass.get(a))) {
-                        a.startActivity(new Intent(a, TerminalActivity.class));
+                        a.startActivity(new Intent(a, TerminalActivity.class).putExtra("linux", linux));
                     } else {
                         Toast.makeText(a, "পাসওয়ার্ড ভুল", Toast.LENGTH_SHORT).show();
                     }

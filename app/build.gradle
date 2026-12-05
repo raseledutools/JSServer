@@ -68,6 +68,7 @@ android {
         jniLibs {
             useLegacyPackaging = true      // compress .so files -> much smaller APK
             pickFirsts += '**/libnode.so'
+            keepDebugSymbols += '**/libproot*.so'
             keepDebugSymbols += '**/libbusybox.so'      // static executable run by the Terminal: never strip it
             pickFirsts += '**/libc++_shared.so'
         }

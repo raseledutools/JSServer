@@ -87,7 +87,8 @@ public class TerminalActivity extends Activity {
         root.addView(hs, new LinearLayout.LayoutParams(-1, dp(44)));
 
         setContentView(root);
-        startSession();
+        if (getIntent().getBooleanExtra("linux", false)) ensureLinux();
+        else startSession();
         view.requestFocus();
         view.post(this::showKeyboard);
     }
@@ -174,6 +175,128 @@ public class TerminalActivity extends Activity {
         session = new TerminalSession(shell, home.getAbsolutePath(), args, env.toArray(new String[0]), 3000, new SessionClient());
         view.attachSession(session);
         if (!haveBb) Toast.makeText(this, "busybox নেই: শুধু Android এর sh চলছে", Toast.LENGTH_LONG).show();
+    }
+
+
+    // ---------------------------------------------------------------- Linux (Alpine in proot): apk / pkg / apt style packages
+    private File linuxDir() { return new File(getFilesDir(), "linux"); }
+    private File rootfs() { return new File(linuxDir(), "root"); }
+
+    private void ensureLinux() {
+        String nl = getApplicationInfo().nativeLibraryDir;
+        if (!new File(nl, "libproot.so").exists() || !new File(nl, "libbusybox.so").exists()) {
+            Toast.makeText(this, "এই বিল্ডে proot নেই (শুধু arm ফোনে চলে)", Toast.LENGTH_LONG).show();
+            startSession();
+            return;
+        }
+        if (new File(linuxDir(), ".ok").exists()) { startLinux(); return; }
+        final android.widget.TextView msg = new android.widget.TextView(this);
+        msg.setPadding(dp(22), dp(14), dp(22), dp(6));
+        msg.setText("Linux (Alpine) প্রথমবার নামানো হচ্ছে… (প্রায় ৪ MB, ইন্টারনেট লাগবে)");
+        final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).setTitle("🐧 Linux সেটআপ").setView(msg).setCancelable(false).create();
+        dlg.show();
+        new Thread(() -> {
+            try {
+                installAlpine(t -> runOnUiThread(() -> msg.setText(t)));
+                runOnUiThread(() -> { dlg.dismiss(); startLinux(); });
+            } catch (final Exception e) {
+                runOnUiThread(() -> { dlg.dismiss(); Toast.makeText(this, "Linux নামানো যায়নি: " + e.getMessage(), Toast.LENGTH_LONG).show(); finish(); });
+            }
+        }, "linux-setup").start();
+    }
+
+    private interface Say { void say(String t); }
+
+    private void installAlpine(Say say) throws Exception {
+        String abi = android.os.Build.SUPPORTED_ABIS[0];
+        String arch = abi.startsWith("arm64") ? "aarch64" : "armv7";
+        String base = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/" + arch + "/";
+        String file = "alpine-minirootfs-3.21.3-" + arch + ".tar.gz";
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(base + "latest-releases.yaml").openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()))) {
+                String ln;
+                while ((ln = r.readLine()) != null) {
+                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("file:\\s*(alpine-minirootfs-[^\\s]+\\.tar\\.gz)").matcher(ln);
+                    if (m.find()) { file = m.group(1); break; }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        File tgz = new File(getCacheDir(), "alpine.tgz");
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(base + file).openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        long total = c.getContentLengthLong(), got = 0;
+        try (java.io.InputStream in = c.getInputStream(); java.io.FileOutputStream fo = new java.io.FileOutputStream(tgz)) {
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                fo.write(buf, 0, n);
+                got += n;
+                say.say("নামছে… " + (got / 1024) + (total > 0 ? " / " + (total / 1024) : "") + " KB");
+            }
+        }
+        say.say("ফাইল খোলা হচ্ছে…");
+        File root = rootfs();
+        deleteAll(root);
+        root.mkdirs();
+        String bb = getApplicationInfo().nativeLibraryDir + "/libbusybox.so";
+        Process p = new ProcessBuilder(bb, "tar", "xzf", tgz.getAbsolutePath(), "-C", root.getAbsolutePath()).redirectErrorStream(true).start();
+        StringBuilder log = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            String ln;
+            while ((ln = r.readLine()) != null) if (log.length() < 600) log.append(ln).append('\n');
+        }
+        if (p.waitFor() != 0) throw new Exception("tar: " + log);
+        tgz.delete();
+        new File(root, "etc").mkdirs();
+        try (FileWriter fw = new FileWriter(new File(root, "etc/resolv.conf"))) { fw.write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n"); }
+        File pkg = new File(root, "usr/local/bin/pkg");
+        pkg.getParentFile().mkdirs();
+        try (FileWriter fw = new FileWriter(pkg)) {
+            fw.write("#!/bin/sh\n# pkg / apt style front end for Alpine's apk\ncmd=\"$1\"; [ $# -gt 0 ] && shift\ncase \"$cmd\" in\n"
+                    + "  install|add) apk update >/dev/null 2>&1; apk add \"$@\" ;;\n  remove|uninstall|purge) apk del \"$@\" ;;\n"
+                    + "  update) apk update ;;\n  upgrade|full-upgrade) apk update && apk upgrade ;;\n  search) apk search \"$@\" ;;\n"
+                    + "  list) apk list \"$@\" ;;\n  *) echo 'pkg install|remove|update|upgrade|search <name>' ;;\nesac\n");
+        }
+        pkg.setExecutable(true, false);
+        File apt = new File(root, "usr/local/bin/apt");
+        try (FileWriter fw = new FileWriter(apt)) { fw.write("#!/bin/sh\nexec pkg \"$@\"\n"); }
+        apt.setExecutable(true, false);
+        try (FileWriter fw = new FileWriter(new File(linuxDir(), ".ok"))) { fw.write("1"); }
+    }
+
+    private static void deleteAll(File f) {
+        File[] k = f.listFiles();
+        if (k != null) for (File x : k) { boolean link = false;
+            try { link = !x.getCanonicalPath().equals(new File(x.getParentFile().getCanonicalFile(), x.getName()).getPath()); } catch (Exception ignored) { }
+            if (!link && x.isDirectory()) deleteAll(x); x.delete(); }
+        f.delete();
+    }
+
+    private void startLinux() {
+        String nl = getApplicationInfo().nativeLibraryDir;
+        File tmp = new File(linuxDir(), "tmp");
+        tmp.mkdirs();
+        List<String> env = new ArrayList<>();
+        env.add("PROOT_TMP_DIR=" + tmp.getAbsolutePath());
+        env.add("PROOT_LOADER=" + nl + "/libproot-loader.so");
+        if (new File(nl, "libproot-loader32.so").exists()) env.add("PROOT_LOADER_32=" + nl + "/libproot-loader32.so");
+        env.add("PROOT_NO_SECCOMP=1");
+        env.add("HOME=/root");
+        env.add("USER=root");
+        env.add("TERM=xterm-256color");
+        env.add("COLORTERM=truecolor");
+        env.add("LANG=C.UTF-8");
+        env.add("PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin");
+        String[] args = {"proot", "-0", "-r", rootfs().getAbsolutePath(), "-b", "/dev", "-b", "/proc", "-b", "/sys",
+                "--link2symlink", "--kill-on-exit", "--tcsetsf2tcsets", "-w", "/root", "/bin/sh", "-l"};
+        session = new TerminalSession(nl + "/libproot.so", getFilesDir().getAbsolutePath(), args, env.toArray(new String[0]), 3000, new SessionClient());
+        view.attachSession(session);
+        Toast.makeText(this, "Linux: pkg install <নাম> / apk add <নাম>", Toast.LENGTH_LONG).show();
     }
 
     /** one symlink per busybox applet in home/bin (ls, cat, vi, wget, tar ...) so they can be typed like normal commands */
