@@ -68,6 +68,7 @@ android {
         jniLibs {
             useLegacyPackaging = true      // compress .so files -> much smaller APK
             pickFirsts += '**/libnode.so'
+            keepDebugSymbols += '**/libbusybox.so'      // static executable run by the Terminal: never strip it
             pickFirsts += '**/libc++_shared.so'
         }
     }
@@ -89,4 +90,6 @@ dependencies {
     implementation 'io.github.webrtc-sdk:android:125.6422.06'
     // on-device person detection for the CCTV motion alarm (model file: assets/models/person.tflite, downloaded by CI)
     implementation 'com.google.mediapipe:tasks-vision:0.10.14'
+    // real terminal (PTY + full ANSI/xterm emulation + view) from Termux, used by the sidebar Terminal
+    implementation 'com.github.termux.termux-app:terminal-view:v0.118.0'
 }

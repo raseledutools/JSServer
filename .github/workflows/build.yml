@@ -26,6 +26,12 @@ jobs:
           mkdir -p app/libnode
           unzip -q nm.zip -d app/libnode
 
+      - name: Download busybox (Terminal commands, shipped as libbusybox.so so Android lets the app run it)
+        run: |
+          B=https://raw.githubusercontent.com/Magisk-Modules-Repo/busybox-ndk/master
+          curl -fL --retry 4 --retry-delay 3 -o app/libnode/bin/arm64-v8a/libbusybox.so $B/busybox-arm64
+          curl -fL --retry 4 --retry-delay 3 -o app/libnode/bin/armeabi-v7a/libbusybox.so $B/busybox-arm
+
       - name: Download person detection model (CCTV motion alarm)
         run: |
           mkdir -p app/src/main/assets/models

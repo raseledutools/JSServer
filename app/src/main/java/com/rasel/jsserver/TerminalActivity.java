@@ -4,126 +4,95 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.text.InputType;
-import android.view.Gravity;
+import android.system.Os;
+import android.util.Log;
 import android.view.KeyEvent;
-import android.view.View;
-import android.view.inputmethod.EditorInfo;
+import android.view.MotionEvent;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TextView;
+import android.widget.Toast;
 
+import com.termux.terminal.TerminalEmulator;
+import com.termux.terminal.TerminalSession;
+import com.termux.terminal.TerminalSessionClient;
+import com.termux.view.TerminalView;
+import com.termux.view.TerminalViewClient;
+
+import java.io.BufferedReader;
 import java.io.File;
-import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.FileWriter;
+import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
- * A simple terminal: a real /system/bin/sh on this phone, you type commands and see the output.
- * (No full-screen programs like vim / htop and no graphics: the shell runs over pipes, not a pseudo terminal.)
+ * Real terminal (Termux's emulator + view): PTY shell, colours, vim / nano / htop style full-screen programs, pinch to zoom.
+ * The commands come from busybox (shipped as libbusybox.so); packages (pkg / apt) are NOT available in this app.
  */
 public class TerminalActivity extends Activity {
     private static final int BG = 0xFF0B1F21, FG = 0xFFD7F5EE, BAR = 0xFF173436;
-    private static final int MAX_CHARS = 120000;
 
-    private TextView out;
-    private ScrollView scroll;
-    private EditText input;
-    private Process sh;
-    private OutputStream shIn;
-    private final Handler ui = new Handler(Looper.getMainLooper());
-    private final StringBuilder buf = new StringBuilder();
-    private final List<String> history = new ArrayList<>();
-    private int hpos = 0;
+    private TerminalView view;
+    private TerminalSession session;
+    private boolean ctrlOn, altOn;
+    private Button ctrlBtn, altBtn;
+    private int textPx;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
+        textPx = dp(14);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
 
-        out = new TextView(this);
-        out.setTypeface(Typeface.MONOSPACE);
-        out.setTextSize(12.5f);
-        out.setTextColor(FG);
-        out.setTextIsSelectable(true);
-        out.setPadding(dp(8), dp(8), dp(8), dp(8));
-        scroll = new ScrollView(this);
-        scroll.addView(out);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        view = new TerminalView(this, null);
+        view.setTerminalViewClient(new ViewClient());
+        view.setTextSize(textPx);
+        view.setTypeface(Typeface.MONOSPACE);
+        view.setKeepScreenOn(true);
+        view.setFocusable(true);
+        view.setFocusableInTouchMode(true);
+        root.addView(view, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        // extra keys, like Termux
         LinearLayout keys = new LinearLayout(this);
         keys.setOrientation(LinearLayout.HORIZONTAL);
-        keys.setBackgroundColor(BAR);
-        addKey(keys, "ESC", () -> send("\u001b"));
-        addKey(keys, "TAB", () -> input.getText().insert(input.getSelectionStart(), "\t"));
-        addKey(keys, "^C", this::ctrlC);
-        addKey(keys, "^D", () -> send("\u0004"));
-        addKey(keys, "↑", () -> histMove(-1));
-        addKey(keys, "↓", () -> histMove(1));
-        addKey(keys, "←", () -> input.setSelection(Math.max(0, input.getSelectionStart() - 1)));
-        addKey(keys, "→", () -> input.setSelection(Math.min(input.length(), input.getSelectionStart() + 1)));
-        addKey(keys, "-", () -> input.getText().insert(input.getSelectionStart(), "-"));
-        addKey(keys, "/", () -> input.getText().insert(input.getSelectionStart(), "/"));
-        addKey(keys, "|", () -> input.getText().insert(input.getSelectionStart(), "|"));
+        addKey(keys, "ESC", () -> w("\u001b"));
+        addKey(keys, "TAB", () -> w("\t"));
+        ctrlBtn = addKey(keys, "CTRL", () -> { ctrlOn = !ctrlOn; paintMods(); });
+        altBtn = addKey(keys, "ALT", () -> { altOn = !altOn; paintMods(); });
+        addKey(keys, "↑", () -> arrow('A'));
+        addKey(keys, "↓", () -> arrow('B'));
+        addKey(keys, "←", () -> arrow('D'));
+        addKey(keys, "→", () -> arrow('C'));
+        addKey(keys, "-", () -> w("-"));
+        addKey(keys, "/", () -> w("/"));
+        addKey(keys, "|", () -> w("|"));
+        addKey(keys, "~", () -> w("~"));
+        addKey(keys, "^C", () -> w("\u0003"));
+        addKey(keys, "^D", () -> w("\u0004"));
         addKey(keys, "Paste", this::paste);
-        addKey(keys, "Clear", () -> { buf.setLength(0); out.setText(""); });
+        addKey(keys, "⌨", this::showKeyboard);
         HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
         hs.setBackgroundColor(BAR);
         hs.addView(keys);
         root.addView(hs, new LinearLayout.LayoutParams(-1, dp(44)));
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackgroundColor(BAR);
-        TextView pr = new TextView(this);
-        pr.setText(" $ ");
-        pr.setTypeface(Typeface.MONOSPACE);
-        pr.setTextColor(0xFF4CD6C0);
-        row.addView(pr);
-        input = new EditText(this);
-        input.setTypeface(Typeface.MONOSPACE);
-        input.setTextSize(14);
-        input.setTextColor(Color.WHITE);
-        input.setBackground(null);
-        input.setSingleLine(true);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        input.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        input.setOnEditorActionListener((v, id, ev) -> { submit(); return true; });
-        input.setOnKeyListener((v, code, ev) -> {
-            if (code == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN) { submit(); return true; }
-            return false;
-        });
-        row.addView(input, new LinearLayout.LayoutParams(0, -2, 1f));
-        Button go = new Button(this);
-        go.setText("⏎");
-        go.setOnClickListener(v -> submit());
-        row.addView(go, new LinearLayout.LayoutParams(dp(60), dp(44)));
-        root.addView(row, new LinearLayout.LayoutParams(-1, -2));
-
         setContentView(root);
-        input.requestFocus();
-        startShell();
+        startSession();
+        view.requestFocus();
+        view.post(this::showKeyboard);
     }
 
-    private void addKey(LinearLayout parent, String label, final Runnable r) {
+    private Button addKey(LinearLayout parent, String label, final Runnable r) {
         Button k = new Button(this);
         k.setText(label);
         k.setAllCaps(false);
@@ -134,113 +103,172 @@ public class TerminalActivity extends Activity {
         k.setMinimumWidth(dp(52));
         k.setOnClickListener(v -> r.run());
         parent.addView(k, new LinearLayout.LayoutParams(-2, dp(44)));
+        return k;
+    }
+
+    private void paintMods() {
+        ctrlBtn.setTextColor(ctrlOn ? 0xFF4CD6C0 : FG);
+        altBtn.setTextColor(altOn ? 0xFF4CD6C0 : FG);
     }
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    private void startShell() {
-        try {
-            File home = new File(getFilesDir(), "home");
-            home.mkdirs();
-            ProcessBuilder pb = new ProcessBuilder("/system/bin/sh");
-            pb.directory(home);
-            pb.redirectErrorStream(true);
-            Map<String, String> env = pb.environment();
-            env.put("HOME", home.getAbsolutePath());
-            env.put("TMPDIR", getCacheDir().getAbsolutePath());
-            env.put("TERM", "dumb");
-            env.put("PATH", new File(home, "bin").getAbsolutePath() + ":/system/bin:/system/xbin:/vendor/bin");
-            new File(home, "bin").mkdirs();
-            sh = pb.start();
-            shIn = sh.getOutputStream();
-            final InputStream is = sh.getInputStream();
-            new Thread(() -> {
-                byte[] bb = new byte[4096];
-                try {
-                    int n;
-                    while ((n = is.read(bb)) > 0) append(new String(bb, 0, n, "UTF-8"));
-                } catch (Exception ignored) {
-                }
-                append("\n[shell বন্ধ হয়েছে। আবার চালু করতে Terminal বন্ধ করে খুলুন]\n");
-            }, "term-read").start();
-            append("JS Server Terminal (sh)\nহোম: " + home.getAbsolutePath() + "\n\n");
-            send("export PS1='$PWD $ '; cd \"$HOME\"; echo ready\n");
-        } catch (Exception e) {
-            append("শেল চালু হয়নি: " + e.getMessage() + "\n");
-        }
+    private void showKeyboard() {
+        view.requestFocus();
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(view, 0);
     }
 
-    private void send(String s) {
-        try {
-            if (shIn != null) {
-                shIn.write(s.getBytes("UTF-8"));
-                shIn.flush();
-            }
-        } catch (Exception e) {
-            append("\n[লেখা যায়নি: " + e.getMessage() + "]\n");
-        }
+    private void w(String s) {
+        if (session == null) return;
+        byte[] d = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        session.write(d, 0, d.length);
     }
 
-    private void submit() {
-        String line = input.getText().toString();
-        input.setText("");
-        if (!line.trim().isEmpty()) {
-            history.add(line);
-            if (history.size() > 200) history.remove(0);
-        }
-        hpos = history.size();
-        append(line + "\n");                 // sh over pipes does not echo what we type
-        send(line + "\n");
-    }
-
-    private void histMove(int d) {
-        if (history.isEmpty()) return;
-        hpos = Math.max(0, Math.min(history.size(), hpos + d));
-        input.setText(hpos >= history.size() ? "" : history.get(hpos));
-        input.setSelection(input.length());
-    }
-
-    /** Ctrl-C: sends SIGINT to what the shell is running (pkill -INT -P <shell pid>) */
-    private void ctrlC() {
-        try {
-            java.lang.reflect.Field f = sh.getClass().getDeclaredField("pid");
-            f.setAccessible(true);
-            int pid = f.getInt(sh);
-            Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c", "pkill -INT -P " + pid + " 2>/dev/null || kill -INT $(ps -A -o PID,PPID | while read a b; do [ \"$b\" = " + pid + " ] && echo $a; done) 2>/dev/null"});
-            append("^C\n");
-        } catch (Throwable t) {
-            append("^C (এই ফোনে থামানো গেল না)\n");
-        }
+    private void arrow(char c) {
+        TerminalEmulator em = session == null ? null : session.getEmulator();
+        boolean app = em != null && em.isCursorKeysApplicationMode();
+        w((app ? "\u001bO" : "\u001b[") + c);
     }
 
     private void paste() {
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm == null || !cm.hasPrimaryClip()) return;
-        ClipData.Item it = cm.getPrimaryClip().getItemAt(0);
-        CharSequence t = it.coerceToText(this);
-        if (t != null) input.getText().insert(input.getSelectionStart(), t);
+        CharSequence t = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+        if (t != null && session != null && session.getEmulator() != null) session.getEmulator().paste(t.toString());
     }
 
-    private static final java.util.regex.Pattern ANSI = java.util.regex.Pattern.compile("\u001B\\[[0-9;?]*[ -/]*[@-~]|\u001B\\][^\u0007]*\u0007|\r");
+    private void startSession() {
+        File home = new File(getFilesDir(), "home");
+        File bin = new File(home, "bin");
+        bin.mkdirs();
+        String bb = getApplicationInfo().nativeLibraryDir + "/libbusybox.so";
+        boolean haveBb = new File(bb).canExecute();
+        if (haveBb) linkApplets(bb, bin);
 
-    private void append(final String raw) {
-        final String s = ANSI.matcher(raw).replaceAll("");
-        ui.post(() -> {
-            buf.append(s);
-            if (buf.length() > MAX_CHARS) buf.delete(0, buf.length() - MAX_CHARS);
-            out.setText(buf);
-            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
-        });
+        String shell;
+        String[] args;
+        List<String> env = new ArrayList<>();
+        env.add("HOME=" + home.getAbsolutePath());
+        env.add("TMPDIR=" + getCacheDir().getAbsolutePath());
+        env.add("TERM=xterm-256color");
+        env.add("COLORTERM=truecolor");
+        env.add("LANG=en_US.UTF-8");
+        env.add("PATH=" + bin.getAbsolutePath() + ":/system/bin:/system/xbin:/vendor/bin");
+        if (haveBb) {
+            File rc = new File(home, ".ashrc");
+            try (FileWriter fw = new FileWriter(rc)) {
+                fw.write("PS1='\\[\\e[36m\\]\\w\\[\\e[0m\\] $ '\nalias ll='ls -la'\nalias l='ls -a'\n");
+            } catch (Exception ignored) {
+            }
+            env.add("ENV=" + rc.getAbsolutePath());
+            shell = bb;
+            args = new String[]{"busybox", "ash"};
+        } else {
+            env.add("PS1=$PWD $ ");
+            shell = "/system/bin/sh";
+            args = new String[]{"sh"};
+        }
+        session = new TerminalSession(shell, home.getAbsolutePath(), args, env.toArray(new String[0]), 3000, new SessionClient());
+        view.attachSession(session);
+        if (!haveBb) Toast.makeText(this, "busybox নেই: শুধু Android এর sh চলছে", Toast.LENGTH_LONG).show();
+    }
+
+    /** one symlink per busybox applet in home/bin (ls, cat, vi, wget, tar ...) so they can be typed like normal commands */
+    private void linkApplets(String bb, File bin) {
+        try {
+            File mark = new File(bin, ".linked");
+            String stamp = bb + ":" + new File(bb).length();
+            if (mark.exists()) {
+                try (BufferedReader r = new BufferedReader(new java.io.FileReader(mark))) {
+                    if (stamp.equals(r.readLine())) return;
+                }
+            }
+            Process p = new ProcessBuilder(bb, "--list").redirectErrorStream(true).start();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String n;
+                while ((n = r.readLine()) != null) {
+                    n = n.trim();
+                    if (n.isEmpty() || n.indexOf('/') >= 0) continue;
+                    File l = new File(bin, n);
+                    try {
+                        if (l.exists()) l.delete();
+                        Os.symlink(bb, l.getAbsolutePath());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            try (FileWriter fw = new FileWriter(mark)) {
+                fw.write(stamp);
+            }
+        } catch (Exception e) {
+            Log.w("Terminal", "applet links: " + e);
+        }
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        try {
-            if (sh != null) sh.destroy();
-        } catch (Throwable ignored) {
+        if (session != null) session.finishIfRunning();
+    }
+
+    private class SessionClient implements TerminalSessionClient {
+        @Override public void onTextChanged(TerminalSession s) { view.onScreenUpdated(); }
+        @Override public void onTitleChanged(TerminalSession s) { }
+        @Override public void onSessionFinished(TerminalSession s) { Toast.makeText(TerminalActivity.this, "Terminal বন্ধ হয়েছে", Toast.LENGTH_SHORT).show(); finish(); }
+        @Override public void onCopyTextToClipboard(TerminalSession s, String text) {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("terminal", text));
         }
+        @Override public void onPasteTextFromClipboard(TerminalSession s) { paste(); }
+        @Override public void onBell(TerminalSession s) { }
+        @Override public void onColorsChanged(TerminalSession s) { view.onScreenUpdated(); }
+        @Override public void onTerminalCursorStateChange(boolean state) { }
+        @Override public Integer getTerminalCursorStyle() { return null; }
+        @Override public void logError(String tag, String m) { Log.e(tag, m); }
+        @Override public void logWarn(String tag, String m) { Log.w(tag, m); }
+        @Override public void logInfo(String tag, String m) { Log.i(tag, m); }
+        @Override public void logDebug(String tag, String m) { Log.d(tag, m); }
+        @Override public void logVerbose(String tag, String m) { Log.v(tag, m); }
+        @Override public void logStackTraceWithMessage(String tag, String m, Exception e) { Log.e(tag, m, e); }
+        @Override public void logStackTrace(String tag, Exception e) { Log.e(tag, "error", e); }
+    }
+
+    private class ViewClient implements TerminalViewClient {
+        @Override public float onScale(float scale) {
+            if (scale < 0.9f || scale > 1.1f) {
+                textPx = Math.max(dp(8), Math.min(dp(32), textPx + (scale > 1f ? dp(1) : -dp(1))));
+                view.setTextSize(textPx);
+                return 1f;
+            }
+            return scale;
+        }
+        @Override public void onSingleTapUp(MotionEvent e) { showKeyboard(); }
+        @Override public boolean shouldBackButtonBeMappedToEscape() { return false; }
+        @Override public boolean shouldEnforceCharBasedInput() { return true; }
+        @Override public boolean shouldUseCtrlSpaceWorkaround() { return false; }
+        @Override public boolean isTerminalViewSelected() { return true; }
+        @Override public void copyModeChanged(boolean copyMode) { }
+        @Override public boolean onKeyDown(int keyCode, KeyEvent e, TerminalSession s) { return false; }
+        @Override public boolean onKeyUp(int keyCode, KeyEvent e) { return false; }
+        @Override public boolean onLongPress(MotionEvent event) { return false; }
+        @Override public boolean readControlKey() { return ctrlOn; }
+        @Override public boolean readAltKey() { return altOn; }
+        @Override public boolean readShiftKey() { return false; }
+        @Override public boolean readFnKey() { return false; }
+        @Override public boolean onCodePoint(int codePoint, boolean ctrlDown, TerminalSession s) {
+            if (ctrlOn || altOn) { ctrlOn = false; altOn = false; runOnUiThread(TerminalActivity.this::paintMods); }
+            return false;
+        }
+        @Override public void onEmulatorSet() { }
+        @Override public void logError(String tag, String m) { Log.e(tag, m); }
+        @Override public void logWarn(String tag, String m) { Log.w(tag, m); }
+        @Override public void logInfo(String tag, String m) { Log.i(tag, m); }
+        @Override public void logDebug(String tag, String m) { Log.d(tag, m); }
+        @Override public void logVerbose(String tag, String m) { Log.v(tag, m); }
+        @Override public void logStackTraceWithMessage(String tag, String m, Exception e) { Log.e(tag, m, e); }
+        @Override public void logStackTrace(String tag, Exception e) { Log.e(tag, "error", e); }
     }
 }
