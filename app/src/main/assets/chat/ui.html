@@ -1010,7 +1010,7 @@ function homeMenu() {
   d.btn('✏  Change my name', 'ghost', function () {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
   });
-  if (REMOTE) {
+  if (REMOTE && S.owner) {                                   // server on / off / + CCTV: only the controller (owner) sees these
     d.btn('🖥  শুধু সার্ভার চালু (CCTV বন্ধ)', 'ghost', function () { ctlMode('server'); });
     d.btn('⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)', 'ghost', function () { ctlMode('off'); });
     d.btn('🖥📹  সার্ভার + CCTV দুটোই চালু', 'ghost', function () { ctlMode('both'); });
@@ -3331,7 +3331,8 @@ function stopRemote() {                                // the controller switche
     if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'বন্ধ করুন', send);
   }).btn('Cancel', 'outline', function () {});
 }
-function ctlMode(cmd) {                               // controller: server / CCTV mode from anywhere (through Firebase, same PIN as start / stop)
+function ctlMode(cmd) {
+  if (!S.owner) { toast('শুধু মালিক (Controller) পারবেন'); return; }                               // controller: server / CCTV mode from anywhere (through Firebase, same PIN as start / stop)
   var T = { off: ['সার্ভার বন্ধ করবেন?', 'চ্যাট আর CC Camera সব বন্ধ হয়ে যাবে। আবার চালু করতে সেটিং থেকে বা পেজের ডটে চাপুন।', 'ফোনকে সার্ভার ও CCTV বন্ধ করতে বলা হয়েছে'],
             server: ['শুধু সার্ভার চালু', 'সার্ভার চালু থাকবে, CCTV বন্ধ থাকবে।', 'ফোনকে শুধু সার্ভার চালু রাখতে বলা হয়েছে'],
             both: ['সার্ভার + CCTV চালু', 'সার্ভার চালু হবে, তারপর CC Camera চালু হবে।', 'ফোনকে সার্ভার ও CCTV চালু করতে বলা হয়েছে'] }[cmd];
