@@ -165,7 +165,6 @@ public class ChatActivity extends Activity {
             }
         });
         setContentView(web, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        AppDrawer.attach(this);
         web.loadUrl(PAGE_URL);
     }
 

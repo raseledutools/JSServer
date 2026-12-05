@@ -26,24 +26,6 @@ jobs:
           mkdir -p app/libnode
           unzip -q nm.zip -d app/libnode
 
-      - name: Download busybox (Terminal commands, shipped as libbusybox.so so Android lets the app run it)
-        run: |
-          B=https://raw.githubusercontent.com/Magisk-Modules-Repo/busybox-ndk/master
-          curl -fL --retry 4 --retry-delay 3 -o app/libnode/bin/arm64-v8a/libbusybox.so $B/busybox-arm64
-          curl -fL --retry 4 --retry-delay 3 -o app/libnode/bin/armeabi-v7a/libbusybox.so $B/busybox-arm
-
-      - name: Download proot (Linux inside the Terminal, shipped as libproot*.so)
-        run: |
-          P=https://github.com/green-green-avk/build-proot-android/raw/master/packages
-          mkdir -p pr64 pr32
-          curl -fL --retry 4 --retry-delay 3 -o pr64.tgz $P/proot-android-aarch64.tar.gz && tar xzf pr64.tgz -C pr64
-          curl -fL --retry 4 --retry-delay 3 -o pr32.tgz $P/proot-android-armv7a.tar.gz && tar xzf pr32.tgz -C pr32
-          cp pr64/root/bin/proot app/libnode/bin/arm64-v8a/libproot.so
-          cp pr64/root/libexec/proot/loader app/libnode/bin/arm64-v8a/libproot-loader.so
-          cp pr64/root/libexec/proot/loader32 app/libnode/bin/arm64-v8a/libproot-loader32.so
-          cp pr32/root/bin/proot app/libnode/bin/armeabi-v7a/libproot.so
-          cp pr32/root/libexec/proot/loader app/libnode/bin/armeabi-v7a/libproot-loader.so
-
       - name: Download person detection model (CCTV motion alarm)
         run: |
           mkdir -p app/src/main/assets/models

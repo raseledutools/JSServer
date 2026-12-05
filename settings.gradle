@@ -10,7 +10,6 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven { url 'https://jitpack.io'; content { includeGroup 'com.github.termux.termux-app' } }   // Termux terminal-view / terminal-emulator
     }
 }
 rootProject.name = "JSServer"
