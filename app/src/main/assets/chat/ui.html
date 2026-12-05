@@ -698,7 +698,7 @@ function sendAcks() {
 }
 var notified = Date.now();
 function notifyNew(d) {
-  if (d.full || !window.Notification || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
+  if (d.full || wpOn || !window.Notification || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
   d.msgs.forEach(function (m) {
     if (m.from === me || m.del || m.ts - S.skew <= notified || !visible(m)) return;
     notified = m.ts - S.skew;
@@ -777,7 +777,8 @@ function renderLogin() {
       me = d.num; token = d.token; lsSet('tel_num', me); lsSet('tel_token', token); pushSync();
       if (d.name) lsSet('chatName', d.name);
       loadLocal(); loadOutbox(); loadSent(); loadMedia(); screen = 'home'; tab = 'chats'; render(); startSync();
-      try { if (window.Notification && Notification.permission === 'default') Notification.requestPermission(); } catch (x) {}
+      try { if (!wpOk && window.Notification && Notification.permission === 'default') Notification.requestPermission(); } catch (x) {}
+      wpAsk();
     }).catch(function (x) {
       btn.disabled = false;
       err.textContent = x.status === 403 ? 'এই নম্বরের PIN ভুল।' : x.status === 429 ? 'অনেকবার চেষ্টা হয়েছে। কয়েক মিনিট পরে আবার করুন।' : x.status === 404 ? 'ফোনের JS Server অ্যাপ আপডেট করুন।' : 'সার্ভারে পৌঁছানো যায়নি।';
@@ -803,7 +804,7 @@ setInterval(function () { if (typeof KEY !== 'undefined') pushSync(); }, 60000);
 setTimeout(function () { if (typeof KEY !== 'undefined') pushSync(); }, 3000);
 function loggedOut() {
   if (!token) return;
-  token = ''; lsSet('tel_token', null); syncGen++; if (syncCtl) syncCtl.abort(); pushSync();
+  token = ''; lsSet('tel_token', null); wpOff(); syncGen++; if (syncCtl) syncCtl.abort(); pushSync();
   endCall(false);
   layers.slice().forEach(function (l) { l.close(); });
   connected = false; screen = 'home'; render();
@@ -3155,7 +3156,7 @@ function showIncoming(m) {
     round('Accept', video ? '🎥' : '📞', 'green', function () { accept(m); })]);
   ringStart(false);
   r.timer = setTimeout(stopIncoming, Math.max(5000, 40000 - (now() - m.ts)));
-  if (document.visibilityState !== 'visible' && window.Notification && Notification.permission === 'granted') try { new Notification(nameOf(m.from), { body: 'Incoming ' + (video ? 'video' : 'voice') + ' call', tag: 'call' }); } catch (e) {}
+  if (!wpOn && document.visibilityState !== 'visible' && window.Notification && Notification.permission === 'granted') try { new Notification(nameOf(m.from), { body: 'Incoming ' + (video ? 'video' : 'voice') + ' call', tag: 'call' }); } catch (e) {}
 }
 function stopIncoming() { if (!ringing) return; ringStop(); clearTimeout(ringing.timer); ringing.ui.l.close(); ringing = null; }
 function accept(m) {
@@ -3371,6 +3372,63 @@ function askStart(manual) {                           // sent ONLY when the serv
     }).catch(function (e) { waitingAfter = null; $('go').disabled = false; setStatus('off', 'সার্ভার বন্ধ'); toast('অনুরোধ পাঠানো যায়নি (' + e.message + ')'); });
   });
 }
+
+/* ============================== web push (web page only; the app has its own PushService) ============================== */
+var wpOk = REMOTE && !window.JSApp && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+var wpFor = '', wpBusy = false, wpWait = 0, wpOn = false;
+function wpBytes(s) { return Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), function (c) { return c.charCodeAt(0); }); }
+function wpActive(reg) {                      // not serviceWorker.ready: that may hand back the worker of the site root
+  var w = reg.installing || reg.waiting;
+  if (reg.active || !w) return Promise.resolve(reg);
+  return new Promise(function (ok) { w.addEventListener('statechange', function () { if (w.state === 'activated') ok(reg); }); });
+}
+function wpSync() {                           // give the server phone this browser's push address (once per login and server link)
+  if (!wpOk || Notification.permission !== 'granted' || !base || !token || token === 'offline') return;
+  var tag = base + '|' + token;
+  if (wpFor === tag || wpBusy || Date.now() < wpWait) return;
+  wpBusy = true;
+  var url = base, auth = { Authorization: 'Bearer ' + token };
+  fetch(url + '/tel/push/key', { headers: auth, cache: 'no-store' }).then(function (r) {
+    if (r.status === 404) { wpFor = tag; return; }            // the server phone has the old app
+    if (!r.ok) throw new Error('http ' + r.status);
+    return r.json().then(function (j) {
+      var key = wpBytes(j.key);
+      return navigator.serviceWorker.register('sw.js').then(wpActive).then(function (reg) {
+        return reg.pushManager.getSubscription().then(function (old) {
+          var k = old && old.options.applicationServerKey;
+          if (old && k && new Uint8Array(k).join() === key.join()) return old;
+          return (old ? old.unsubscribe() : Promise.resolve()).then(function () {      // another server phone, other key
+            return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+          });
+        });
+      }).then(function (sub) {
+        if (url !== base || auth.Authorization !== 'Bearer ' + token) return;
+        return fetch(url + '/tel/push/sub', { method: 'POST', headers: { Authorization: auth.Authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(sub.toJSON()) })
+          .then(function (r2) { if (!r2.ok) throw new Error('http ' + r2.status); wpFor = tag; wpOn = true; });
+      });
+    });
+  }).catch(function (e) { wpWait = Date.now() + 30000; console.log('push: ' + e.message); })
+    .then(function () { wpBusy = false; });
+}
+function wpOff() {                            // logged out: this browser must stop getting the messages
+  wpFor = ''; wpOn = false;
+  if (!wpOk) return;
+  navigator.serviceWorker.getRegistration('sw.js').then(function (reg) {
+    if (!reg || reg.scope !== new URL('./', location.href).href) return;
+    return reg.pushManager.getSubscription().then(function (s) { if (s) return s.unsubscribe(); });
+  }).catch(function () {});
+}
+function wpAsk() {                            // the browser only allows the question after a tap
+  if (!wpOk || Notification.permission !== 'default') return;
+  var d = dialog('🔔 নোটিফিকেশন চালু করুন', 'Allow দিলে নতুন মেসেজ আর কলের নোটিফিকেশন আসবে, পেজ বন্ধ থাকলেও।');
+  d.btn('🔔  Subscribe / Allow', 'primary', function () {
+    Notification.requestPermission().then(function (p) {
+      if (p === 'granted') { toast('নোটিফিকেশন চালু হয়েছে'); wpSync(); }
+      else if (p === 'denied') toast('ব্রাউজারে নোটিফিকেশন ব্লক করা আছে');
+    });
+  }).btn('পরে', 'outline', function () {});
+}
+if (wpOk) { setInterval(wpSync, 5000); setTimeout(wpAsk, 800); }
 
 /* ============================== start ============================== */
 if (me && token) { loadLocal(); loadOutbox(); loadSent(); loadMedia(); }

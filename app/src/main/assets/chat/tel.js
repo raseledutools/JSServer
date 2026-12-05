@@ -195,6 +195,23 @@ module.exports = function createTelephone(opt) {
     return x ? x.file.driveId : '';
   };
 
+  // Web Push for the web page (closed browser too). A problem here must never stop the chat itself.
+  let webPush = null;
+  try { webPush = require('./webpush')(DIR); } catch (e) { console.log('Web Push off: ' + e.message); }
+  function pushNotify(m) {
+    if (!webPush) return;
+    const to = (audience(m)[0] === '*' ? Object.keys(db.users) : audience(m)).filter((n) => n !== m.from);
+    const u = user(m.from), g = isGroup(m.to) ? group(m.to) : null;
+    const who = (u && u.name) || m.fromName || m.from;
+    const call = m.type === 'call';
+    const body = call ? '📞 Incoming ' + m.text + ' call' : m.type === 'text' ? m.text : m.type === 'image' ? m.text || '📷 Photo'
+      : m.type === 'audio' ? '🎤 Voice message' : m.type === 'video' ? '🎥 Video' : '📎 ' + ((m.file && m.file.name) || 'File');
+    webPush.send(to, (num, th) => !!user(num) && user(num).tokens.indexOf(th) >= 0,
+      { title: g ? g.name + ' · ' + who : who, body: String(body).slice(0, 180), tag: isGroup(m.to) ? m.to : m.from, call },
+      call ? 45 : DAY / 1000);                        // a call that cannot be delivered at once is useless later
+  }
+  const bearerHash = (req) => sha(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+
   function addMsg(m) {
     Object.assign(m, { id: newId(), ts: Date.now(), dl: [], read: [], reacts: {} });
     db.msgs.push(m);
@@ -202,6 +219,7 @@ module.exports = function createTelephone(opt) {
     if (db.msgs.length > MAX_KEEP) db.msgs.splice(0, db.msgs.length - MAX_KEEP).forEach((x) => dropFile(x.file, true));
     typing.delete(m.to + '|' + m.from);
     touch(m);
+    try { pushNotify(m); } catch (e) { console.log('push: ' + e.message); }
     if (m.to === BOT && m.from !== BOT && m.type !== 'call') setImmediate(() => botAnswer(m.from));
     return m;
   }
@@ -848,6 +866,7 @@ module.exports = function createTelephone(opt) {
       const t = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
       const u = user(me);
       u.tokens = u.tokens.filter((x) => x !== sha(t));
+      if (webPush) webPush.removeLogin(sha(t));
       lastPoll.delete(me); u.seen = Date.now();
       changed(); json(res, 200, { ok: true });
     }
@@ -1530,6 +1549,11 @@ module.exports = function createTelephone(opt) {
     }
     const me = auth(req);
     if (!me) { res.setHeader('Connection', 'close'); fail(res, 401, 'login'); return true; }
+    if (req.method === 'GET' && op === 'push/key') { if (webPush) json(res, 200, { key: webPush.publicKey }); else fail(res, 404, 'off'); return true; }
+    if (req.method === 'POST' && op === 'push/sub') {
+      readJson(req, res, (d) => (webPush && webPush.add(me, bearerHash(req), d) ? json(res, 200, { ok: true }) : fail(res, 400, 'subscription')));
+      return true;
+    }
     if (req.method === 'GET' && op === 'cam/info') { camInfo(res, me, req); return true; }
     if (req.method === 'GET' && op === 'scr/info') { scrInfo(res, me, req); return true; }
     if (req.method === 'GET' && op === 'scr/frame') { scrFrame(req, res, me, u); return true; }

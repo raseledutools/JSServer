@@ -60,7 +60,7 @@ final class ServerStore {
         File dir = dirOf(c, "chat");
         dir.mkdirs();
         // refresh the bundled server on every app update (data files are untouched)
-        for (String f : new String[]{"server.js", "tel.js", "ui.html"}) refresh(c, "chat/" + f, new File(dir, f));
+        for (String f : new String[]{"server.js", "tel.js", "webpush.js", "ui.html"}) refresh(c, "chat/" + f, new File(dir, f));
         // optional Google Drive config baked in at build time
         File dj = new File(dir, "drive.json");
         boolean hasToken = false;
