@@ -911,8 +911,13 @@ module.exports = function createTelephone(opt) {
     rtc.pend.clear(); rtcKick();
   }
   function camInfo(res, me, req) {
-    const kind = rtcOn() ? 'rtc' : camOn() ? 'jpeg' : '';
-    const o = { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side, owner: isOwner(me, req), hint: ownerHint(), paused: camCfg.camOn === false };
+    // the app tells which mode really runs; only that mode may be shown (old apps: guess from the traffic, as before)
+    const actual = camState.mode === 'rtc' || camState.mode === 'jpeg' ? camState.mode : '';
+    const kind = actual === 'rtc' ? (rtcOn() ? 'rtc' : '') : actual === 'jpeg' ? (camOn() ? 'jpeg' : '') : (rtcOn() ? 'rtc' : camOn() ? 'jpeg' : '');
+    const switching = !!camState.switching && Date.now() - camState.switchAt < 30000;
+    const o = { on: !!kind, kind, side: kind === 'rtc' ? rtc.side : cam.side, owner: isOwner(me, req), hint: ownerHint(), paused: camCfg.camOn === false,
+      mode: camState.mode || kind, switching, want: camCfg.batterySafe ? 'safe' : camCfg.mode };
+    if (camState.modeErr && Date.now() - camState.modeErrAt < 20000) { o.modeErr = camState.modeErr; o.modeErrAt = camState.modeErrAt; }
     if (o.owner) { o.cfg = camCfg; o.state = camState; }
     json(res, 200, o);
   }
@@ -968,7 +973,7 @@ module.exports = function createTelephone(opt) {
     stranger: false, voice: false, voiceText: '', lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
     photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false, batterySafe: false,
     sfVoice: false, sfClip: true, sfFlash: false, sfSiren: true, sfBox: false, sfFast: false };      // battery safe mode options (owner switches)
-  const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0 };            // what the camera phone really did (reported by the app)
+  const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0, mode: '', switching: false, switchAt: 0, modeErr: '', modeErrAt: 0 };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
   // enter his own TURN (metered.ca, Cloudflare, coturn ...) in the CCTV settings. Calls and the CC camera both use this list.
   const DEFAULT_TURN = { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp',
@@ -1048,6 +1053,8 @@ module.exports = function createTelephone(opt) {
       camCfg.mode = 'jpeg'; camCfg.torch = false; camCfg.camOn = true;                              // battery safe mode: JPEG only, no light, camera stays on
     } else if (wasSafe && !modeAsked) camCfg.mode = camCfg.prevMode || 'rtc';                         // safe mode switched off: back to the mode it had before
     cfgChanged();
+    const target = camCfg.batterySafe ? 'safe' : camCfg.mode;
+    if (camState.mode && target && target !== camState.mode) { camState.switching = true; camState.switchAt = Date.now(); }   // the controller sees 'switching' at once
     json(res, 200, { ok: true, cfg: camCfg });
   }
 
@@ -1225,7 +1232,13 @@ module.exports = function createTelephone(opt) {
       if (d.reset === true) camState.startErr = '';
       if (typeof d.torch === 'boolean') camState.torch = d.torch;
       if (typeof d.torchOk === 'boolean') camState.torchOk = d.torchOk;
-      if (typeof d.safe === 'boolean') camState.safe = d.safe;                              // the app really runs in battery safe mode
+      if (typeof d.safe === 'boolean') camState.safe = d.safe;
+      if (d.mode === 'rtc' || d.mode === 'jpeg' || d.mode === 'safe') camState.mode = d.mode;       // the mode that REALLY runs (reported by the app)
+      if (typeof d.switching === 'boolean') { camState.switching = d.switching; camState.switchAt = Date.now(); }
+      if (d.modeErr === 'rtc' || d.modeErr === 'jpeg') {                                          // the app could not start the asked mode and went back
+        camState.modeErr = d.modeErr; camState.modeErrAt = Date.now();
+        if (camState.mode !== 'safe' && camCfg.mode !== camState.mode) { camCfg.mode = camState.mode; cfgChanged(); }   // drop the wish that did not work
+      }                              // the app really runs in battery safe mode
       if (typeof d.phoneTorch === 'boolean' || typeof d.phoneErr === 'string') {          // the app answers a command of the Helper
         if (typeof d.phoneTorch === 'boolean') phoneState.torch = d.phoneTorch;
         phoneState.err = typeof d.phoneErr === 'string' ? d.phoneErr.slice(0, 30) : '';
@@ -1312,7 +1325,7 @@ module.exports = function createTelephone(opt) {
   function camOff(req, res) {
     if (!isLocal(req)) { fail(res, 403, 'local only'); return; }
     cam.jpg = null; cam.at = 0; camWake(); camEndStreams(); rtcReset();
-    camState.torch = false; camState.torchOk = true; camState.safe = false;
+    camState.torch = false; camState.torchOk = true; camState.safe = false; camState.mode = ''; camState.switching = false;
     if (new URL(req.url, 'http://x').searchParams.get('end') === '1') camState.deliberate = true;           // the app ended normally: not an 'offline' case
     if (new URL(req.url, 'http://x').searchParams.get('end') === '1' && camCfg.camOn === false) { camCfg.camOn = true; cfgChanged(); }   // the camera service ended: no 'paused' left behind
     if (camCfg.side || camCfg.torch || camCfg.mode) { camCfg.side = ''; camCfg.torch = false; camCfg.mode = ''; cfgChanged(); }

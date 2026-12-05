@@ -1119,6 +1119,7 @@ function iceDone(p, ms) {
 }
 function openCamera() {
   var alive = true, seq = 0, ctl = null, lastUrl = '', rot = 0, extra = 0, got = 0, side = '', kind = '', tag = '', pc = null, rtcTimer = 0, rtcTries = 0, rtcFrames = 0;
+  var MN = { rtc: 'WebRTC', jpeg: 'JPEG', safe: '🔋 সেফ' }, actualMode = '', switching = false, seenErrAt = 0;
   var owner = false, hint = '', cfg = null, st = null, zoomK = 1, mic = null, micOn = false, panel = null, modeT = 0, paused = false, resumeAt = 0;
   if (window.__talkWant && Date.now() - window.__talkWant < 60000) {      // opened from the alert screen's "talk" button: microphone on as soon as the video runs
     window.__talkWant = 0;
@@ -1154,7 +1155,7 @@ function openCamera() {
   var tick = setInterval(function () {
     if (!got) return;
     var ago = Math.round((Date.now() - got) / 1000);
-    info.textContent = (side === 'front' ? 'সামনের ক্যামেরা' : 'পেছনের ক্যামেরা') + ' · ' + (tag ? ' · ' + tag : '') + ' · ' + (ago > 3 ? ago + ' সেকেন্ড আগের ছবি' : '🔴 LIVE' + (fps ? ' · ' + fps + ' fps' : ''));
+    info.textContent = (kind === 'rtc' ? '🟢 ' : '🟡 ') + (tag || '') + ' মোড · ' + (side === 'front' ? 'সামনের ক্যামেরা' : 'পেছনের ক্যামেরা') + ' · ' + (ago > 3 ? ago + ' সেকেন্ড আগের ছবি' : '🔴 LIVE' + (fps ? ' · ' + fps + ' fps' : ''));
   }, 1000);
   var mode = 'stream', fails = 0, frames = 0, fpsAt = Date.now(), fps = 0, pend = null, drawing = false;
   function show(blob, r, c) {                           // only the newest picture is ever drawn: no delay builds up
@@ -1183,7 +1184,7 @@ function openCamera() {
   function cat(a, b) { var o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; }
   /* which way is the camera phone sharing? (JPEG pictures or WebRTC video) */
   function setKind(k) {
-    kind = k; tag = k === 'rtc' ? 'WebRTC' : ''; fps = 0;
+    kind = k; tag = k === 'rtc' ? 'WebRTC' : 'JPEG'; fps = 0;
     img.style.display = k === 'rtc' ? 'none' : 'block'; vid.style.display = k === 'rtc' ? 'block' : 'none';
   }
   function probe() {
@@ -1198,10 +1199,11 @@ function openCamera() {
       })
       .then(function (j) {
         if (!alive) return;
+        if (j) { actualMode = j.mode || ''; switching = !!j.switching; noteModeErr(j); }
         if (!j || !j.on) {
           paused = !!(j && j.paused);                                  // the owner switched the camera off from the controller
           if (j && j.owner && j.cfg) { owner = true; cfg = j.cfg; hint = j.hint || ''; }
-          kind = ''; say(cfg && cfg.batterySafe && owner ? SAFE_TEXT : paused ? 'CC Camera বন্ধ করা আছে।' + (owner ? '\nনিচের বাটনে চাপলে আবার চালু হবে।' : '') : (Date.now() - resumeAt < 15000 ? 'ক্যামেরা চালু হচ্ছে…' : offText)); got = 0; refreshCtl(); return next(3000);
+          kind = ''; say(cfg && cfg.batterySafe && owner && !switching ? SAFE_TEXT : switching ? '⏳ ' + (MN[j.want] || 'নতুন') + ' মোডে যাচ্ছে…\nকয়েক সেকেন্ড লাগবে, অপেক্ষা করুন।' : paused ? 'CC Camera বন্ধ করা আছে।' + (owner ? '\nনিচের বাটনে চাপলে আবার চালু হবে।' : '') : (Date.now() - resumeAt < 15000 ? 'ক্যামেরা চালু হচ্ছে…' : offText)); got = 0; refreshCtl(); return next(switching ? 1500 : 3000);
         }
         paused = false;
         if (j.side) side = j.side;
@@ -1316,19 +1318,46 @@ function openCamera() {
       rtcTries = 0; rtcStart();                                  // reconnect once so the offer includes the microphone
     }).catch(function () { toast('মাইক চালু করা যায়নি'); });
   }
+  /* the phone could not start the asked mode and went back: say it once */
+  function noteModeErr(j) {
+    if (j && j.modeErr && j.modeErrAt && j.modeErrAt !== seenErrAt) {
+      seenErrAt = j.modeErrAt;
+      toast('⚠️ ' + (MN[j.modeErr] || '') + ' মোড চালু করা গেল না। আগের মোড (' + (MN[j.mode] || '') + ') চলছে।');
+    }
+  }
+  /* after a mode change: ask the phone what REALLY runs until it is the asked mode (or it failed / 30 s are over) */
+  function waitMode(m, t0) {
+    t0 = t0 || Date.now();
+    clearTimeout(modeT);
+    modeT = setTimeout(function () {
+      if (!alive) return;
+      fetch(base + '/tel/cam/info', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) {
+          if (!alive) return;
+          if (!j) return waitMode(m, t0);
+          if (j.cfg) cfg = j.cfg; st = j.state || null; actualMode = j.mode || ''; switching = !!j.switching;
+          var arrived = m === 'safe' ? (j.mode === 'safe') : (j.on && j.kind === m);
+          var failed = !!(j.modeErr && j.modeErrAt && j.modeErrAt !== seenErrAt);
+          if (arrived || failed || Date.now() - t0 > 30000) { noteModeErr(j); kind = ''; got = 0; refreshCtl(); return arrived && m === 'safe' ? (say(SAFE_TEXT), void 0) : probe(); }
+          say('⏳ ' + (MN[m] || '') + ' মোডে যাচ্ছে…'); waitMode(m, t0);
+        })
+        .catch(function () { if (alive) waitMode(m, t0); });
+    }, 1500);
+  }
   /* the camera phone switches between WebRTC video and JPEG pictures; this screen follows by itself */
   function setMode(m) {
     if (cfg && cfg.batterySafe) return leaveSafeTo(m);            // from battery safe mode straight to WebRTC / JPEG
-    var now = cfg && (cfg.mode === 'rtc' || cfg.mode === 'jpeg') ? cfg.mode : (kind === 'rtc' ? 'rtc' : 'jpeg');   // what is wanted, not what happens to be on screen right now
-    if (m === now) return;
+    var now = kind || (actualMode === 'rtc' || actualMode === 'jpeg' ? actualMode : (cfg && (cfg.mode === 'rtc' || cfg.mode === 'jpeg') ? cfg.mode : ''));   // what REALLY runs (an old wish that failed must not block a new try)
+    if (m === now && !switching) return;
     setCfg({ mode: m }).then(function (j) {
       if (!j) return;
       toast(m === 'rtc' ? 'WebRTC মোডে যাচ্ছে…' : 'JPEG মোডে যাচ্ছে…');
       if (now === 'rtc' || kind === 'rtc') {
         kind = ''; closeRtc(); got = 0; say('মোড বদলানো হচ্ছে…'); refreshCtl();
-        clearTimeout(modeT); modeT = setTimeout(function () { if (alive && !kind) probe(); }, 4500);
+        waitMode(m);
       } else {
-        say('মোড বদলানো হচ্ছে…'); got = 0;                        // the picture stream ends by itself, then the loop asks again
+        say('মোড বদলানো হচ্ছে…'); got = 0; kind = ''; if (ctl) ctl.abort(); refreshCtl(); waitMode(m);
       }
     });
   }
@@ -1339,8 +1368,7 @@ function openCamera() {
       if (!j) return;
       toast(m === 'rtc' ? 'WebRTC মোডে যাচ্ছে…' : 'JPEG মোডে যাচ্ছে…');
       kind = ''; closeRtc(); got = 0; paused = false; resumeAt = Date.now(); say('মোড বদলানো হচ্ছে…');
-      clearTimeout(modeT); modeT = setTimeout(function () { if (alive && !kind) probe(); }, 6000);
-      refreshCtl();
+      refreshCtl(); waitMode(m);
     });
   }
   function safeSwitch() {
@@ -1352,11 +1380,11 @@ function openCamera() {
         say(SAFE_TEXT);
         toast('ব্যাটারি সেফ মোড চালু হচ্ছে…');
         if (!had) remoteStart(false);
-        setTimeout(function () { if (alive) infoRefresh(); }, 5000);
+        waitMode('safe');
       } else {
         toast('ব্যাটারি সেফ মোড বন্ধ');
         say('ক্যামেরা আগের মতো চালু হচ্ছে…'); got = 0; resumeAt = Date.now();
-        clearTimeout(modeT); modeT = setTimeout(function () { if (alive && !kind) probe(); }, 3500);
+        waitMode((cfg && cfg.mode === 'jpeg') ? 'jpeg' : 'rtc');
       }
       refreshCtl();
     });
@@ -1390,8 +1418,14 @@ function openCamera() {
   }
   var QL = { low: '360p', mid: '720p', high: '1080p' }, QJ = { low: 'কম', mid: 'মাঝারি', high: 'ভালো' }, QNEXT = { low: 'mid', mid: 'high', high: 'low' };
   function cbtn(text, on, fn) { return h('button', { type: 'button', class: on ? 'on' : '', text: text, onclick: fn }); }
+  function modeBadge() {
+    var cur = cfg && cfg.batterySafe && !kind ? 'safe' : kind;
+    var txt = switching ? '⏳ মোড বদলাচ্ছে…' : cur ? ({ rtc: '🟢 এখন: WebRTC (স্মুথ ভিডিও)', jpeg: '🟡 এখন: JPEG (ছবি)', safe: '🔋 এখন: ব্যাটারি সেফ মোড' })[cur] : '';
+    return txt ? h('div', { class: 'camnote', text: txt, style: 'font-weight:700;width:100%;text-align:center;' }) : null;
+  }
   function refreshCtl() {
     ctlbar.textContent = '';
+    var mb = modeBadge(); if (mb && owner) ctlbar.appendChild(mb);
     if (!kind) {
       if (owner && cfg && cfg.batterySafe) {
         var sOn = !!(st && st.safe);
@@ -1458,6 +1492,7 @@ function openCamera() {
     vt.inp.maxLength = 300;
     function pickMode(m) {                                                // one switch, three modes: any mode -> any mode
       var safe = !!cfg.batterySafe;
+      if (!safe && m === kind && !switching) return;
       if (m === 'safe') { if (!safe) { safeSwitch(); setTimeout(buildPanel, 700); } return; }
       if (safe) { setMode(m); setTimeout(buildPanel, 700); return; }
       closePanel(); setMode(m);
@@ -1465,7 +1500,7 @@ function openCamera() {
     add(panel, [
       h('div', { class: 'phead' }, h('b', { text: '⚙️ CCTV সেটিং' }), h('button', { type: 'button', class: 'pclose', 'aria-label': 'Close', text: '✕', onclick: closePanel })),
       seg('📹 CCTV মোড (একটাই চালু)', 'WebRTC = স্মুথ লাইভ ভিডিও। JPEG = ছবি (ধীর নেটে ভালো)। ব্যাটারি সেফ = লাইভ বন্ধ, শুধু মানুষ ধরলে ছবি পাঠায় (কম ব্যাটারি)। যেকোনো মোড থেকে যেকোনোটায় যাওয়া যায়, কয়েক সেকেন্ড লাগে।',
-        [['rtc', 'WebRTC'], ['jpeg', 'JPEG'], ['safe', '🔋 সেফ']], cfg.batterySafe ? 'safe' : (cfg.mode === 'jpeg' ? 'jpeg' : cfg.mode === 'rtc' ? 'rtc' : (rtc ? 'rtc' : 'jpeg')), pickMode),
+        [['rtc', 'WebRTC'], ['jpeg', 'JPEG'], ['safe', '🔋 সেফ']], cfg.batterySafe ? 'safe' : (kind === 'rtc' || kind === 'jpeg' ? kind : (cfg.mode === 'jpeg' ? 'jpeg' : cfg.mode === 'rtc' ? 'rtc' : (rtc ? 'rtc' : 'jpeg'))), pickMode),
       cfg.batterySafe ? sec('🔋 ব্যাটারি সেফ মোড অপশন') : null,
       cfg.batterySafe ? sw('🔊 ভয়েস সতর্কতা', 'sfVoice', 'মানুষ ধরলে সার্ভার ফোন নিজে জোরে সতর্কবাণী বলবে (ব্যাটারি একটু বেশি লাগে)। কথা বদলাতে নরমাল মোডের সেটিং দেখুন') : null,
       cfg.batterySafe ? sw('🎞 ভিডিও ক্লিপ', 'sfClip', 'আগের ৫ + পরের ৫ সেকেন্ডের ক্লিপ CCTV গ্রুপে যাবে। বন্ধ থাকলে শুধু ছবি') : null,

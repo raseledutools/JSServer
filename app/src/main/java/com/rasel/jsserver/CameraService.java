@@ -311,6 +311,7 @@ public class CameraService extends Service {
                 startJpeg();
                 if (safe) postJson(port, "/tel/cam/state", "{\"safe\":true}");
             }
+            reportMode(false, null);
         } catch (Throwable e) {
             stopSelf();
         }
@@ -1285,6 +1286,7 @@ public class CameraService extends Service {
         if (safe || stopped) return;
         runExclusive(() -> {
             if (safe || stopped) return;
+            reportMode(true, null);
             stopLoops();
             qPreset = "mid"; reqQ = "mid";
             torch = false; motionTorchActive = false;
@@ -1302,6 +1304,7 @@ public class CameraService extends Service {
             }
             if (stopped) return;
             postJson(port, "/tel/cam/state", "{\"safe\":true}");
+            reportMode(false, null);
             JSONObject lc = lastCfg;
             if (lc != null) { safeRev = lc.optLong("rev", 0); applyMotionCfg(lc); }
             startLoops();
@@ -1316,6 +1319,7 @@ public class CameraService extends Service {
             stopLoops();
             safe = false;
             postJson(port, "/tel/cam/state", "{\"safe\":false}");
+            reportMode(true, null);
             JSONObject lc = lastCfg;
             String q = lc == null ? "mid" : lc.optString("quality", "mid");
             qPreset = q; reqQ = q;
@@ -1331,6 +1335,7 @@ public class CameraService extends Service {
                     reqMode = "jpeg";
                 }
             }
+            reportMode(false, null);
             startLoops();
         });
     }
@@ -1706,6 +1711,8 @@ public class CameraService extends Service {
         if (!ok && !stopped) {                                   // could not reopen: stay paused (the owner can try again) instead of dying
             paused = true;
             postOff(port);
+        } else if (!stopped) {
+            reportMode(false, null);
         }
     }
 
@@ -1723,6 +1730,7 @@ public class CameraService extends Service {
     /** The owner picked the other way of sharing: WebRTC video <-> JPEG pictures. Same service, same notification. */
     private void switchMode(boolean toRtc) throws Exception {
         if (stopped || paused || toRtc == rtcMode) return;
+        reportMode(true, null);                                  // controller: "switching..." (and still the old mode)
         final boolean wasRtc = rtcMode;
         boolean f = front;
         if (wasRtc) {
@@ -1751,9 +1759,12 @@ public class CameraService extends Service {
             teardownMode(toRtc);
             sleepQuietly(1200);
             rtcMode = wasRtc;
+            reqMode = wasRtc ? "rtc" : "jpeg";                   // what really runs: no endless retry of the failed mode
             ok = openMode(wasRtc);
+            if (ok) { reportMode(false, toRtc ? "rtc" : "jpeg"); return; }   // controller: "could not start X, still on Y"
         }
-        if (!ok && !stopped) stopSelf();                         // not even the old mode comes back: nothing left to run
+        if (!ok && !stopped) { stopSelf(); return; }             // not even the old mode comes back: nothing left to run
+        if (!stopped) reportMode(false, null);
     }
 
     /** Closes whatever a failed start left open, so the next try begins clean. */
@@ -1768,6 +1779,14 @@ public class CameraService extends Service {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /** Tells the server which mode REALLY runs (rtc / jpeg / safe) so the controller shows the truth, not just the wish.
+     *  err = the mode that could not be started (the controller then drops that wish and shows a message). */
+    private void reportMode(boolean switching, String err) {
+        final String m = safe ? "safe" : (rtcMode ? "rtc" : "jpeg");
+        postJson(port, "/tel/cam/state", "{\"mode\":\"" + m + "\",\"switching\":" + switching
+                + (err != null ? ",\"modeErr\":\"" + err + "\"" : "") + "}");
     }
 
     private static void postJson(int p, String path, String body) {
