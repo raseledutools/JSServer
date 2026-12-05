@@ -35,6 +35,7 @@ import java.security.MessageDigest;
 public class RemoteService extends Service {
     public static final String ACTION_STOP = "com.rasel.jsserver.REMOTE_STOP";
     public static final String ACTION_START = "com.rasel.jsserver.REMOTE_START"; // from the app button
+    public static final String ACTION_ARM = "com.rasel.jsserver.REMOTE_ARM";     // master key just turned on by hand: claim this phone as THE server phone
     private static final String CHANNEL = "jsserver_remote";
     private static final String DB = "https://rasfocus-c746d-default-rtdb.firebaseio.com";
     private static final String KEY = "AIzaSyBcsyn2COOfawUn0MVvQsM08_FUdlDd8Mw"; // public web API key
@@ -67,7 +68,23 @@ public class RemoteService extends Service {
             return START_NOT_STICKY;
         }
         final boolean doStart = intent != null && ACTION_START.equals(intent.getAction());
+        final boolean doArm = intent != null && ACTION_ARM.equals(intent.getAction());
+        if (!RemoteArm.isArmed(this)) {
+            // master key is off on this phone: never listen, never start anything (a controller phone stays a plain client)
+            try {
+                Notification off = buildNotification("মাস্টার চাবি বন্ধ");
+                if (Build.VERSION.SDK_INT >= 34) startForeground(2, off, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                else startForeground(2, off);
+            } catch (Throwable ignored) {
+            }
+            stop = true;
+            if (thread != null) thread.interrupt();
+            stopForeground(true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (started) {
+            if (doArm) claimHostAsync();
             if (doStart) launchStart();
             return START_STICKY;
         }
@@ -94,6 +111,7 @@ public class RemoteService extends Service {
         thread.setDaemon(true);
         thread.start();
         startWatchdog();
+        if (doArm) claimHostAsync();
         if (doStart) launchStart();
         return START_STICKY;
     }
@@ -180,9 +198,11 @@ public class RemoteService extends Service {
         }
         if (ts == 0 || ts == baseline) return;
         baseline = ts;
+        if (!RemoteArm.isArmed(this)) { shutDownUnarmed(); return; }   // master key off: obey nothing
         String pin = ServerPass.get(this);               // same number as the Server page password (default 1111)
         if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) return; // wrong PIN: ignore
         final String cmd = cur.optString("cmd", "");     // "" start (old pages) | stop | off | server | both
+        if (!isHost()) return;                           // another phone holds the master key: this one stays quiet
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -193,6 +213,83 @@ public class RemoteService extends Service {
                 else startServer(false);        // the page only asks when it could not reach the server: always restart
             }
         }, "remote-" + (cmd.isEmpty() ? "start" : cmd)).start();
+    }
+
+    // ---- master key: only the phone armed last by hand is "the server phone" ---------------------
+
+    /** Master key switched off (or taken over by another phone): stop listening and never start anything again. */
+    private void shutDownUnarmed() {
+        stop = true;
+        try {
+            if (thread != null) thread.interrupt();
+            stopForeground(true);
+            stopSelf();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** false only when Firebase says ANOTHER phone holds the key; that phone is then disarmed for good. A network error does not block the owner's own phone. */
+    private boolean isHost() {
+        try {
+            ensureToken();
+        } catch (Exception ignored) {
+        }
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(DB + "/jsserver/host.json" + authQ()).openConnection();
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(10000);
+            if (c.getResponseCode() != 200) return true;
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            InputStream in = c.getInputStream();
+            byte[] b = new byte[1024];
+            int n;
+            while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+            c.disconnect();
+            String body = bo.toString("UTF-8").trim();
+            if (body.isEmpty() || body.equals("null")) return true;
+            String id = new JSONObject(body).optString("id", "");
+            if (id.isEmpty() || id.equals(RemoteArm.deviceId(this))) return true;
+            RemoteArm.setArmed(this, false);          // someone else was armed after this phone: give the key up
+            shutDownUnarmed();
+            return false;
+        } catch (Throwable e) {
+            return true;
+        }
+    }
+
+    /** Writes this phone as the one and only server phone (retries a few times while the network comes up). */
+    private void claimHostAsync() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < 8 && !stop && RemoteArm.isArmed(RemoteService.this); i++) {
+                    try {
+                        ensureToken();
+                        JSONObject o = new JSONObject();
+                        o.put("id", RemoteArm.deviceId(RemoteService.this));
+                        o.put("at", new JSONObject().put(".sv", "timestamp"));
+                        HttpURLConnection c = (HttpURLConnection) new URL(DB + "/jsserver/host.json" + authQ()).openConnection();
+                        c.setRequestMethod("PUT");
+                        c.setConnectTimeout(15000);
+                        c.setReadTimeout(15000);
+                        c.setDoOutput(true);
+                        c.setRequestProperty("Content-Type", "application/json");
+                        OutputStream os = c.getOutputStream();
+                        os.write(o.toString().getBytes("UTF-8"));
+                        os.close();
+                        int code = c.getResponseCode();
+                        c.disconnect();
+                        if (code == 200) return;
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        Thread.sleep(5000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }
+        }, "remote-claim").start();
     }
 
     private void stopCctv() {
@@ -249,6 +346,7 @@ public class RemoteService extends Service {
                         return;
                     }
                     try {
+                        if (!RemoteArm.isArmed(RemoteService.this)) { shutDownUnarmed(); return; }
                         String nm = prefs.getString("remote_name", "chat");
                         if (Slots.slotOf(RemoteService.this, nm) < 0) { dead = 0; continue; }   // stopped on purpose / never started
                         if (portOpen(Slots.portOf(RemoteService.this, nm, 0))) { dead = 0; continue; }

@@ -229,8 +229,11 @@ public class MainActivity extends Activity {
         tunnelCb.setChecked(prefs.getBoolean("tunnel", true));
         c1.addView(divider());
 
-        final Switch remoteCb = toggleRow(c1, "দূর থেকে চালু (Firebase)", "ওয়েব পেজ থেকে সার্ভার চালু করা যাবে");
-        remoteCb.setChecked(prefs.getBoolean("remote", false));
+        final Switch remoteCb = toggleRow(c1, "🔑 মাস্টার চাবি (এই ফোন সার্ভার)", "হাতে একবার অন না করলে Controller কিছুই করতে পারবে না");
+        remoteSw = remoteCb;
+        syncRemote = true;
+        remoteCb.setChecked(RemoteArm.isArmed(this));
+        syncRemote = false;
         pServer.addView(c1, lp());
 
         pServer.addView(section("পাসওয়ার্ড"), top(20));
@@ -271,23 +274,37 @@ public class MainActivity extends Activity {
         ctlCall(null);
 
         remoteCb.setOnCheckedChangeListener((cb, on) -> {
-            String pin = pinEdit.getText().toString().trim();
-            if (pin.isEmpty()) pin = ServerPass.DEFAULT;
-            if (on && pin.length() < 4) {
-                toast("কমপক্ষে ৪ অক্ষরের PIN দিন");
-                remoteCb.setChecked(false);
+            if (syncRemote) return;
+            if (!on) {
+                RemoteArm.setArmed(this, false);
+                prefs.edit().putBoolean("remote", false).apply();
+                startService(new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_STOP));
+                updateBadges();
                 return;
             }
-            prefs.edit().putBoolean("remote", on).putString("remote_pin", pin).apply();
-            Intent ri = new Intent(this, RemoteService.class);
-            if (on) {
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
-                else startService(ri);
-            } else {
-                startService(ri.setAction(RemoteService.ACTION_STOP));
+            final String pin0 = pinEdit.getText().toString().trim();
+            final String pin = pin0.isEmpty() ? ServerPass.DEFAULT : pin0;
+            if (pin.length() < 4) {
+                toast("কমপক্ষে ৪ অক্ষরের PIN দিন");
+                setRemoteSwitch(false);
+                return;
             }
+            new AlertDialog.Builder(this)
+                    .setTitle("🔑 মাস্টার চাবি")
+                    .setMessage("এই ফোনই সার্ভার ফোন হবে। শুধু এই ফোন Controller এর চালু/বন্ধ নির্দেশ মানবে। আগে চাবি দেওয়া অন্য কোনো ফোন থাকলে সেটা নিজে থেকে বন্ধ হয়ে যাবে।\n\nএই ফোনেই কি সার্ভার চালাতে চান?")
+                    .setPositiveButton("হ্যাঁ, চালু করুন", (d, w) -> {
+                        prefs.edit().putString("remote_pin", pin).apply();
+                        RemoteArm.setArmed(this, true);
+                        Intent ri = new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_ARM);
+                        if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
+                        else startService(ri);
+                        updateBadges();
+                    })
+                    .setNegativeButton("বাতিল", (d, w) -> setRemoteSwitch(false))
+                    .setOnCancelListener(d -> setRemoteSwitch(false))
+                    .show();
         });
-        if (prefs.getBoolean("remote", false)) {
+        if (RemoteArm.isArmed(this)) {
             Intent ri = new Intent(this, RemoteService.class);
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
             else startService(ri);
@@ -421,6 +438,8 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (!ready) return;
+        setRemoteSwitch(RemoteArm.isArmed(this));     // another phone may have taken the master key meanwhile
+        updateBadges();
         if (shareBox != null) {                       // the real state may differ from the tick (permission refused, service stopped, error)
             syncScr = true;
             shareBox.setChecked(prefs.getBoolean("scr_share", false) && ScreenShareService.running());
@@ -489,6 +508,10 @@ public class MainActivity extends Activity {
             stopCctv();
             stopServer();
             toast("সার্ভার ও CCTV বন্ধ");
+            return;
+        }
+        if (!RemoteArm.isArmed(this)) {
+            toast("আগে Server পেজে \"🔑 মাস্টার চাবি\" অন করুন");
             return;
         }
         io.execute(() -> {
@@ -566,8 +589,22 @@ public class MainActivity extends Activity {
         });
     }
 
+    private Switch remoteSw;
+    private boolean syncRemote = false;
+
+    private void setRemoteSwitch(boolean on) {
+        if (remoteSw == null) return;
+        syncRemote = true;
+        remoteSw.setChecked(on);
+        syncRemote = false;
+    }
+
     // Start the chat server with a public link and publish that link to the Telephone web page.
     private void startTelephone() {
+        if (!RemoteArm.isArmed(this)) {      // a phone without the master key is never the server phone
+            toast("আগে Server পেজে \"🔑 মাস্টার চাবি\" অন করুন");
+            return;
+        }
         prefs.edit().putString("port", String.valueOf(port())).apply();
         Intent ri = new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_START);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
@@ -1117,7 +1154,7 @@ public class MainActivity extends Activity {
     private void updateBadges() {
         try {
             String srv = "";
-            if (prefs.getBoolean("remote", false)) srv = "রিমোট ✓";
+            if (RemoteArm.isArmed(this)) srv = "চাবি ✓";
             setBadge(badgeServer, srv, OK);
             boolean share = prefs.getBoolean("scr_share", false) && ScreenShareService.running();
             boolean input = prefs.getBoolean("scr_input", false) && ControlAccessibilityService.enabled();
