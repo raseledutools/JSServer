@@ -190,6 +190,10 @@ public class TerminalActivity extends Activity {
             return;
         }
         if (new File(linuxDir(), ".ok").exists()) { startLinux(); return; }
+        runLinuxSetup();
+    }
+
+    private void runLinuxSetup() {
         final android.widget.TextView msg = new android.widget.TextView(this);
         msg.setPadding(dp(22), dp(14), dp(22), dp(6));
         msg.setText("Linux (Alpine) প্রথমবার নামানো হচ্ছে… (প্রায় ৪ MB, ইন্টারনেট লাগবে)");
@@ -200,45 +204,113 @@ public class TerminalActivity extends Activity {
                 installAlpine(t -> runOnUiThread(() -> msg.setText(t)));
                 runOnUiThread(() -> { dlg.dismiss(); startLinux(); });
             } catch (final Exception e) {
-                runOnUiThread(() -> { dlg.dismiss(); Toast.makeText(this, "Linux নামানো যায়নি: " + e.getMessage(), Toast.LENGTH_LONG).show(); finish(); });
+                Log.e("Linux", "setup failed", e);
+                runOnUiThread(() -> {
+                    dlg.dismiss();
+                    if (isFinishing()) return;
+                    new android.app.AlertDialog.Builder(this).setTitle("Linux নামানো যায়নি")
+                            .setMessage(String.valueOf(e.getMessage()) + "\n\nইন্টারনেট (Wi-Fi/ডাটা) চালু আছে কিনা দেখে আবার চেষ্টা করুন।")
+                            .setCancelable(false)
+                            .setPositiveButton("আবার চেষ্টা", (d, w) -> runLinuxSetup())
+                            .setNegativeButton("সাধারণ Terminal", (d, w) -> startSession())
+                            .show();
+                });
             }
         }, "linux-setup").start();
     }
 
     private interface Say { void say(String t); }
 
+    private static final String[] ALPINE_MIRRORS = {
+            "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/",
+            "https://mirrors.edge.kernel.org/alpine/latest-stable/releases/",
+            "https://uk.alpinelinux.org/alpine/latest-stable/releases/",
+            "https://mirror.leaseweb.com/alpine/latest-stable/releases/"
+    };
+
+    /** GET with redirects (also http<->https), real status check, browser-like agent */
+    private static java.net.HttpURLConnection httpGet(String url) throws Exception {
+        for (int i = 0; i < 6; i++) {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) JSServer");
+            int code = c.getResponseCode();
+            if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
+                url = new java.net.URL(new java.net.URL(url), c.getHeaderField("Location")).toString();
+                c.disconnect();
+                continue;
+            }
+            if (code != 200) { c.disconnect(); throw new Exception("HTTP " + code); }
+            return c;
+        }
+        throw new Exception("অনেক redirect");
+    }
+
+    private static String readAll(java.net.HttpURLConnection c) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()))) {
+            String ln;
+            while ((ln = r.readLine()) != null && sb.length() < 2000000) sb.append(ln).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /** newest alpine-minirootfs file name on this mirror (yaml first, directory page second) */
+    private static String findRootfs(String base, String arch) {
+        String pat = "alpine-minirootfs-(\\d+\\.\\d+\\.\\d+)-" + arch + "\\.tar\\.gz";
+        for (String page : new String[]{"latest-releases.yaml", ""}) {
+            try {
+                String txt = readAll(httpGet(base + page));
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile(pat).matcher(txt);
+                String best = null; int[] bv = null;
+                while (m.find()) {
+                    String[] pr = m.group(1).split("\\.");
+                    int[] v = {Integer.parseInt(pr[0]), Integer.parseInt(pr[1]), Integer.parseInt(pr[2])};
+                    if (bv == null || v[0] > bv[0] || (v[0] == bv[0] && (v[1] > bv[1] || (v[1] == bv[1] && v[2] > bv[2])))) { bv = v; best = m.group(0); }
+                }
+                if (best != null) return best;
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
     private void installAlpine(Say say) throws Exception {
         String abi = android.os.Build.SUPPORTED_ABIS[0];
         String arch = abi.startsWith("arm64") ? "aarch64" : "armv7";
-        String base = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/" + arch + "/";
-        String file = "alpine-minirootfs-3.21.3-" + arch + ".tar.gz";
-        try {
-            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(base + "latest-releases.yaml").openConnection();
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(30000);
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()))) {
-                String ln;
-                while ((ln = r.readLine()) != null) {
-                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("file:\\s*(alpine-minirootfs-[^\\s]+\\.tar\\.gz)").matcher(ln);
-                    if (m.find()) { file = m.group(1); break; }
-                }
-            }
-        } catch (Exception ignored) {
-        }
         File tgz = new File(getCacheDir(), "alpine.tgz");
-        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(base + file).openConnection();
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(30000);
-        long total = c.getContentLengthLong(), got = 0;
-        try (java.io.InputStream in = c.getInputStream(); java.io.FileOutputStream fo = new java.io.FileOutputStream(tgz)) {
-            byte[] buf = new byte[32768];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                fo.write(buf, 0, n);
-                got += n;
-                say.say("নামছে… " + (got / 1024) + (total > 0 ? " / " + (total / 1024) : "") + " KB");
+        StringBuilder errs = new StringBuilder();
+        boolean got = false;
+        for (String base : ALPINE_MIRRORS) {
+            String host = base.substring(8, base.indexOf('/', 8));
+            try {
+                say.say(host + " এ যুক্ত হচ্ছে…");
+                String file = findRootfs(base, arch);
+                if (file == null) throw new Exception("ফাইলের তালিকা পাওয়া যায়নি");
+                java.net.HttpURLConnection c = httpGet(base + file);
+                long total = c.getContentLengthLong(), n0 = 0;
+                try (java.io.InputStream in = c.getInputStream(); java.io.FileOutputStream fo = new java.io.FileOutputStream(tgz)) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    long last = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        fo.write(buf, 0, n);
+                        n0 += n;
+                        long now = System.currentTimeMillis();
+                        if (now - last > 300) { last = now; say.say("নামছে… " + (n0 / 1024) + (total > 0 ? " / " + (total / 1024) : "") + " KB"); }
+                    }
+                }
+                if (tgz.length() < 1000000 || (total > 0 && tgz.length() != total)) throw new Exception("ফাইল অসম্পূর্ণ (" + tgz.length() / 1024 + " KB)");
+                got = true;
+                break;
+            } catch (Exception e) {
+                errs.append(host).append(": ").append(e.getMessage()).append('\n');
+                tgz.delete();
             }
         }
+        if (!got) throw new Exception(errs.toString().trim());
         say.say("ফাইল খোলা হচ্ছে…");
         File root = rootfs();
         deleteAll(root);
@@ -250,7 +322,8 @@ public class TerminalActivity extends Activity {
             String ln;
             while ((ln = r.readLine()) != null) if (log.length() < 600) log.append(ln).append('\n');
         }
-        if (p.waitFor() != 0) throw new Exception("tar: " + log);
+        int rc = p.waitFor();
+        if (rc != 0 && !new File(root, "bin/busybox").exists()) throw new Exception("tar: " + log);   // chown-style warnings are fine, a missing system is not
         tgz.delete();
         new File(root, "etc").mkdirs();
         try (FileWriter fw = new FileWriter(new File(root, "etc/resolv.conf"))) { fw.write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n"); }
