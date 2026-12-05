@@ -389,6 +389,7 @@ public class MainActivity extends Activity {
         pTools.addView(pair(btn("লিংক শেয়ার", CARD, FG, v -> shareLink()), btn("ব্যাটারি", CARD, FG, v -> batterySettings())), top(8));
 
         setContentView(sv);
+        AppDrawer.attach(this);
         showPage(page);
         ready = true;
 
