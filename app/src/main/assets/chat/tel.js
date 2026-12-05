@@ -206,9 +206,19 @@ module.exports = function createTelephone(opt) {
     const call = m.type === 'call';
     const body = call ? '📞 Incoming ' + m.text + ' call' : m.type === 'text' ? m.text : m.type === 'image' ? m.text || '📷 Photo'
       : m.type === 'audio' ? '🎤 Voice message' : m.type === 'video' ? '🎥 Video' : '📎 ' + ((m.file && m.file.name) || 'File');
-    webPush.send(to, (num, th) => !!user(num) && user(num).tokens.indexOf(th) >= 0,
-      { title: g ? g.name + ' · ' + who : who, body: String(body).slice(0, 180), tag: isGroup(m.to) ? m.to : m.from, call, image: pictureLink(m) },
-      call ? 45 : DAY / 1000);                        // a call that cannot be delivered at once is useless later
+    const alive = (num, th) => !!user(num) && user(num).tokens.indexOf(th) >= 0;
+    const payload = { title: g ? g.name + ' · ' + who : who, body: String(body).slice(0, 180), tag: isGroup(m.to) ? m.to : m.from, call, id: m.id, image: pictureLink(m) };
+    webPush.send(to, alive, payload, call ? 45 : DAY / 1000);       // a call that cannot be delivered at once is useless later
+    if (!call) return;
+    // a browser pop-up cannot ring by itself: repeat it every 4 s while the call is unanswered (each one sounds + vibrates again)
+    let n = 0;
+    const iv = setInterval(() => {
+      const cur = findMsg(m.id);
+      if (cur && cur.ans === 0 && ++n < 10) { webPush.send(to, alive, payload, 20); return; }
+      clearInterval(iv);
+      webPush.send(to, alive, { close: true, tag: 'call', title: cur && cur.ans === 1 ? 'Call answered' : 'Call ended', body: '' }, 20);   // remove the ringing pop-up
+    }, 4000);
+    if (iv.unref) iv.unref();
   }
   // the photo for a browser notification: the browser fetches it from this phone over the current public link
   function pictureLink(m) {
