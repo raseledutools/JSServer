@@ -286,8 +286,9 @@ public class TerminalActivity extends Activity {
         File tgz = new File(getCacheDir(), "alpine.tgz");
         StringBuilder errs = new StringBuilder();
         boolean got = false;
-        for (String base : ALPINE_MIRRORS) {
-            String host = base.substring(8, base.indexOf('/', 8));
+        for (String mirror : ALPINE_MIRRORS) {
+            final String base = mirror + arch + "/";   // .../releases/<arch>/ holds latest-releases.yaml and the minirootfs files
+            String host = mirror.substring(8, mirror.indexOf('/', 8));
             try {
                 say.say(host + " এ যুক্ত হচ্ছে…");
                 String file = null;
