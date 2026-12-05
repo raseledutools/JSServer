@@ -207,8 +207,16 @@ module.exports = function createTelephone(opt) {
     const body = call ? '📞 Incoming ' + m.text + ' call' : m.type === 'text' ? m.text : m.type === 'image' ? m.text || '📷 Photo'
       : m.type === 'audio' ? '🎤 Voice message' : m.type === 'video' ? '🎥 Video' : '📎 ' + ((m.file && m.file.name) || 'File');
     webPush.send(to, (num, th) => !!user(num) && user(num).tokens.indexOf(th) >= 0,
-      { title: g ? g.name + ' · ' + who : who, body: String(body).slice(0, 180), tag: isGroup(m.to) ? m.to : m.from, call },
+      { title: g ? g.name + ' · ' + who : who, body: String(body).slice(0, 180), tag: isGroup(m.to) ? m.to : m.from, call, image: pictureLink(m) },
       call ? 45 : DAY / 1000);                        // a call that cannot be delivered at once is useless later
+  }
+  // the photo for a browser notification: the browser fetches it from this phone over the current public link
+  function pictureLink(m) {
+    if (m.type !== 'image' || !m.file || !m.file.stored) return '';
+    try {
+      const u = fs.readFileSync(path.join(process.env.HOME || '', 'tunnel', path.basename(DIR) + '.url'), 'utf8').trim();
+      return /^https:\/\/[a-z0-9.-]+$/i.test(u) ? u + '/files/' + encodeURIComponent(m.file.stored) : '';
+    } catch (e) { return ''; }
   }
   const bearerHash = (req) => sha(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
 

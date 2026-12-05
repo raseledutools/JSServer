@@ -350,10 +350,10 @@ public class PushService extends Service {
             // The camera phone itself only gets the normal notification.
             final boolean loud = alert && !CameraService.running;
             final boolean siren = loud && Siren.enabled(this) && !m.optBoolean("nosiren", false);   // also off when the CCTV battery safe option 'siren' is off          // owner may switch the siren off on this phone
-            Bitmap bm = alert && "image".equals(m.optString("type")) ? alertPicture(m) : null;
+            Bitmap bm = "image".equals(m.optString("type")) ? picture(m, alert) : null;      // photos show inside the pop-up
             Intent ai = new Intent(this, AlertActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .putExtra("text", m.optString("text", "")).putExtra("chat", chat);
-            if (bm != null) ai.putExtra("img", new java.io.File(getCacheDir(), "alert.jpg").getAbsolutePath());
+            if (alert && bm != null) ai.putExtra("img", new java.io.File(getCacheDir(), "alert.jpg").getAbsolutePath());
             PendingIntent alertPi = PendingIntent.getActivity(this, 40, ai, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, chId) : new Notification.Builder(this);
             b.setSmallIcon(android.R.drawable.stat_notify_chat).setContentTitle(title).setContentText(preview(m))
@@ -382,8 +382,8 @@ public class PushService extends Service {
         }
     }
 
-    /** The photo of an alert (still on the server phone for the first minutes): downloaded, kept as cache/alert.jpg for the full-screen page. Null if not reachable. */
-    private Bitmap alertPicture(JSONObject m) {
+    /** The photo of a message, shrunk for the notification. An alert's photo is also kept as cache/alert.jpg for the full-screen page. Null if not reachable. */
+    private Bitmap picture(JSONObject m, boolean alert) {
         try {
             JSONObject f = m.optJSONObject("file"), s = session();
             if (f == null || s == null) return null;
@@ -396,11 +396,24 @@ public class PushService extends Service {
             java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[16384];
             int r;
-            try (java.io.InputStream in = c.getInputStream()) { while ((r = in.read(buf)) > 0) bo.write(buf, 0, r); }
+            try (java.io.InputStream in = c.getInputStream()) {
+                while ((r = in.read(buf)) > 0) {
+                    bo.write(buf, 0, r);
+                    if (bo.size() > 15 * 1024 * 1024) { c.disconnect(); return null; }
+                }
+            }
             c.disconnect();
             byte[] jpg = bo.toByteArray();
-            try (java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(getCacheDir(), "alert.jpg"))) { fo.write(jpg); }
-            return BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+            if (alert) {
+                try (java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(getCacheDir(), "alert.jpg"))) { fo.write(jpg); }
+            }
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(jpg, 0, jpg.length, o);
+            o.inSampleSize = 1;                                          // a full camera photo is too big for a notification
+            while (Math.max(o.outWidth, o.outHeight) / o.inSampleSize > 1280) o.inSampleSize *= 2;
+            o.inJustDecodeBounds = false;
+            return BitmapFactory.decodeByteArray(jpg, 0, jpg.length, o);
         } catch (Throwable e) {
             return null;
         }
