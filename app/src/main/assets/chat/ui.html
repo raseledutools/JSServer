@@ -763,13 +763,14 @@ function renderLogin() {
   var form = h('form', { class: 'login scroll' },
     h('div', { class: 'logo', text: '💬' }), h('h1', { text: 'Welcome to Telephone' }),
     h('p', { text: 'Enter your phone number to start chatting and calling.' }),
-    num, name, pin, h('p', { style: 'margin-top:10px', text: 'প্রথমবার যে PIN দেবেন, এই নম্বরের জন্য সেটাই থাকবে।' }), btn, err);
+    num, name, pin, h('p', { style: 'margin-top:10px', text: 'প্রথমবার যে PIN দেবেন, এই নম্বরের জন্য সেটাই থাকবে।' }), btn,
+    h('button', { type: 'button', class: 'b-ghost', style: 'margin-top:10px; padding:14px 28px; border-radius:26px; text-align:center; color:var(--sub)', text: 'সার্ভার ছাড়া ঢুকুন', onclick: function () { enterOffline(normNum(num.value)); } }), err);
   form.onsubmit = function (e) {
     e.preventDefault();
     var n = normNum(num.value);
     if (!n) { err.textContent = 'সঠিক ফোন নম্বর দিন।'; return; }
     if (pin.value.length < 4) { err.textContent = 'কমপক্ষে ৪ অক্ষরের PIN দিন।'; return; }
-    if (!base) { err.textContent = 'সার্ভার চালু নেই। আগে উপরের PIN দিয়ে চালু করুন।'; return; }
+    if (!base) { enterOffline(n); return; }   // no server: still open the app (local copy only), log in for real once the server is reachable
     btn.disabled = true; err.textContent = '';
     token = '';
     api('login', { number: n, pin: pin.value, name: name.value.trim() }).then(function (d) {
@@ -784,11 +785,17 @@ function renderLogin() {
   };
   view.appendChild(form);
 }
+/* the app opens even when the server is off: local copy only, nothing is saved; the real login happens once the phone answers */
+function enterOffline(n) {
+  me = n || me || 'offline'; token = 'offline'; connected = false;
+  loadLocal(); loadOutbox(); loadSent(); loadMedia();
+  screen = 'home'; tab = 'chats'; render(); startSync();
+}
 /* tell the app who is logged in / where the server is: message + call notifications then work with the app closed */
 function pushSync() {
   try {
     if (!window.JSApp || !JSApp.pushSession) return;
-    if (!me || !token) { JSApp.pushLogout(); return; }
+    if (!me || !token || token === 'offline') { JSApp.pushLogout(); return; }
     JSApp.pushSession(JSON.stringify({ base: base || '', token: token, me: me, dev: dev, rt: refreshToken || lsGet('tel_rt') || '', key: KEY, db: DB }));
   } catch (e) {}
 }
