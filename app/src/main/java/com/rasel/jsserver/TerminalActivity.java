@@ -328,7 +328,13 @@ public class TerminalActivity extends Activity {
         deleteAll(root);
         root.mkdirs();
         String bb = getApplicationInfo().nativeLibraryDir + "/libbusybox.so";
-        Process p = new ProcessBuilder(bb, "tar", "xzf", tgz.getAbsolutePath(), "-C", root.getAbsolutePath()).redirectErrorStream(true).start();
+        // busybox picks the applet from its own file name, so call it through a link named "tar"
+        File tb = new File(linuxDir(), "bin");
+        tb.mkdirs();
+        File tarLink = new File(tb, "tar");
+        tarLink.delete();
+        Os.symlink(bb, tarLink.getAbsolutePath());
+        Process p = new ProcessBuilder(tarLink.getAbsolutePath(), "xzf", tgz.getAbsolutePath(), "-C", root.getAbsolutePath()).redirectErrorStream(true).start();
         StringBuilder log = new StringBuilder();
         try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
             String ln;
