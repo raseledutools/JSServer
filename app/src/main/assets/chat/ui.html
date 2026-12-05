@@ -1318,12 +1318,13 @@ function openCamera() {
   }
   /* the camera phone switches between WebRTC video and JPEG pictures; this screen follows by itself */
   function setMode(m) {
-    var now = kind === 'rtc' ? 'rtc' : 'jpeg';
+    if (cfg && cfg.batterySafe) return leaveSafeTo(m);            // from battery safe mode straight to WebRTC / JPEG
+    var now = cfg && (cfg.mode === 'rtc' || cfg.mode === 'jpeg') ? cfg.mode : (kind === 'rtc' ? 'rtc' : 'jpeg');   // what is wanted, not what happens to be on screen right now
     if (m === now) return;
     setCfg({ mode: m }).then(function (j) {
       if (!j) return;
       toast(m === 'rtc' ? 'WebRTC মোডে যাচ্ছে…' : 'JPEG মোডে যাচ্ছে…');
-      if (now === 'rtc') {
+      if (now === 'rtc' || kind === 'rtc') {
         kind = ''; closeRtc(); got = 0; say('মোড বদলানো হচ্ছে…'); refreshCtl();
         clearTimeout(modeT); modeT = setTimeout(function () { if (alive && !kind) probe(); }, 4500);
       } else {
@@ -1333,6 +1334,15 @@ function openCamera() {
   }
   /* owner: camera off / on from the controller (the phone releases the camera; the service and its notification stay) */
   /* owner: battery safe mode: no live picture; the phone only watches for people and sends a photo + clip (5 s before / 5 s after) to the CCTV group */
+  function leaveSafeTo(m) {
+    return setCfg({ batterySafe: false, mode: m }).then(function (j) {
+      if (!j) return;
+      toast(m === 'rtc' ? 'WebRTC মোডে যাচ্ছে…' : 'JPEG মোডে যাচ্ছে…');
+      kind = ''; closeRtc(); got = 0; paused = false; resumeAt = Date.now(); say('মোড বদলানো হচ্ছে…');
+      clearTimeout(modeT); modeT = setTimeout(function () { if (alive && !kind) probe(); }, 6000);
+      refreshCtl();
+    });
+  }
   function safeSwitch() {
     var on = !(cfg && cfg.batterySafe), had = !!kind;
     setCfg(on ? { batterySafe: true, mode: 'jpeg', torch: false, camOn: true } : { batterySafe: false }).then(function (j) {
@@ -1446,11 +1456,16 @@ function openCamera() {
     }
     var vt = field('সতর্কবাণীর কথা (নিজের মতো লিখুন)', 'voiceText', 'খালি রাখলে ডিফল্ট: সতর্কতা! আপনি অনুমতি ছাড়া প্রবেশ করেছেন, সবকিছু রেকর্ড হচ্ছে, বেরিয়ে যান');
     vt.inp.maxLength = 300;
+    function pickMode(m) {                                                // one switch, three modes: any mode -> any mode
+      var safe = !!cfg.batterySafe;
+      if (m === 'safe') { if (!safe) { safeSwitch(); setTimeout(buildPanel, 700); } return; }
+      if (safe) { setMode(m); setTimeout(buildPanel, 700); return; }
+      closePanel(); setMode(m);
+    }
     add(panel, [
       h('div', { class: 'phead' }, h('b', { text: '⚙️ CCTV সেটিং' }), h('button', { type: 'button', class: 'pclose', 'aria-label': 'Close', text: '✕', onclick: closePanel })),
-      seg('📹 CCTV মোড (একটাই চালু)', 'নরমাল = লাইভ ভিডিও + সব ফিচার। ব্যাটারি সেফ = লাইভ বন্ধ, শুধু মানুষ ধরলে ছবি পাঠায় (কম ব্যাটারি)',
-        [['normal', '📹 নরমাল মোড'], ['safe', '🔋 ব্যাটারি সেফ']], cfg.batterySafe ? 'safe' : 'normal',
-        function (m) { if ((m === 'safe') !== !!cfg.batterySafe) { safeSwitch(); setTimeout(buildPanel, 700); } }),
+      seg('📹 CCTV মোড (একটাই চালু)', 'WebRTC = স্মুথ লাইভ ভিডিও। JPEG = ছবি (ধীর নেটে ভালো)। ব্যাটারি সেফ = লাইভ বন্ধ, শুধু মানুষ ধরলে ছবি পাঠায় (কম ব্যাটারি)। যেকোনো মোড থেকে যেকোনোটায় যাওয়া যায়, কয়েক সেকেন্ড লাগে।',
+        [['rtc', 'WebRTC'], ['jpeg', 'JPEG'], ['safe', '🔋 সেফ']], cfg.batterySafe ? 'safe' : (cfg.mode === 'jpeg' ? 'jpeg' : cfg.mode === 'rtc' ? 'rtc' : (rtc ? 'rtc' : 'jpeg')), pickMode),
       cfg.batterySafe ? sec('🔋 ব্যাটারি সেফ মোড অপশন') : null,
       cfg.batterySafe ? sw('🔊 ভয়েস সতর্কতা', 'sfVoice', 'মানুষ ধরলে সার্ভার ফোন নিজে জোরে সতর্কবাণী বলবে (ব্যাটারি একটু বেশি লাগে)। কথা বদলাতে নরমাল মোডের সেটিং দেখুন') : null,
       cfg.batterySafe ? sw('🎞 ভিডিও ক্লিপ', 'sfClip', 'আগের ৫ + পরের ৫ সেকেন্ডের ক্লিপ CCTV গ্রুপে যাবে। বন্ধ থাকলে শুধু ছবি') : null,
@@ -1459,8 +1474,6 @@ function openCamera() {
       cfg.batterySafe ? sw('🟥 রেড মার্ক ছবি', 'sfBox', 'মানুষের চারপাশে লাল বক্স + তারিখ-সময় বসিয়ে ছবি পাঠাবে') : null,
       cfg.batterySafe ? sw('⚡ হাই ডিটেকশন (ফাস্ট রেসপন্স)', 'sfFast', 'বেশি সেনসিটিভ ও দ্রুত চেক করবে, ক্লিপ-ফ্রেমও ঘন হবে। ব্যাটারি বেশি খরচ হয়') : null,
       sec('ক্যামেরা'),
-      seg('শেয়ারের ধরন', 'ক্যামেরা ফোন এখন যেভাবে ছবি পাঠাচ্ছে। বদলাতে চাপুন (কয়েক সেকেন্ড লাগে)।',
-        [['rtc', 'WebRTC (স্মুথ ভিডিও)'], ['jpeg', 'JPEG (ছবি, ধীর নেটে ভালো)']], rtc ? 'rtc' : 'jpeg', function (m) { closePanel(); setMode(m); }),
       seg('কোয়ালিটি', rtc ? 'WebRTC: ভিডিওর সাইজ' : 'JPEG: ছবির সাইজ', [['low', 'কম'], ['mid', 'মাঝারি'], ['high', 'ভালো']], cfg.quality || 'mid',
         function (q) { setCfg({ quality: q }).then(buildPanel); }),
       sec('🚨 মোশন অ্যালার্ম'),

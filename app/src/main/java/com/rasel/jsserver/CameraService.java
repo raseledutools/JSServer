@@ -1289,6 +1289,7 @@ public class CameraService extends Service {
             qPreset = "mid"; reqQ = "mid";
             torch = false; motionTorchActive = false;
             safe = true;
+            reqMode = "jpeg";                                            // safe mode is JPEG: a later settings check must not think a mode change is pending
             if (paused) {
                 rtcMode = false;
                 resumeCam();
@@ -1318,10 +1319,17 @@ public class CameraService extends Service {
             JSONObject lc = lastCfg;
             String q = lc == null ? "mid" : lc.optString("quality", "mid");
             qPreset = q; reqQ = q;
-            if (!rtcMode && !paused) {
-                stopJpeg();
-                sleepQuietly(500);
-                if (!stopped) startJpeg();
+            final boolean wantRtc = lc != null && "rtc".equals(lc.optString("mode", ""));
+            if (!paused) {
+                if (wantRtc && !rtcMode) {                              // controller wants smooth WebRTC video: switch straight to it
+                    switchMode(true);
+                    reqMode = "rtc";
+                } else if (!rtcMode) {
+                    stopJpeg();
+                    sleepQuietly(500);
+                    if (!stopped) startJpeg();
+                    reqMode = "jpeg";
+                }
             }
             startLoops();
         });
@@ -1334,7 +1342,7 @@ public class CameraService extends Service {
         while (!stopped && loopGen == lg) {
             try {
                 long now = SystemClock.elapsedRealtime();
-                if (now - lastCfgAt >= 8000) {                                  // settings + is the chat server still there?
+                if (now - lastCfgAt >= 3000) {                                  // settings + is the chat server still there?
                     lastCfgAt = now;
                     JSONObject j = fetchCfg(safeRev, true);
                     if (cfgCode == 0) {

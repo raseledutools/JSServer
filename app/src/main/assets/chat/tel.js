@@ -1025,6 +1025,7 @@ module.exports = function createTelephone(opt) {
   }
   function cfgSet(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
+    const wasSafe = !!camCfg.batterySafe, modeBefore = camCfg.mode;
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
     ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'voice', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe', 'sfVoice', 'sfClip', 'sfFlash', 'sfSiren', 'sfBox', 'sfFast'].forEach(flag);
     if (d.lineDir === 'lr' || d.lineDir === 'rl') camCfg.lineDir = d.lineDir;
@@ -1040,7 +1041,12 @@ module.exports = function createTelephone(opt) {
     if (typeof d.voiceText === 'string') camCfg.voiceText = d.voiceText.replace(/\s+/g, ' ').trim().slice(0, 300);      // what the camera phone says (empty = built-in)
     ['turnUrls', 'turnUser', 'turnPass'].forEach((k) => { if (typeof d[k] === 'string') camCfg[k] = d[k].trim().slice(0, k === 'turnUrls' ? 400 : 120); });
     if (d.side === 'front' || d.side === 'back') camCfg.side = d.side;
-    if (camCfg.batterySafe) { camCfg.mode = 'jpeg'; camCfg.torch = false; camCfg.camOn = true; }      // battery safe mode: JPEG only, no light, camera stays on
+    const modeAsked = d.mode === 'rtc' || d.mode === 'jpeg';
+    if (modeAsked && d.batterySafe !== true && camCfg.batterySafe) camCfg.batterySafe = false;       // picking WebRTC / JPEG leaves battery safe mode
+    if (camCfg.batterySafe) {
+      if (!wasSafe) camCfg.prevMode = modeBefore === 'jpeg' ? 'jpeg' : 'rtc';                         // where to return when safe mode ends
+      camCfg.mode = 'jpeg'; camCfg.torch = false; camCfg.camOn = true;                              // battery safe mode: JPEG only, no light, camera stays on
+    } else if (wasSafe && !modeAsked) camCfg.mode = camCfg.prevMode || 'rtc';                         // safe mode switched off: back to the mode it had before
     cfgChanged();
     json(res, 200, { ok: true, cfg: camCfg });
   }
