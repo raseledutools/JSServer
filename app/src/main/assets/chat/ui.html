@@ -1420,19 +1420,20 @@ function openCamera() {
   function cbtn(text, on, fn) { return h('button', { type: 'button', class: on ? 'on' : '', text: text, onclick: fn }); }
   /* owner: test button - one picture of this very moment goes to the CCTV group at once (works in battery safe mode too) */
   var testSeen = 0;
-  function testShot() {
-    fetch(base + '/tel/cam/test', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}', cache: 'no-store' })
+  function testShot(report) {
+    report = report === true;
+    fetch(base + '/tel/cam/test', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ report: report }), cache: 'no-store' })
       .then(function (r) { if (r.status === 401) { loggedOut(); throw 'stop'; } return r.ok ? r.json() : null; })
       .then(function (j) {
         if (!j) return toast('টেস্ট পাঠানো যায়নি');
         if (!j.ok) return toast('ক্যামেরা চালু নেই, আগে ক্যামেরা চালু করুন');
-        toast('📸 টেস্ট ছবি তোলা হচ্ছে…');
+        toast(report ? '📊 হিসাব পাঠানো হচ্ছে…' : '📸 টেস্ট ছবি তোলা হচ্ছে…');
         [2000, 4500, 8000, 14000].forEach(function (ms, i) {
           setTimeout(function () {
             if (!alive || testSeen === j.seq) return;
             infoRefresh(function () {
               if (testSeen === j.seq) return;
-              if (st && st.testAt >= j.seq) { testSeen = j.seq; toast(st.testErr ? '⚠️ ছবি তোলা যায়নি (' + st.testErr + ')' : '✅ টেস্ট ছবি CCTV গ্রুপে পাঠানো হয়েছে'); }
+              if (st && st.testAt >= j.seq) { testSeen = j.seq; toast(st.testErr ? '⚠️ পাঠানো যায়নি (' + st.testErr + ')' : (report ? '✅ হিসাব CCTV গ্রুপে পাঠানো হয়েছে' : '✅ টেস্ট ছবি CCTV গ্রুপে পাঠানো হয়েছে')); }
               else if (i === 3) toast('⏳ সাড়া নেই: সার্ভার ফোনের অ্যাপ নতুন ভার্সনে আপডেট ও ক্যামেরা চালু আছে কিনা দেখুন');
             });
           }, ms);
@@ -1453,7 +1454,7 @@ function openCamera() {
         var sOn = !!(st && st.safe);
         ctlbar.appendChild(cbtn(sOn ? '🔋 ব্যাটারি সেফ মোড চালু ✓ (বন্ধ করুন)' : '▶ ব্যাটারি সেফ মোডে ক্যামেরা চালু', true, sOn ? safeSwitch : function () { remoteStart(false); }));
         if (!sOn) ctlbar.appendChild(cbtn('✖ সেফ মোড বাতিল', false, safeSwitch));
-        if (sOn) ctlbar.appendChild(cbtn('📸 টেস্ট ছবি পাঠান', true, testShot));
+        if (sOn) ctlbar.appendChild(cbtn('📸 টেস্ট ছবি পাঠান', true, function () { testShot(false); }));
         ctlbar.appendChild(cbtn('⚙️ সেটিং', false, openSettings));
         ctlbar.hidden = false;
       }
@@ -1527,7 +1528,13 @@ function openCamera() {
       sec('🚪 দরজা বিপ ও টেস্ট'),
       sw('🔔 দরজা বিপ (টিট শব্দ)', 'doorBeep', 'কেউ ঢুকলেই সার্ভার ফোন সাথে সাথে "টিট" করে শব্দ করবে। WebRTC, JPEG ও সেফ — সব মোডে চালু থাকে। প্রতিটি ছবি সার্ভার ফোনেও জমা থাকে (Android/data/com.rasel.jsserver/files/entry_photos, শেষ ১০০০টি) আর CCTV গ্রুপেও যায়।'),
       h('div', { class: 'prow col' }, h('span', { class: 'pl' }, h('b', { text: '📸 টেস্ট' }), h('small', { text: 'চাপলে সার্ভার ফোন এখনই একটা ছবি তুলে CCTV গ্রুপে পাঠাবে (সেফ মোডেও কাজ করে, কিছু সেকেন্ড লাগতে পারে)।' })),
-        h('div', { class: 'seg' }, h('button', { type: 'button', class: 'on', text: '📸 টেস্ট ছবি পাঠান', onclick: testShot }))),
+        h('div', { class: 'seg' }, h('button', { type: 'button', class: 'on', text: '📸 টেস্ট ছবি পাঠান', onclick: function () { testShot(false); } }))),
+      sec('📊 আসা-যাওয়ার হিসাব'),
+      sw('📊 প্রতি ঘণ্টায় কয়জন ঢুকলো / বেরোলো', 'traffic', 'প্রতি ঘণ্টার শুরুতে CCTV গ্রুপে হিসাব যাবে (ঘণ্টায় কয়জন ঢুকেছে, কয়জন বেরিয়েছে, আজ মোট কত)। WebRTC ও JPEG মোডে চলে। ব্যাটারি সেফ মোডে বন্ধ থাকে (দিক বোঝার জন্য সারাক্ষণ দেখতে হয়)। দুজন একসাথে হাঁটলে বড়জনকে গোনে।'),
+      seg('কোন দিকে গেলে "ঢোকা" ধরবে?', 'আপনার ফোন দরজার সামনে থাকলে সাধারণত "কাছে আসলে" = ঢুকলো, "দূরে গেলে" = বেরোলো। পাশ থেকে দরজা দেখলে বাম→ডান / ডান→বাম বেছে নিন। উল্টো হলে অপশন বদলে নিন।',
+        [['near', 'কাছে আসলে'], ['far', 'দূরে গেলে'], ['lr', 'বাম→ডান'], ['rl', 'ডান→বাম']], cfg.trafficIn || 'near',
+        function (v) { setCfg({ trafficIn: v }).then(buildPanel); }),
+      h('div', { class: 'prow col' }, h('div', { class: 'seg' }, h('button', { type: 'button', class: 'on', text: '📊 এখনই হিসাব পাঠান', onclick: function () { testShot(true); } }))),
       cfg.batterySafe ? sec('🔋 ব্যাটারি সেফ মোড অপশন') : null,
       cfg.batterySafe ? sw('🔊 ভয়েস সতর্কতা', 'sfVoice', 'মানুষ ধরলে সার্ভার ফোন নিজে জোরে সতর্কবাণী বলবে (ব্যাটারি একটু বেশি লাগে)। কথা বদলাতে নরমাল মোডের সেটিং দেখুন') : null,
       cfg.batterySafe ? sw('🎞 ভিডিও ক্লিপ', 'sfClip', 'আগের ৫ + পরের ৫ সেকেন্ডের ক্লিপ CCTV গ্রুপে যাবে। বন্ধ থাকলে শুধু ছবি') : null,

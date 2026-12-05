@@ -965,13 +965,13 @@ module.exports = function createTelephone(opt) {
   // through a long poll (GET /tel/cam/cfg?rev=N, 127.0.0.1 only). side / torch are live controls and reset when the camera stops.
   const BOOT = String(Date.now());                             // changes with every start of this server
   const CFG_FILE = path.join(DIR, 'cctv.json');
-  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'voice', 'voiceText', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe', 'sfVoice', 'sfClip', 'sfFlash', 'sfSiren', 'sfBox', 'sfFast', 'doorBeep'];
+  const CFG_SAVED = ['quality', 'rec', 'sched', 'from', 'to', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'turnUrls', 'turnUser', 'turnPass', 'motion', 'motionTorch', 'motionSens', 'motionHold', 'motionGap', 'motionPerson', 'motionPhoto', 'detMode', 'dSched', 'dFrom', 'dTo', 'zone', 'zonePart', 'stranger', 'voice', 'voiceText', 'lineCross', 'lineDir', 'loiter', 'loiterSecs', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe', 'sfVoice', 'sfClip', 'sfFlash', 'sfSiren', 'sfBox', 'sfFast', 'doorBeep', 'traffic', 'trafficIn'];
   const camCfg = { rev: Date.now(), mode: '', side: '', quality: 'mid', torch: false, rec: true, sched: false, from: '22:00', to: '06:00',
     upWifi: true, upCharging: false, intercom: true, turnOn: true, camOn: true, turnUrls: '', turnUser: '', turnPass: '',
     motion: true, motionTorch: true, motionSens: 'mid', motionHold: 3, motionGap: 60, motionPerson: true, motionPhoto: true, detMode: 'motion',
     dSched: false, dFrom: '22:00', dTo: '06:00', zone: false, zonePart: 'left',
     stranger: false, voice: false, voiceText: '', lineCross: false, lineDir: 'lr', loiter: false, loiterSecs: 20, objAnimal: false, objVehicle: false, objBag: false,
-    photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false, batterySafe: false, doorBeep: true, testSeq: 0,
+    photoBox: false, photoMulti: false, clip: false, devWarn: false, offlineWarn: false, batterySafe: false, doorBeep: true, testSeq: 0, reportSeq: 0, traffic: true, trafficIn: 'near',
     sfVoice: false, sfClip: true, sfFlash: false, sfSiren: true, sfBox: false, sfFast: false };      // battery safe mode options (owner switches)
   const camState = { torch: false, torchOk: true, motionAt: 0, motionCount: 0, mode: '', switching: false, switchAt: 0, modeErr: '', modeErrAt: 0, testAt: 0, testErr: '' };            // what the camera phone really did (reported by the app)
   // Mobile data needs a TURN relay (carrier NAT blocks direct WebRTC). Default: the free public Open Relay servers; the owner can
@@ -1032,7 +1032,8 @@ module.exports = function createTelephone(opt) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     const wasSafe = !!camCfg.batterySafe, modeBefore = camCfg.mode;
     const flag = (k) => { if (typeof d[k] === 'boolean') camCfg[k] = d[k]; };
-    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'voice', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe', 'sfVoice', 'sfClip', 'sfFlash', 'sfSiren', 'sfBox', 'sfFast', 'doorBeep'].forEach(flag);
+    ['torch', 'rec', 'sched', 'upWifi', 'upCharging', 'intercom', 'turnOn', 'camOn', 'motion', 'motionTorch', 'motionPerson', 'motionPhoto', 'dSched', 'zone', 'stranger', 'voice', 'lineCross', 'loiter', 'objAnimal', 'objVehicle', 'objBag', 'photoBox', 'photoMulti', 'clip', 'devWarn', 'offlineWarn', 'batterySafe', 'sfVoice', 'sfClip', 'sfFlash', 'sfSiren', 'sfBox', 'sfFast', 'doorBeep', 'traffic'].forEach(flag);
+    if (['near', 'far', 'lr', 'rl'].indexOf(d.trafficIn) >= 0) camCfg.trafficIn = d.trafficIn;           // which movement means 'came in'
     if (d.lineDir === 'lr' || d.lineDir === 'rl') camCfg.lineDir = d.lineDir;
     if (typeof d.loiterSecs === 'number' && d.loiterSecs >= 5 && d.loiterSecs <= 300) camCfg.loiterSecs = Math.round(d.loiterSecs);
     if (['left', 'center', 'right'].indexOf(d.zonePart) >= 0) camCfg.zonePart = d.zonePart;
@@ -1179,17 +1180,17 @@ module.exports = function createTelephone(opt) {
     // kinds: '' = normal person / movement alert; stranger / cross / loiter / object = special alerts with their own text and their own message gap;
     // sys = a status message (battery, network) without siren; extra = one more photo of the same event (no siren, no gap)
     const k = String(u.searchParams.get('kind') || '');
-    const kind = ['stranger', 'cross', 'loiter', 'object', 'sys', 'extra', 'known', 'test'].indexOf(k) >= 0 ? k : '';
-    const gaps = { '': camCfg.motionGap * 1000, stranger: 10000, cross: 8000, loiter: 20000, object: camCfg.motionGap * 1000, sys: 0, extra: 0, known: 15000, test: 0 };
-    if (!camCfg.motion && kind !== 'sys' && kind !== 'test') { req.resume(); return json(res, 200, { ok: true, off: true }); }
+    const kind = ['stranger', 'cross', 'loiter', 'object', 'sys', 'extra', 'known', 'test', 'report'].indexOf(k) >= 0 ? k : '';
+    const gaps = { '': camCfg.motionGap * 1000, stranger: 10000, cross: 8000, loiter: 20000, object: camCfg.motionGap * 1000, sys: 0, extra: 0, known: 15000, test: 0, report: 0 };
+    if (!camCfg.motion && kind !== 'sys' && kind !== 'test' && kind !== 'report') { req.resume(); return json(res, 200, { ok: true, off: true }); }
     if (gaps[kind] && now - (lastMsgAt[kind] || 0) < gaps[kind]) { req.resume(); return json(res, 200, { ok: true, skip: true }); }
     if (!ensureCctv()) { req.resume(); return fail(res, 409, 'no users yet'); }
     lastMsgAt[kind] = now;
     lastMotionMsg = now;
-    const isAlert = kind !== 'sys' && kind !== 'extra' && kind !== 'known' && kind !== 'test';       // a test photo: no siren
+    const isAlert = kind !== 'sys' && kind !== 'extra' && kind !== 'known' && kind !== 'test' && kind !== 'report';       // a test photo: no siren
     const noSiren = !!camCfg.batterySafe && !camCfg.sfSiren;                     // battery safe mode option: no siren on the controller phones        // known = an allowed person: a normal photo message, no siren
     const n = Math.max(0, Math.min(30, parseInt(u.searchParams.get('n'), 10) || 0));
-    const text = kind === 'extra' ? '📷' : kind === 'known' || kind === 'test' ? alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120)).replace('🚨 CCTV:', 'CCTV:') : alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120));
+    const text = kind === 'extra' ? '📷' : kind === 'report' ? alertText(0, '', clean(u.searchParams.get('txt'), 300)).replace('🚨 CCTV:', '📊 CCTV:') : kind === 'known' || kind === 'test' ? alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120)).replace('🚨 CCTV:', 'CCTV:') : alertText(n, clean(u.searchParams.get('names'), 120), clean(u.searchParams.get('txt'), 120));
     const embs = parseEmbHeader(req);
     const sendText = () => { const m = { from: CCTV_USER, to: CCTV, type: 'text', text, alert: isAlert, nosiren: noSiren }; addMsg(m); json(res, 200, { ok: true, id: m.id }); };
     if (String(req.headers['content-type'] || '').indexOf('image/') !== 0) {
@@ -1209,11 +1210,13 @@ module.exports = function createTelephone(opt) {
   // The controller asks for the camera: the app on this phone polls /tel/cam/wake (127.0.0.1 only) and starts it.
   const camReq = { at: 0, front: false, rtc: true, polled: 0 };
   // Owner's test button: the app (any mode, battery safe too) takes ONE picture right now and sends it to the CCTV group.
-  function camTest(res, me, req) {
+  function camTest(res, me, req, d) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
     if (!camState.mode) return json(res, 200, { ok: false, err: 'off' });                         // no camera running
-    camCfg.testSeq = Date.now(); cfgChanged();
-    json(res, 200, { ok: true, seq: camCfg.testSeq });
+    const seq = Date.now();
+    if (d && d.report === true) camCfg.reportSeq = seq; else camCfg.testSeq = seq;                  // report = the hour count right now
+    cfgChanged();
+    json(res, 200, { ok: true, seq });
   }
   function camStartAsk(res, me, d, req) {
     if (!isOwner(me, req)) return fail(res, 403, 'owner only');
@@ -1536,7 +1539,7 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'POST' && op === 'cam/cfg') { readJson(req, res, (d) => cfgSet(res, me, d, req)); return true; }
     if (req.method === 'GET' && op === 'bot') { if (!isOwner(me, req)) fail(res, 403, 'owner only'); else json(res, 200, botInfo()); return true; }
     if (req.method === 'POST' && op === 'bot') { readJson(req, res, (d) => botSet(res, me, d, req)); return true; }
-    if (req.method === 'POST' && op === 'cam/test') { readJson(req, res, () => camTest(res, me, req)); return true; }
+    if (req.method === 'POST' && op === 'cam/test') { readJson(req, res, (d) => camTest(res, me, req, d)); return true; }
     if (req.method === 'POST' && op === 'cam/start') { readJson(req, res, (d) => camStartAsk(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/person') { readJson(req, res, (d) => personSet(res, me, d, req)); return true; }
     if (req.method === 'POST' && op === 'cam/person-del') { readJson(req, res, (d) => personDel(res, me, d, req)); return true; }

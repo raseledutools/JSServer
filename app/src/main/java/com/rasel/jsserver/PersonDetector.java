@@ -90,7 +90,7 @@ final class PersonDetector {
     synchronized boolean isFailed() { return failed; }
     private float lastMax = 0f;
     private int lastAnimals = 0, lastVehicles = 0, lastBags = 0;
-    private float lastBagX = -1f, lastBagY = -1f, lastCx = -1f;
+    private float lastBagX = -1f, lastBagY = -1f, lastCx = -1f, lastArea = -1f;
     private List<RectF> lastBoxes = new ArrayList<>();
     int lastAnimals() { return lastAnimals; }
     int lastVehicles() { return lastVehicles; }
@@ -99,6 +99,8 @@ final class PersonDetector {
     float lastBagY() { return lastBagY; }
     /** Middle (0..1 of the picture width) of the biggest person of the last count(), -1 if none. */
     float lastCx() { return lastCx; }
+    /** Size (0..1 of the picture area) of the biggest person of the last count(), -1 if none: it grows when somebody comes closer. */
+    float lastArea() { return lastArea; }
     /** Boxes of the people of the last count(), as 0..1 fractions of the picture (left, top, right, bottom). */
     synchronized List<RectF> lastBoxes() { return new ArrayList<>(lastBoxes); }
     private volatile float zoneLo = 0f, zoneHi = 1f;               // only people whose middle is in this part of the picture width count
@@ -115,7 +117,7 @@ final class PersonDetector {
 
     /** Same, with the lowest score that still counts as a person (lower = also people seen from behind / the side / only head and shoulders). */
     synchronized int count(Bitmap src, boolean dark, float min) {
-        lastMax = 0f; lastAnimals = 0; lastVehicles = 0; lastBags = 0; lastBagX = -1f; lastBagY = -1f; lastCx = -1f;
+        lastMax = 0f; lastAnimals = 0; lastVehicles = 0; lastBags = 0; lastBagX = -1f; lastBagY = -1f; lastCx = -1f; lastArea = -1f;
         lastBoxes = new ArrayList<>();
         if (failed || src == null) return -1;
         lastEmbs = new ArrayList<>();
@@ -175,6 +177,7 @@ final class PersonDetector {
             if (!hits.isEmpty()) {
                 RectF bg = hits.get(0).boundingBox();
                 lastCx = (bg.left + bg.right) / 2f / Math.max(1, b.getWidth());
+                lastArea = (bg.width() * bg.height()) / Math.max(1f, (float) b.getWidth() * b.getHeight());
             }
             for (Detection hd : hits) {
                 RectF q = hd.boundingBox();

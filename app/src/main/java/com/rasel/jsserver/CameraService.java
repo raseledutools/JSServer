@@ -126,6 +126,15 @@ public class CameraService extends Service {
     private volatile boolean motionPerson = true;          // owner: alarm only when a person is seen (else any movement)
     private volatile boolean motionPhoto = true;           // owner: send a photo with the alert
     private volatile boolean detPerson = false;            // owner's mode: false = movement (then person check), true = person-only scan (no movement needed)
+    // door traffic: how many people came in / went out, reported every hour (normal modes only: it needs the continuous look)
+    private volatile boolean trafficOn = true;
+    private volatile String trafficIn = "near";                // the movement that means "came in": near (towards the camera) / far / lr / rl
+    private final Object tLock = new Object();
+    private int tN = 0, hIn = 0, hOut = 0, hUnk = 0, dIn = 0, dOut = 0, hourKey = -1, dayKey = -1;
+    private long tFirstT = 0, tLastT = 0;
+    private float tFirstCx = 0, tLastCx = 0, tFirstA = 0, tLastA = 0;
+    private volatile long reportDone = 0;
+    private Thread trafficThread;
     private volatile boolean doorBeepOn = true;            // owner: "tit" beep + a kept copy of the picture when somebody enters (every mode)
     private volatile long testDone = 0;                    // owner's test button: the newest test request already answered
     private volatile boolean detOn = true;                 // owner: detection switched on
@@ -300,6 +309,7 @@ public class CameraService extends Service {
             }
             livePort = port;
             testDone = System.currentTimeMillis();                  // only test clicks made from now on
+            reportDone = testDone;
             postJson(port, "/tel/cam/state", "{\"reset\":true}");        // a fresh start is never 'paused' (the owner may have left it so)
             JSONObject c0 = fetchCfg(0, false);                       // battery safe mode must be known before the camera opens
             if (c0 != null) {
@@ -338,11 +348,13 @@ public class CameraService extends Service {
         personThread.start();
         clipThread = new Thread(() -> clipLoop(lg), "cc-clip-buf");
         clipThread.start();
+        trafficThread = new Thread(() -> trafficLoop(lg), "cc-traffic");
+        trafficThread.start();
     }
 
     private void stopLoops() {
         loopGen++;
-        Thread[] ts = { watchThread, cfgThread, motionThread, personThread, clipThread, safeThread };
+        Thread[] ts = { watchThread, cfgThread, motionThread, personThread, clipThread, safeThread, trafficThread };
         for (Thread t : ts) { try { if (t != null) t.interrupt(); } catch (Throwable ignored) { } }
         synchronized (safeWake) { safeWake.notifyAll(); }
     }
@@ -517,6 +529,8 @@ public class CameraService extends Service {
         boolean on = j.optBoolean("motion", true);
         detOn = on;
         doorBeepOn = j.optBoolean("doorBeep", true);
+        trafficOn = j.optBoolean("traffic", true);
+        { String ti = j.optString("trafficIn", "near"); trafficIn = ("far".equals(ti) || "lr".equals(ti) || "rl".equals(ti)) ? ti : "near"; }
         photoBox = j.optBoolean("photoBox", false);
         photoMulti = j.optBoolean("photoMulti", false);
         clipOn = j.optBoolean("clip", false);
@@ -929,6 +943,7 @@ public class CameraService extends Service {
                     "high".equals(detSens) ? 0.22f : "low".equals(detSens) ? 0.36f : 0.28f);
             float pm = personMin(scan, dark);
             int n = bmp != null ? personDet.count(bmp, dark, pm) : -1;
+            if (scan && n > 0 && trafficOn) trackTraffic(personDet.lastCx(), personDet.lastArea(), SystemClock.elapsedRealtime());
             if (scan) {
                 if (n <= 0) {
                     if (n == 0) handleObjects(bmp, true, dark);
@@ -1792,10 +1807,136 @@ public class CameraService extends Service {
 
     /** The owner's test button (any mode, safe mode too): one picture of this very moment goes to the CCTV group at once. */
     private void checkTest(JSONObject j) {
+        long r = j.optLong("reportSeq", 0);
+        if (r > reportDone) { reportDone = r; new Thread(this::sendTrafficNow, "cc-report").start(); }
         long t = j.optLong("testSeq", 0);
         if (t <= testDone) return;
         testDone = t;
         new Thread(this::sendTest, "cc-test").start();
+    }
+
+    // ---------------------------------------------------------------- door traffic (in / out per hour)
+
+    /** Looks at the door only while something moves (saves battery); person-only mode already scans all the time and feeds trackTraffic itself. */
+    private void trafficLoop(final int lg) {
+        while (!stopped && loopGen == lg) {
+            try {
+                trafficHourly();
+                long now = SystemClock.elapsedRealtime();
+                boolean active = trafficOn && !paused && !safe && detActive() && !(personDet != null && personDet.isFailed());
+                if (!active) { endStaleTrack(now); Thread.sleep(1000); continue; }
+                boolean tracking;
+                synchronized (tLock) { tracking = tN > 0 && now - tLastT < 3000; }
+                if (!detPerson && (motionDet.sinceActivityMs() < 4000 || tracking) && checking.compareAndSet(false, true)) {
+                    try { scanTraffic(); } finally { checking.set(false); }
+                    endStaleTrack(SystemClock.elapsedRealtime());
+                    Thread.sleep(120);
+                } else {
+                    endStaleTrack(now);
+                    Thread.sleep(detPerson ? 500 : 250);
+                }
+            } catch (InterruptedException e) {
+                return;
+            } catch (Throwable ignored) {
+                sleepQuietly(500);
+            }
+        }
+    }
+
+    private void scanTraffic() {
+        Bitmap b = snapshot();
+        if (b == null) return;
+        boolean dark = night || motionDet.meanLuma() < 55;
+        pd();
+        personDet.setBody("high".equals(detSens) ? 0.035f : "low".equals(detSens) ? 0.08f : 0.05f,
+                "high".equals(detSens) ? 0.22f : "low".equals(detSens) ? 0.36f : 0.28f);
+        int n = personDet.count(b, dark, personMin(true, dark));
+        if (n > 0) trackTraffic(personDet.lastCx(), personDet.lastArea(), SystemClock.elapsedRealtime());
+    }
+
+    /** One look at the biggest person: a walk is a series of looks (less than 2.5 s apart); when it ends, its direction is judged. */
+    private void trackTraffic(float cx, float area, long t) {
+        if (cx < 0f || area <= 0f) return;
+        synchronized (tLock) {
+            if (tN > 0 && t - tLastT > 2500) finishTrackLocked();
+            if (tN == 0) { tFirstT = t; tFirstCx = cx; tFirstA = area; }
+            tN++; tLastT = t; tLastCx = cx; tLastA = area;
+        }
+    }
+
+    private void endStaleTrack(long now) {
+        synchronized (tLock) { if (tN > 0 && now - tLastT > 2500) finishTrackLocked(); }
+    }
+
+    private void finishTrackLocked() {
+        if (tN >= 3 && tLastT - tFirstT >= 600) {
+            boolean depth = "near".equals(trafficIn) || "far".equals(trafficIn);
+            String mv = "";
+            if (depth) {
+                float ratio = tLastA / Math.max(1e-4f, tFirstA);
+                if (ratio >= 1.35f) mv = "near"; else if (ratio <= 0.74f) mv = "far";
+            } else {
+                float dx = tLastCx - tFirstCx;
+                if (dx >= 0.25f) mv = "lr"; else if (dx <= -0.25f) mv = "rl";
+            }
+            if (mv.isEmpty()) hUnk++;
+            else if (mv.equals(trafficIn)) { hIn++; dIn++; }
+            else { hOut++; dOut++; }
+        }
+        tN = 0;
+    }
+
+    private static String hourLabel(java.util.Calendar c) {
+        return new java.text.SimpleDateFormat("h a", java.util.Locale.US).format(c.getTime());
+    }
+
+    private static String trafficText(String span, int in, int out, int unk, int dayIn, int dayOut) {
+        return "📊 ঘণ্টার হিসাব (" + span + "): ঢুকেছেন " + in + " জন, বেরিয়েছেন " + out + " জন"
+                + (unk > 0 ? ", দিক বোঝা যায়নি " + unk + " জন" : "")
+                + " | আজ মোট: ঢুকেছেন " + dayIn + ", বেরিয়েছেন " + dayOut;
+    }
+
+    /** At every full hour: the hour that has just ended goes to the CCTV group, then the hour counters start from zero. */
+    private void trafficHourly() {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        int dk = c.get(java.util.Calendar.YEAR) * 400 + c.get(java.util.Calendar.DAY_OF_YEAR);
+        int hk = dk * 24 + c.get(java.util.Calendar.HOUR_OF_DAY);
+        String text = null;
+        synchronized (tLock) {
+            if (hourKey < 0) { hourKey = hk; dayKey = dk; return; }
+            if (hk == hourKey) return;
+            if (tN > 0) finishTrackLocked();
+            java.util.Calendar p = (java.util.Calendar) c.clone();
+            p.add(java.util.Calendar.HOUR_OF_DAY, -1);
+            text = trafficText(hourLabel(p) + " – " + hourLabel(c), hIn, hOut, hUnk, dIn, dOut);
+            hIn = hOut = hUnk = 0;
+            hourKey = hk;
+            if (dk != dayKey) { dIn = dOut = 0; dayKey = dk; }
+        }
+        if (trafficOn && !paused && !safe) {
+            final String fx = text; final int fport = port;
+            new Thread(() -> postAlert(fport, 0, null, "", null, "report", fx), "cc-traffic-post").start();
+        }
+    }
+
+    /** The owner's button: the count of this hour so far, right now (the hour counters keep running). */
+    private void sendTrafficNow() {
+        try {
+            String text;
+            if (safe) text = "🔋 ব্যাটারি সেফ মোডে আসা-যাওয়ার হিসাব বন্ধ থাকে (ব্যাটারি বাঁচাতে)। WebRTC বা JPEG মোডে চালু করুন";
+            else if (!trafficOn) text = "📊 আসা-যাওয়ার হিসাব বন্ধ আছে (সেটিংয়ে চালু করুন)";
+            else {
+                java.util.Calendar c = java.util.Calendar.getInstance();
+                synchronized (tLock) {
+                    if (tN > 0 && SystemClock.elapsedRealtime() - tLastT > 2500) finishTrackLocked();
+                    text = trafficText(hourLabel(c) + " থেকে এখন পর্যন্ত", hIn, hOut, hUnk, dIn, dOut);
+                }
+            }
+            postAlert(port, 0, null, "", null, "report", text);
+            postJson(port, "/tel/cam/state", "{\"testOk\":true}");
+        } catch (Throwable e) {
+            postJson(port, "/tel/cam/state", "{\"testErr\":\"error\"}");
+        }
     }
 
     private void sendTest() {
