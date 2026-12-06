@@ -73,6 +73,52 @@ final class Tunnel {
         }
     }
 
+
+    /**
+     * A free tunnel can stay "connected" over SSH while its public link is already dead (the provider dropped or rotated it).
+     * Ask the public link itself every 30 s; after 3 misses in a row close the session so the loop reconnects with a fresh link.
+     */
+    private void watchLink(final Session s, final String url, final int idx) {
+        Thread w = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int miss = 0;
+                while (!stop) {
+                    if (!sleepMs(30000)) return;
+                    if (!s.isConnected()) return;
+                    if (pingOk(url)) {
+                        miss = 0;
+                    } else if (++miss >= 3) {
+                        try {
+                            s.disconnect();
+                        } catch (Throwable ignored) {
+                        }
+                        return;
+                    }
+                }
+            }
+        }, "tunnel-watch-" + PROVIDERS[idx].host);
+        w.setDaemon(true);
+        w.start();
+    }
+
+    private static boolean pingOk(String url) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(url + "/tel/ping").openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(8000);
+            return c.getResponseCode() == 200;
+        } catch (Throwable e) {
+            return false;
+        } finally {
+            try {
+                if (c != null) c.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void loop(int port, Listener l, int idx) {
         Provider p = PROVIDERS[idx];
         while (!stop) {
@@ -83,6 +129,7 @@ final class Tunnel {
             if (stop) return;
             boolean gotUrl = false, lost = false;
             Session s = null;
+            Session sFinal = null;
             try {
                 JSch j = new JSch();
                 s = j.getSession(p.user, p.host, 22);
@@ -90,6 +137,7 @@ final class Tunnel {
                 s.setServerAliveInterval(20000);
                 s.setServerAliveCountMax(3);
                 s.connect(10000);
+                sFinal = s;
                 s.setPortForwardingR("", 80, "127.0.0.1", port);
 
                 ChannelShell ch = (ChannelShell) s.openChannel("shell");
@@ -109,6 +157,7 @@ final class Tunnel {
                                     owner = idx;
                                     gotUrl = true;
                                     l.onUrl(m.group());
+                                    watchLink(sFinal, m.group(), idx);
                                 } else {
                                     lost = true; // the other provider was faster: let go of this one
                                 }
