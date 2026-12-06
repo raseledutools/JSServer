@@ -545,13 +545,39 @@ function loadDriveImg(f) {
   }).catch(function (e) { delete DIMG[id]; throw e; });
   return DIMG[id];
 }
+/* picture loading queue: only pictures near the screen load, 3 at a time, the one that came on screen last first (a free tunnel cannot carry a hundred at once) */
+var IQ = [], IQN = 0, IQIO = null;
+function iqRun() {
+  while (IQN < 3 && IQ.length) {
+    var j = IQ.pop();
+    if (!j.el.isConnected) continue;                 // the chat was redrawn: this picture is gone
+    IQN++;
+    Promise.resolve().then(j.run).catch(function () {}).then(function () { IQN--; iqRun(); });
+  }
+}
+function whenNear(el, run) {
+  var job = { el: el, run: run };
+  if (!('IntersectionObserver' in window)) { IQ.push(job); return iqRun(); }
+  if (!IQIO) IQIO = new IntersectionObserver(function (es) {
+    es.forEach(function (e) { if (e.isIntersecting && e.target.__job) { var jb = e.target.__job; e.target.__job = null; IQIO.unobserve(e.target); IQ.push(jb); } });
+    iqRun();
+  }, { rootMargin: '500px 0px' });
+  el.__job = job; IQIO.observe(el);
+}
 function dImg(f) {
   var im = h('img', { class: 'pic', alt: f.name, src: MEDIA['d_' + f.driveId] ? MEDIA['d_' + f.driveId].url : DPH });
-  loadDriveImg(f).then(function (u) { im.src = u; im.onclick = function () { showImage(u); }; }).catch(function () { im.alt = '⚠ ' + f.name; im.onclick = function () { dImgRetry(im, f); }; });
+  var done = function (u) { im.src = u; im.onclick = function () { showImage(u); }; };
+  if (MEDIA['d_' + f.driveId]) { done(MEDIA['d_' + f.driveId].url); return im; }
+  im.style.minHeight = '120px';
+  whenNear(im, function () {
+    return loadDriveImg(f).catch(function () { return new Promise(function (ok) { setTimeout(ok, 2500); }).then(function () { return loadDriveImg(f); }); })
+      .then(function (u) { im.style.minHeight = ''; done(u); })
+      .catch(function () { im.alt = '⚠ ' + f.name; im.onclick = function () { dImgRetry(im, f); }; });
+  });
   return im;
 }
 function dImgRetry(im, f) { loadDriveImg(f).then(function (u) { im.src = u; im.onclick = function () { showImage(u); }; }).catch(function () { }); }
-function mediaSrc(f) { if (!f.stored && f.driveId) { var d = MEDIA['d_' + f.driveId]; if (d) return d.url; loadDriveImg(f).catch(function () { }); return DPH; } var c = MEDIA[f.stored]; if (c) return c.url; cacheMedia(f); return fileUrl(f); }
+function mediaSrc(f, noCache) { if (!f.stored && f.driveId) { var d = MEDIA['d_' + f.driveId]; if (d) return d.url; loadDriveImg(f).catch(function () { }); return DPH; } var c = MEDIA[f.stored]; if (c) return c.url; if (!noCache) cacheMedia(f); return fileUrl(f); }
 function fileUrl(f) { return (base || '') + '/files/' + encodeURIComponent(f.stored || ''); }
 /* direct file address on Drive (public link): plays in the chat and downloads at once, no Drive app / viewer */
 /* WhatsApp-style: inside the app a Drive file is downloaded once into the phone's JSChat folder and plays / opens from there, offline.
@@ -2066,7 +2092,7 @@ function bubble(m) {
   } else if (f && f.local) {
     b.appendChild(localMedia(m, f));
   } else if (f) {
-    if (m.type === 'image') b.appendChild(h('img', { class: 'pic', loading: 'lazy', alt: f.name, src: mediaSrc(f), onclick: function () { showImage(mediaSrc(f)); } }));
+    if (m.type === 'image') b.appendChild(h('img', { class: 'pic', loading: 'lazy', alt: f.name, src: mediaSrc(f, true), onload: function () { cacheMedia(f); }, onclick: function () { showImage(mediaSrc(f)); } }));
     else if (m.type === 'audio') b.appendChild(audioRow(m));
     else if (m.type === 'video') b.appendChild(f.driveId ? dlVideoCard(f) : videoCard(fileUrl(f), f));
     else if (NATIVE) b.appendChild(driveBubble(m, f));                  // file kept on the server phone: tap = saved on this phone too
