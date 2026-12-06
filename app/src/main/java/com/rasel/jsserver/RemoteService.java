@@ -74,7 +74,7 @@ public class RemoteService extends Service {
         final boolean viaPush = doStart && intent.getBooleanExtra("push", false);
         if (viaPush && RemoteArm.isArmed(this)) ackAsync(0, "push", "start");     // the page sees that the push woke this phone
         final boolean doArm = intent != null && ACTION_ARM.equals(intent.getAction());
-        if (!RemoteArm.isArmed(this)) {
+        if (!RemoteArm.isArmed(this) && !RemoteArm.isKeyRemoteOk(this)) {
             // master key is off on this phone: never listen, never start anything (a controller phone stays a plain client)
             try {
                 Notification off = buildNotification("মাস্টার চাবি বন্ধ");
@@ -210,10 +210,24 @@ public class RemoteService extends Service {
         baseline = ts;
         // sent while the connection was down (phone asleep, network change): still obey it if it is recent
         if (first && Math.abs(System.currentTimeMillis() - ts) > 180000) return;
-        if (!RemoteArm.isArmed(this)) { ackAsync(ts, "unarmed", ""); shutDownUnarmed(); return; }   // master key off: obey nothing
+        final String cmd = cur.optString("cmd", "");     // "" start (old pages) | stop | off | server | both | keyon | keyoff
+        final boolean armed = RemoteArm.isArmed(this);
+        if (!armed && !RemoteArm.isKeyRemoteOk(this)) { ackAsync(ts, "unarmed", ""); shutDownUnarmed(); return; }   // master key off and no remote-key permission: obey nothing
         String pin = ServerPass.get(this);               // same number as the Server page password (default 1111)
         if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) { ackAsync(ts, "pin", ""); return; } // wrong PIN: ignore (but tell the page why)
-        final String cmd = cur.optString("cmd", "");     // "" start (old pages) | stop | off | server | both
+        if ("keyon".equals(cmd)) {                       // controller gives the master key to this phone (through Firebase)
+            RemoteArm.setArmed(this, true);
+            claimHostAsync();
+            ackAsync(ts, "keyon", cmd);
+            return;
+        }
+        if ("keyoff".equals(cmd)) {                      // controller takes the master key back
+            RemoteArm.setArmed(this, false);
+            prefs.edit().putBoolean("remote", false).apply();
+            ackAsync(ts, "keyoff", cmd);
+            return;
+        }
+        if (!armed) { ackAsync(ts, "unarmed", cmd); return; }   // standby: only keyon / keyoff are accepted
         if (!isHost()) { ackAsync(ts, "nothost", cmd); return; }   // another phone holds the master key: this one stays quiet
         ackAsync(ts, "ok", cmd);                          // the page sees at once that this phone heard it
         new Thread(new Runnable() {
@@ -438,7 +452,10 @@ public class RemoteService extends Service {
                         return;
                     }
                     try {
-                        if (!RemoteArm.isArmed(RemoteService.this)) { shutDownUnarmed(); return; }
+                        if (!RemoteArm.isArmed(RemoteService.this)) {
+                            if (!RemoteArm.isKeyRemoteOk(RemoteService.this)) { shutDownUnarmed(); return; }
+                            continue;       // standby: only waiting for a keyon command
+                        }
                         String nm = prefs.getString("remote_name", "chat");
                         if (Slots.slotOf(RemoteService.this, nm) < 0) { dead = 0; continue; }   // stopped on purpose / never started
                         if (portOpen(Slots.portOf(RemoteService.this, nm, 0))) { dead = 0; publishNewLink(nm); continue; }

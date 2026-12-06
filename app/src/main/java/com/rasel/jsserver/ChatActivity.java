@@ -68,7 +68,7 @@ public class ChatActivity extends Activity {
 
         // a phone that hosts the server keeps listening for "start" requests from the web page
         SharedPreferences prefs = getSharedPreferences("js", MODE_PRIVATE);
-        if (RemoteArm.isArmed(this)) {
+        if (RemoteArm.isArmed(this) || RemoteArm.isKeyRemoteOk(this)) {
             try {
                 Intent ri = new Intent(this, RemoteService.class);
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);

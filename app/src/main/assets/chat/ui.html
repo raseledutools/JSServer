@@ -1020,6 +1020,8 @@ function homeMenu() {
     d.btn('🖥  শুধু সার্ভার চালু (CCTV বন্ধ)' + ctlMark('server'), 'ghost', function () { ctlMode('server'); });
     d.btn('⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)' + ctlMark('off'), 'ghost', function () { ctlMode('off'); });
     d.btn('🖥📹  সার্ভার + CCTV দুটোই চালু' + ctlMark('both'), 'ghost', function () { ctlMode('both'); });
+    d.btn('🔑  চাবি দিন (অন)', 'ghost', function () { ctlMode('keyon'); });
+    d.btn('🔒  চাবি নিন (অফ)', 'ghost', function () { ctlMode('keyoff'); });
   }
   if (REMOTE) d.btn('🔔  সার্ভার on by push notification', 'ghost', function () { pushWake(); });
   d.btn('🔄  Refresh', 'ghost', function () { S.rev = 0; if (REMOTE) check(); kick(); });
@@ -3373,7 +3375,7 @@ function phoneLine() {
   var m = Math.max(0, Math.round((Date.now() - phHb) / 60000));
   return (Date.now() - phHb > 150000 ? '📵 সার্ভার ফোন অনলাইনে নেই — শেষ সাড়া ' + m + ' মিনিট আগে (ইন্টারনেট / ওয়াইফাই / অ্যাপ দেখুন)' : '📡 সার্ভার ফোন অনলাইনে আছে');
 }
-var ACKT = { push: '✅ পুশ নোটিফিকেশনে ফোন জেগেছে, সার্ভার চালু হচ্ছে…', ok: '✅ ফোন অনুরোধ পেয়েছে, কাজ করছে…', pin: '❌ সার্ভারের পাসওয়ার্ড ভুল', unarmed: '⚠ ফোনে "দূর থেকে চালু" বন্ধ আছে', nothost: '⚠ এই ফোন এখন মাস্টার ফোন নয় (অন্য ফোন চালু করা)' };
+var ACKT = { push: '✅ পুশ নোটিফিকেশনে ফোন জেগেছে, সার্ভার চালু হচ্ছে…', ok: '✅ ফোন অনুরোধ পেয়েছে, কাজ করছে…', pin: '❌ সার্ভারের পাসওয়ার্ড ভুল', keyon: '🔑 চাবি দেওয়া হয়েছে, ফোন এখন সার্ভার ফোন', keyoff: '🔒 চাবি নেওয়া হয়েছে, ফোন আর নির্দেশ মানবে না', unarmed: '⚠ ফোনে চাবি বন্ধ আছে (ফোনে "🛰 চাবি দূর থেকে দিন/নিন" অন থাকলে "চাবি দিন" চাপুন)', nothost: '⚠ এই ফোন এখন মাস্টার ফোন নয় (অন্য ফোন চালু করা)' };
 function watchAck(prev, n) {                                // after a request: tell what the phone answered
   n = n || 0;
   phoneInfoP().then(function () {
@@ -3404,7 +3406,7 @@ function ctlWindow(pin) {                                    // any person who k
   var d = dialog('🎛 সার্ভার কন্ট্রোল', 'সার্ভারের পাসওয়ার্ড জানা যে কেউ এখান থেকে নিয়ন্ত্রণ করতে পারবে। ভুল পাসওয়ার্ড হলে ফোন কিছুই করবে না।');
   var st = h('div', { class: 'sub', text: ctlText(), style: 'white-space:pre-line' }), bs = {};
   d.add(st);
-  [['server', '🖥  শুধু সার্ভার চালু (CCTV বন্ধ)'], ['off', '⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)'], ['both', '🖥📹  সার্ভার + CCTV দুটোই চালু']].forEach(function (a) {
+  [['server', '🖥  শুধু সার্ভার চালু (CCTV বন্ধ)'], ['off', '⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)'], ['both', '🖥📹  সার্ভার + CCTV দুটোই চালু'], ['keyon', '🔑  চাবি দিন (অন)'], ['keyoff', '🔒  চাবি নিন (অফ)']].forEach(function (a) {
     bs[a[0]] = h('button', { type: 'button', class: 'b-ghost', text: a[1], onclick: function () { ctlMode(a[0], pin); } });
     d.add(bs[a[0]]);
   });
@@ -3422,9 +3424,12 @@ function ctlMode(cmd, pinOv) {
   if (!S.owner && !pinOv) { toast('শুধু মালিক (Controller) পারবেন'); return; }                               // controller: server / CCTV mode from anywhere (through Firebase, same PIN as start / stop)
   var T = { off: ['সার্ভার বন্ধ করবেন?', 'চ্যাট আর CC Camera সব বন্ধ হয়ে যাবে। আবার চালু করতে সেটিং থেকে বা পেজের ডটে চাপুন।', 'ফোনকে সার্ভার ও CCTV বন্ধ করতে বলা হয়েছে'],
             server: ['শুধু সার্ভার চালু', 'সার্ভার চালু থাকবে, CCTV বন্ধ থাকবে।', 'ফোনকে শুধু সার্ভার চালু রাখতে বলা হয়েছে'],
-            both: ['সার্ভার + CCTV চালু', 'সার্ভার চালু হবে, তারপর CC Camera চালু হবে।', 'ফোনকে সার্ভার ও CCTV চালু করতে বলা হয়েছে'] }[cmd];
+            both: ['সার্ভার + CCTV চালু', 'সার্ভার চালু হবে, তারপর CC Camera চালু হবে।', 'ফোনকে সার্ভার ও CCTV চালু করতে বলা হয়েছে'],
+            keyon: ['চাবি দিবেন?', 'ফোন সার্ভার ফোন হবে (অন্য ফোনে চাবি থাকলে সেটা ছেড়ে দেবে)।', 'ফোনকে চাবি দিতে বলা হয়েছে'],
+            keyoff: ['চাবি নিয়ে নেবেন?', 'এরপর ফোন আর কোনো চালু/বন্ধ নির্দেশ মানবে না।', 'ফোনকে চাবি ছেড়ে দিতে বলা হয়েছে'] }[cmd];
+  var isKey = cmd === 'keyon' || cmd === 'keyoff';
   var send = function (pin) {
-    var wasOff = !base;
+    var wasOff = !base && !isKey;
     if (cmd === 'off') { userStopped = true; setStatus('', 'সার্ভার বন্ধ করা হচ্ছে…'); }
     else if (wasOff) { userStopped = false; waitingAfter = +srv.at || 0; setStatus('', 'অনুরোধ পাঠানো হচ্ছে…'); }
     var prevAck = 0;
@@ -3438,6 +3443,7 @@ function ctlMode(cmd, pinOv) {
   };
   var go = function () { var pin = (pinOv || lsGet('tel_pin') || '').trim(); if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'পাঠান', send); };
   if (cmd === 'off') dialog(T[0], T[1]).btn('⏻  সার্ভার বন্ধ করুন', 'primary', go).btn('Cancel', 'outline', function () {});
+  else if (isKey) dialog(T[0], T[1]).btn(cmd === 'keyon' ? '🔑  চাবি দিন' : '🔒  চাবি নিন', 'primary', go).btn('Cancel', 'outline', function () {});
   else go();
 }
 function askStart(manual) {                           // sent ONLY when the server is not running

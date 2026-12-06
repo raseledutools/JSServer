@@ -234,6 +234,19 @@ public class MainActivity extends Activity {
         syncRemote = true;
         remoteCb.setChecked(RemoteArm.isArmed(this));
         syncRemote = false;
+        c1.addView(divider());
+        final Switch keyRemCb = toggleRow(c1, "🛰 চাবি দূর থেকে দিন/নিন (Firebase)", "অন থাকলে Controller পেজ থেকে চাবি অন/অফ করা যাবে (PIN লাগবে)");
+        keyRemCb.setChecked(RemoteArm.isKeyRemoteOk(this));
+        keyRemCb.setOnCheckedChangeListener((cb, on) -> {
+            RemoteArm.setKeyRemoteOk(this, on);
+            if (on) {
+                Intent ri = new Intent(this, RemoteService.class);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
+                else startService(ri);
+            } else if (!RemoteArm.isArmed(this)) {
+                startService(new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_STOP));
+            }
+        });
         pServer.addView(c1, lp());
 
         pServer.addView(section("পাসওয়ার্ড"), top(20));
@@ -278,7 +291,7 @@ public class MainActivity extends Activity {
             if (!on) {
                 RemoteArm.setArmed(this, false);
                 prefs.edit().putBoolean("remote", false).apply();
-                startService(new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_STOP));
+                if (!RemoteArm.isKeyRemoteOk(this)) startService(new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_STOP));
                 updateBadges();
                 return;
             }
@@ -305,7 +318,7 @@ public class MainActivity extends Activity {
                     .setOnCancelListener(d -> setRemoteSwitch(false))
                     .show();
         });
-        if (RemoteArm.isArmed(this)) {
+        if (RemoteArm.isArmed(this) || RemoteArm.isKeyRemoteOk(this)) {
             Intent ri = new Intent(this, RemoteService.class);
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
             else startService(ri);

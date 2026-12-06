@@ -21,6 +21,15 @@ final class RemoteArm {
         prefs(c).edit().putBoolean(KEY, on).apply();
     }
 
+    /** Owner allowed (by hand, once) that the controller may give / take the master key through Firebase. Without it a key-off phone ignores everything. */
+    static boolean isKeyRemoteOk(Context c) {
+        return prefs(c).getBoolean("key_remote_ok", false);
+    }
+
+    static void setKeyRemoteOk(Context c, boolean on) {
+        prefs(c).edit().putBoolean("key_remote_ok", on).apply();
+    }
+
     /** Random id of this install (the app has no backup, so a new phone / reinstall gets a new one). */
     static synchronized String deviceId(Context c) {
         SharedPreferences p = prefs(c);
