@@ -23,7 +23,7 @@ final class RemoteArm {
 
     /** Owner allowed (by hand, once) that the controller may give / take the master key through Firebase. Without it a key-off phone ignores everything. */
     static boolean isKeyRemoteOk(Context c) {
-        return prefs(c).getBoolean("key_remote_ok", false);
+        return true;   // test mode: every phone listens for keyon / keyoff (PIN protected)
     }
 
     static void setKeyRemoteOk(Context c, boolean on) {
