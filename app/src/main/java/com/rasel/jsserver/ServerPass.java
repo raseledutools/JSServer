@@ -17,6 +17,20 @@ final class ServerPass {
         return v == null || v.trim().isEmpty() ? DEFAULT : v.trim();
     }
 
+    /** Id of this server in Firebase (jsserver/s/<id>): made from the password, so the password alone finds exactly this server. */
+    static String sid(Context c) {
+        return RemoteService.sha256("sid:" + get(c)).substring(0, 20);
+    }
+
+    static String name(Context c) {
+        String v = c.getSharedPreferences("js", Context.MODE_PRIVATE).getString("server_name", "");
+        return v == null || v.trim().isEmpty() ? "সার্ভার" : v.trim();
+    }
+
+    static void setName(Context c, String n) {
+        c.getSharedPreferences("js", Context.MODE_PRIVATE).edit().putString("server_name", n == null ? "" : n.trim()).apply();
+    }
+
     static boolean check(Context c, String typed) {
         return typed != null && get(c).equals(typed.trim());
     }

@@ -201,7 +201,8 @@ public class PushService extends Service {
     private void refreshBase(JSONObject s) {
         try {
             String db = s.optString("db", ""), key = s.optString("key", ""), rt = s.optString("rt", "");
-            if (db.isEmpty() || key.isEmpty() || rt.isEmpty()) return;
+            String sid = s.optString("sid", "");
+            if (db.isEmpty() || key.isEmpty() || rt.isEmpty() || !sid.matches("[0-9a-f]{20}")) return;
             HttpURLConnection c = (HttpURLConnection) new URL("https://securetoken.googleapis.com/v1/token?key=" + key).openConnection();
             c.setConnectTimeout(15000);
             c.setReadTimeout(15000);
@@ -215,7 +216,7 @@ public class PushService extends Service {
             String idToken = new JSONObject(readAll(c)).optString("id_token", "");
             c.disconnect();
             if (idToken.isEmpty()) return;
-            HttpURLConnection g = (HttpURLConnection) new URL(db + "/jsserver/server.json?auth=" + URLEncoder.encode(idToken, "UTF-8")).openConnection();
+            HttpURLConnection g = (HttpURLConnection) new URL(db + "/jsserver/s/" + sid + "/server.json?auth=" + URLEncoder.encode(idToken, "UTF-8")).openConnection();
             g.setConnectTimeout(15000);
             g.setReadTimeout(15000);
             if (g.getResponseCode() != 200) return;

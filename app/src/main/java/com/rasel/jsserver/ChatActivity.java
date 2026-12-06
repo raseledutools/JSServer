@@ -55,14 +55,7 @@ public class ChatActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        // native-UI mode: a plain tap on the app icon opens the native home instead of the web view
-        Intent li = getIntent();
-        if (getSharedPreferences("js", MODE_PRIVATE).getBoolean("ui_native", false) && li != null
-                && Intent.ACTION_MAIN.equals(li.getAction()) && li.hasCategory(Intent.CATEGORY_LAUNCHER)) {
-            startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
-            finish();
-            return;
-        }
+        // the app icon always opens the Telephone screen first (the Server page is opened from its menu, with the password)
         unlocked = false;
         talkPending = getIntent() != null && getIntent().getBooleanExtra("talk", false);   // opened by the alert screen's talk button
 

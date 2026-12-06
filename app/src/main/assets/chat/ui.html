@@ -157,6 +157,19 @@
   .b-ghost { background:#ffffff0a; } .b-primary { background:var(--accent); color:var(--bg); font-weight:700; text-align:center !important; }
   .b-outline { border:1px solid var(--line) !important; text-align:center !important; } .b-red { background:var(--red); color:#fff; font-weight:700; text-align:center !important; }
   .dlg input[type=text], .dlg input[type=password], .dlg textarea { width:100%; padding:11px 14px; border-radius:12px; border:1px solid var(--line); background:var(--bg); margin:4px 0; resize:none; }
+  /* server control panel */
+  .cp-card { background:#ffffff0a; border-radius:16px; padding:12px 14px; margin-top:8px; }
+  .cp-h { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--sub); margin:14px 2px 0; font-weight:700; }
+  .cp-st { display:flex; align-items:center; gap:10px; } .cp-dot { width:10px; height:10px; border-radius:50%; background:#6b7479; flex:none; box-shadow:0 0 0 4px #ffffff0d; }
+  .cp-dot.on { background:#3ecf6e; box-shadow:0 0 0 4px #3ecf6e22; } .cp-dot.warn { background:#f0b429; box-shadow:0 0 0 4px #f0b42922; } .cp-dot.off { background:#e5534b; box-shadow:0 0 0 4px #e5534b22; }
+  .cp-t { font-size:15px; font-weight:600; } .cp-s { font-size:12px; color:var(--sub); margin-top:2px; line-height:1.35; }
+  .cp-row { display:flex; align-items:center; gap:12px; } .cp-row > div:first-child { flex:1; min-width:0; }
+  .cp-sw { width:52px; height:30px; border-radius:15px; background:#ffffff22; position:relative; flex:none; cursor:pointer; transition:background .2s; border:0; padding:0; }
+  .cp-sw::after { content:''; position:absolute; top:3px; left:3px; width:24px; height:24px; border-radius:50%; background:#fff; transition:transform .2s; }
+  .cp-sw.on { background:var(--accent); } .cp-sw.on::after { transform:translateX(22px); } .cp-sw.busy { opacity:.5; pointer-events:none; }
+  .cp-opt { display:flex !important; align-items:center; gap:12px; text-align:left; border:1.5px solid transparent !important; }
+  .cp-opt.sel { border-color:var(--accent) !important; background:#ffffff12; } .cp-ic { font-size:22px; flex:none; width:30px; text-align:center; }
+  .cp-opt .cp-ck { margin-left:auto; color:var(--accent); font-weight:700; opacity:0; } .cp-opt.sel .cp-ck { opacity:1; }
   .emo { display:flex; justify-content:center; flex-wrap:wrap; } .emo button { font-size:26px; padding:6px 9px; border-radius:10px; }
   .picklist { max-height:260px; overflow-y:auto; }
   .picklist > * { display:flex; align-items:center; gap:12px; width:100%; padding:6px 4px; font-size:15px; cursor:pointer; }
@@ -801,7 +814,7 @@ function pushSync() {
   try {
     if (!window.JSApp || !JSApp.pushSession) return;
     if (!me || !token || token === 'offline') { JSApp.pushLogout(); return; }
-    JSApp.pushSession(JSON.stringify({ base: base || '', token: token, me: me, dev: dev, rt: refreshToken || lsGet('tel_rt') || '', key: KEY, db: DB }));
+    JSApp.pushSession(JSON.stringify({ base: base || '', token: token, me: me, dev: dev, rt: refreshToken || lsGet('tel_rt') || '', key: KEY, db: DB, sid: typeof SID !== 'undefined' ? SID : '' }));
   } catch (e) {}
 }
 setInterval(function () { if (typeof KEY !== 'undefined') pushSync(); }, 60000);
@@ -3214,6 +3227,9 @@ function ensureToken() {
   return p.then(function () { lsSet('tel_rt', refreshToken); }).catch(function () { idToken = null; refreshToken = null; });
 }
 function authQ() { return idToken ? '?auth=' + encodeURIComponent(idToken) : ''; }
+var SID = '', SIDPIN = '', srvName = '', phName = '', phSrv = null;      // SID: Firebase node of the server whose password was given
+function sidOf(pin) { return sha256('sid:' + pin).then(function (x) { return x.slice(0, 20); }); }
+function jb(sid, name) { return DB + '/jsserver/s/' + sid + '/' + name + '.json' + authQ(); }
 function sha256(s) { return crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)).then(function (b) { return Array.from(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); }); }
 // the database is world-writable: only ever talk to real tunnel hosts
 function safeUrl(u) {
@@ -3223,7 +3239,7 @@ function safeUrl(u) {
     return x.protocol === 'https:' && ok ? x.origin : null;
   } catch (e) { return null; }
 }
-function setStatus(kind, text) { $('dot').className = kind; $('stxt').textContent = text; $('dot').title = text; }
+function setStatus(kind, text) { var tx = text + (srvName ? ' · ' + srvName : ''); $('dot').className = kind; $('stxt').textContent = tx; $('dot').title = tx; }
 function probe(url) {                                  // true only if the phone answers right now
   var u = safeUrl(url);
   if (!u) return Promise.resolve(false);
@@ -3294,8 +3310,9 @@ function onSrv() {
 }
 function listen() {
   if (es) { es.close(); es = null; }
+  if (!SID) return;
   ensureToken().then(function () {
-    es = new EventSource(DB + '/jsserver/server.json' + authQ());
+    es = new EventSource(jb(SID, 'server'));
     var onData = function (merge) {
       return function (e) {
         try {
@@ -3313,13 +3330,29 @@ function listen() {
   });
 }
 var pinAsked = false;
-function promptPin() {
-  var d = dialog('সার্ভার PIN'), inp = h('input', { type: 'password', maxlength: 40, 'aria-label': 'PIN', placeholder: 'ফোনে দেওয়া PIN' });
-  d.add(inp).btn('ঠিক আছে', 'primary', function () {
+var loginBox = null;
+function promptPin() { serverLogin(); }
+function serverLogin(msg) {                                   // no server yet: the password decides which server (defined in Firebase by that phone) this page connects to
+  if (loginBox && loginBox.isConnected) return;
+  var d = dialog('🔐 সার্ভারে ঢুকুন', msg || 'সার্ভার ফোনের Server পেজে যে পাসওয়ার্ড দেওয়া আছে সেটা দিন। শুধু ওই সার্ভারের সাথেই যুক্ত হবে।');
+  var inp = h('input', { type: 'password', maxlength: 40, 'aria-label': 'Server password', placeholder: 'সার্ভারের পাসওয়ার্ড' });
+  loginBox = d.box;
+  d.add(inp).btn('ঢুকুন', 'primary', function () {
     var v = inp.value.trim(); if (v.length < 4) return toast('কমপক্ষে ৪ অক্ষর দিন');
-    d.close(); $('rpin').value = v; askStart();
+    sidOf(v).then(function (sid) {
+      return ensureToken().then(function () { return fetch(jb(sid, 'name'), { cache: 'no-store' }); }).then(function (r) { return r.json(); }).then(function (n) {
+        if (!n || !n.name) return toast('এই পাসওয়ার্ডে কোনো সার্ভার পাওয়া যায়নি');
+        d.close(); lsSet('tel_pin', v); $('rpin').value = v; SID = sid; SIDPIN = v; srvName = n.name; srv = {}; srvSeen = false;
+        toast('✅ ' + n.name + ' এর সাথে যুক্ত হচ্ছে'); setStatus(base ? 'on' : 'off', base ? 'সার্ভার চালু আছে' : 'সার্ভার বন্ধ'); listen();
+      });
+    }).catch(function () { toast('সার্ভার খোঁজা যায়নি, নেট দেখুন'); });
   }, true).btn('Cancel', 'outline', function () {});
   inp.focus();
+}
+function initSid() {
+  var p = (lsGet('tel_pin') || '').trim();
+  if (p.length < 4) return serverLogin();
+  sidOf(p).then(function (s) { SID = s; SIDPIN = p; listen(); phoneInfoP(); });
 }
 function pinDialog(title, label, cb) {
   var d = dialog(title), inp = h('input', { type: 'password', maxlength: 40, 'aria-label': 'PIN', placeholder: 'ফোনে দেওয়া PIN' });
@@ -3333,7 +3366,7 @@ function stopRemote() {                                // the controller switche
   var send = function (pin) {
     userStopped = true; setStatus('', 'সার্ভার বন্ধ করা হচ্ছে…');
     Promise.all([ensureToken(), sha256(pin)]).then(function (a) {
-      return fetch(DB + '/jsserver/control.json' + authQ(), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1], cmd: 'stop' }) });
+      return fetch(jb(SID, 'control'), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1], cmd: 'stop' }) });
     }).then(function (r) {
       if (!r.ok) throw new Error('http ' + r.status);
       lsSet('tel_pin', pin); toast('ফোনকে সার্ভার বন্ধ করতে বলা হয়েছে');
@@ -3352,23 +3385,29 @@ function pushWake(pin) {
   pin = (pin || lsGet('tel_pin') || '').trim();
   if (pin.length < 4) { pinDialog('সার্ভার PIN', 'পুশ পাঠান', pushWake); return; }
   lastPush = Date.now(); toast('🔔 ফোনকে পুশ নোটিফিকেশন পাঠানো হচ্ছে…');
-  var prev = 0;
-  phoneInfoP().then(function () { prev = phAckAt; return sha256(pin); }).then(function (hh) {
-    return fetch(PUSH_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ h: hh }) });
+  var prev = 0, psid = '';
+  sidOf(pin).then(function (s) { psid = s; return phoneInfoP(s); }).then(function () { prev = phAckAt; return sha256(pin); }).then(function (hh) {
+    return fetch(PUSH_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ h: hh, sid: psid }) });
   }).then(function (r) { return r.json(); }).then(function (j) {
     if (!j.ok) throw new Error(j.err || ('http ' + j.status));
-    lsSet('tel_pin', pin); userStopped = false; waitingAfter = +srv.at || 0; toast('✅ পুশ পাঠানো হয়েছে, ফোন জাগলে সার্ভার চালু হবে');
+    if (pin === SIDPIN) { lsSet('tel_pin', pin); userStopped = false; waitingAfter = +srv.at || 0; } toast('✅ পুশ পাঠানো হয়েছে, ফোন জাগলে সার্ভার চালু হবে');
     clearTimeout(waitTimer); waitTimer = setTimeout(function () { waitingAfter = null; }, 100000);
-    watchAck(prev);
+    watchAck(prev, 0, psid);
   }).catch(function (e) { toast('পুশ পাঠানো যায়নি (' + e.message + ')'); });
 }
 /* control state: server off / server only / server + CCTV (shown with a tick in the menu and in the control window) */
-var ctlSt = '', phHb = 0, phAck = null, phAckAt = 0;
-function phoneInfoP() {                                     // is the server phone online at all (heartbeat) and what did it answer last
+var ctlSt = '', phHb = 0, phAck = null, phAckAt = 0, phKey = null;
+function phoneInfoP(sid) {                                 // is the server phone online (heartbeat), what did it answer last, key state, name
+  sid = sid || SID;
+  if (!sid) return Promise.resolve();
   return ensureToken().then(function () {
-    return Promise.all([fetch(DB + '/jsserver/hb.json' + authQ(), { cache: 'no-store' }).then(function (r) { return r.json(); }),
-                        fetch(DB + '/jsserver/ack.json' + authQ(), { cache: 'no-store' }).then(function (r) { return r.json(); })]);
-  }).then(function (a) { phHb = a[0] && +a[0].at || 0; phAck = a[1] || null; phAckAt = a[1] && +a[1].at || 0; }).catch(function () {});
+    var g = function (n) { return fetch(jb(sid, n), { cache: 'no-store' }).then(function (r) { return r.json(); }).catch(function () { return null; }); };
+    return Promise.all([g('hb'), g('ack'), g('key'), g('name'), g('server')]);
+  }).then(function (a) {
+    phHb = a[0] && +a[0].at || 0; phAck = a[1] || null; phAckAt = a[1] && +a[1].at || 0; phKey = a[2] && typeof a[2] === 'object' ? a[2] : null;
+    phName = a[3] && a[3].name || ''; phSrv = a[4] && typeof a[4] === 'object' ? a[4] : null;
+    if (sid === SID && phName && phName !== srvName) { srvName = phName; setStatus($('dot').className, ($('stxt').textContent || '').split(' · ')[0]); }
+  }).catch(function () {});
 }
 function phoneLine() {
   if (!phHb) return '';
@@ -3376,11 +3415,11 @@ function phoneLine() {
   return (Date.now() - phHb > 150000 ? '📵 সার্ভার ফোন অনলাইনে নেই — শেষ সাড়া ' + m + ' মিনিট আগে (ইন্টারনেট / ওয়াইফাই / অ্যাপ দেখুন)' : '📡 সার্ভার ফোন অনলাইনে আছে');
 }
 var ACKT = { push: '✅ পুশ নোটিফিকেশনে ফোন জেগেছে, সার্ভার চালু হচ্ছে…', ok: '✅ ফোন অনুরোধ পেয়েছে, কাজ করছে…', pin: '❌ সার্ভারের পাসওয়ার্ড ভুল', keyon: '🔑 চাবি দেওয়া হয়েছে, ফোন এখন সার্ভার ফোন', keyoff: '🔒 চাবি নেওয়া হয়েছে, ফোন আর নির্দেশ মানবে না', unarmed: '⚠ ফোনে চাবি বন্ধ আছে ("🔑 চাবি দিন" চাপুন)', nothost: '⚠ এই ফোন এখন মাস্টার ফোন নয় (অন্য ফোন চালু করা)' };
-function watchAck(prev, n) {                                // after a request: tell what the phone answered
+function watchAck(prev, n, sid) {                          // after a request: tell what the phone answered
   n = n || 0;
-  phoneInfoP().then(function () {
+  phoneInfoP(sid).then(function () {
     if (phAckAt > prev && phAck) { toast(ACKT[phAck.code] || 'ফোন সাড়া দিয়েছে'); return; }
-    if (n < 12) return setTimeout(function () { watchAck(prev, n + 1); }, 2500);
+    if (n < 12) return setTimeout(function () { watchAck(prev, n + 1, sid); }, 2500);
     toast(phHb && Date.now() - phHb > 150000 ? '📵 ফোন অনলাইনে নেই, তাই অনুরোধ পৌঁছায়নি' : '⏳ ফোন সাড়া দিচ্ছে না');
   });
 }
@@ -3400,25 +3439,52 @@ function ctlText() {
 }
 function ctlOpen() {
   if (!REMOTE) { toast('এই পেজ থেকে কন্ট্রোল করা যায় না'); return; }
-  pinDialog('🎛 সার্ভার কন্ট্রোল', 'খুলুন', function (pin) { ctlWindow(pin); });
+  pinDialog('🎛 সার্ভার কন্ট্রোল', 'খুলুন', function (pin) {      // the password finds exactly one server; the window controls only that one
+    sidOf(pin).then(function (sid) {
+      return ensureToken().then(function () { return fetch(jb(sid, 'name'), { cache: 'no-store' }); }).then(function (r) { return r.json(); }).then(function (n) {
+        if (!n || !n.name) { toast('এই পাসওয়ার্ডে কোনো সার্ভার পাওয়া যায়নি'); return; }
+        ctlWindow(pin, sid, n.name);
+      });
+    }).catch(function () { toast('সার্ভার খোঁজা যায়নি, নেট দেখুন'); });
+  });
 }
-function ctlWindow(pin) {                                    // any person who knows the server password can switch the server / CCTV from here
-  var d = dialog('🎛 সার্ভার কন্ট্রোল', 'সার্ভারের পাসওয়ার্ড জানা যে কেউ এখান থেকে নিয়ন্ত্রণ করতে পারবে। ভুল পাসওয়ার্ড হলে ফোন কিছুই করবে না।');
-  var st = h('div', { class: 'sub', text: ctlText(), style: 'white-space:pre-line' }), bs = {};
-  d.add(st);
-  [['server', '🖥  শুধু সার্ভার চালু (CCTV বন্ধ)'], ['off', '⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)'], ['both', '🖥📹  সার্ভার + CCTV দুটোই চালু'], ['keyon', '🔑  চাবি দিন (অন)'], ['keyoff', '🔒  চাবি নিন (অফ)']].forEach(function (a) {
-    bs[a[0]] = h('button', { type: 'button', class: 'b-ghost', text: a[1], onclick: function () { ctlMode(a[0], pin); } });
+function ctlWindow(pin, sid, name) {                                    // control panel: master key, server mode, push wake-up (password is checked by the phone)
+  sid = sid || SID; name = name || srvName || 'সার্ভার'; var cst = ctlSt;
+  var d = dialog('🎛 ' + name, 'এই সার্ভারের কন্ট্রোল · পাসওয়ার্ড ভুল হলে ফোন কিছুই করবে না।');
+  var dot = h('span', { class: 'cp-dot' }), stT = h('div', { class: 'cp-t' }), stS = h('div', { class: 'cp-s' });
+  d.add(h('div', { class: 'cp-card' }, h('div', { class: 'cp-st' }, dot, h('div', {}, stT, stS))));
+  d.add(h('div', { class: 'cp-h', text: 'মাস্টার চাবি' }));
+  var kT = h('div', { class: 'cp-t' }), kS = h('div', { class: 'cp-s' }), sw = h('button', { type: 'button', class: 'cp-sw', 'aria-label': 'মাস্টার চাবি', role: 'switch' });
+  sw.onclick = function () { var on = sw.classList.contains('on'); sw.classList.add('busy'); setTimeout(function () { sw.classList.remove('busy'); }, 2500); ctlMode(on ? 'keyoff' : 'keyon', pin); };
+  d.add(h('div', { class: 'cp-card cp-row' }, h('div', {}, kT, kS), sw));
+  d.add(h('div', { class: 'cp-h', text: 'সার্ভার মোড' }));
+  var bs = {};
+  [['server', '🖥', 'শুধু সার্ভার', 'চ্যাট চালু, CCTV বন্ধ'], ['both', '📹', 'সার্ভার + CCTV', 'দুটোই চালু'], ['off', '⏻', 'সবকিছু বন্ধ', 'সার্ভার ও CCTV দুটোই বন্ধ']].forEach(function (a) {
+    bs[a[0]] = h('button', { type: 'button', class: 'b-ghost cp-opt', onclick: function () { ctlMode(a[0], pin); } },
+      h('span', { class: 'cp-ic', text: a[1] }), h('span', {}, h('div', { class: 'cp-t', text: a[2] }), h('div', { class: 'cp-s', text: a[3] })), h('span', { class: 'cp-ck', text: '✓' }));
     d.add(bs[a[0]]);
   });
-  d.add(h('button', { type: 'button', class: 'b-ghost', text: '🔔  সার্ভার on by push notification', onclick: function () { pushWake(pin); } }));
+  d.add(h('div', { class: 'cp-h', text: 'ফোন জাগান' }));
+  d.add(h('button', { type: 'button', class: 'b-ghost cp-opt', onclick: function () { pushWake(pin); } },
+    h('span', { class: 'cp-ic', text: '🔔' }), h('span', {}, h('div', { class: 'cp-t', text: 'পুশ নোটিফিকেশন পাঠান' }), h('div', { class: 'cp-s', text: 'অ্যাপ বন্ধ থাকলেও ফোন জেগে সার্ভার চালু করবে' }))));
   d.btn('বন্ধ করুন', 'outline', function () {});
   function paint() {
-    st.textContent = ctlText();
-    Object.keys(bs).forEach(function (k) { bs[k].textContent = bs[k].textContent.replace(/\s+✅ এখন এটা$/, '') + ctlMark(k); });
+    var online = phHb && Date.now() - phHb < 150000, key = phKey ? !!phKey.armed : null;
+    dot.className = 'cp-dot ' + (cst === 'off' ? (online ? 'warn' : 'off') : 'on');
+    stT.textContent = { off: 'সার্ভার বন্ধ', server: 'সার্ভার চালু', both: 'সার্ভার + CCTV চালু', 'on?': 'সার্ভার চালু' }[cst] || 'অবস্থা দেখা হচ্ছে…';
+    stS.textContent = (phHb ? (online ? '📡 ফোন অনলাইনে আছে' : '📵 ফোন অফলাইন · শেষ সাড়া ' + Math.round((Date.now() - phHb) / 60000) + ' মিনিট আগে') : 'ফোনের অবস্থা জানা যায়নি');
+    sw.classList.toggle('on', key === true);
+    kT.textContent = key === null ? 'চাবির অবস্থা অজানা' : (key ? '🔑 চাবি দেওয়া আছে' : '🔒 চাবি নেওয়া আছে');
+    kS.textContent = key === null ? 'সুইচ চেপে চাবি দিন বা নিন' : (key ? 'ফোন এখন সার্ভার ফোন, নির্দেশ মানবে' : 'ফোন চালু/বন্ধ নির্দেশ মানবে না');
+    Object.keys(bs).forEach(function (k) { bs[k].classList.toggle('sel', cst === k); });
+  }
+  function tick() {
+    if (sid === SID) ctlRefresh(function () { cst = ctlSt; phoneInfoP(sid).then(paint); });
+    else phoneInfoP(sid).then(function () { cst = phSrv && phSrv.state === 'online' && phHb && Date.now() - phHb < 150000 ? 'on?' : 'off'; paint(); });   // another server than the connected one: only its Firebase record is known
   }
   paint();
-  var t = setInterval(function () { if (!d.box.isConnected) return clearInterval(t); ctlRefresh(paint); }, 3000);
-  ctlRefresh(paint);
+  var t = setInterval(function () { if (!d.box.isConnected) return clearInterval(t); tick(); }, 3000);
+  tick();
 }
 function ctlMode(cmd, pinOv) {
   if (!S.owner && !pinOv) { toast('শুধু মালিক (Controller) পারবেন'); return; }                               // controller: server / CCTV mode from anywhere (through Firebase, same PIN as start / stop)
@@ -3429,15 +3495,15 @@ function ctlMode(cmd, pinOv) {
             keyoff: ['চাবি নিয়ে নেবেন?', 'এরপর ফোন আর কোনো চালু/বন্ধ নির্দেশ মানবে না।', 'ফোনকে চাবি ছেড়ে দিতে বলা হয়েছে'] }[cmd];
   var isKey = cmd === 'keyon' || cmd === 'keyoff';
   var send = function (pin) {
-    var wasOff = !base && !isKey;
-    if (cmd === 'off') { userStopped = true; setStatus('', 'সার্ভার বন্ধ করা হচ্ছে…'); }
+    var mine = (pin === SIDPIN), wasOff = mine && !base && !isKey;
+    if (cmd === 'off' && mine) { userStopped = true; setStatus('', 'সার্ভার বন্ধ করা হচ্ছে…'); }
     else if (wasOff) { userStopped = false; waitingAfter = +srv.at || 0; setStatus('', 'অনুরোধ পাঠানো হচ্ছে…'); }
-    var prevAck = 0;
-    phoneInfoP().then(function () { prevAck = phAckAt; return Promise.all([ensureToken(), sha256(pin)]); }).then(function (a) {
-      return fetch(DB + '/jsserver/control.json' + authQ(), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1], cmd: cmd }) });
+    var prevAck = 0, tsid = '';
+    sidOf(pin).then(function (s) { tsid = s; return phoneInfoP(s); }).then(function () { prevAck = phAckAt; return Promise.all([ensureToken(), sha256(pin)]); }).then(function (a) {
+      return fetch(jb(tsid, 'control'), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1], cmd: cmd }) });
     }).then(function (r) {
       if (!r.ok) throw new Error('http ' + r.status);
-      lsSet('tel_pin', pin); toast(T[2]); watchAck(prevAck);
+      if (mine) lsSet('tel_pin', pin); toast(T[2]); watchAck(prevAck, 0, tsid);
       if (cmd !== 'off' && wasOff) waitTimer = setTimeout(function () { waitingAfter = null; setStatus('off', 'ফোন সাড়া দিচ্ছে না'); toast('ফোনে "দূর থেকে চালু" অন আছে কিনা আর PIN ঠিক কিনা দেখুন।'); }, 100000);
     }).catch(function (e) { userStopped = false; waitingAfter = null; setStatus(base ? 'on' : 'off', base ? 'সার্ভার চালু আছে' : 'সার্ভার বন্ধ'); toast('অনুরোধ পাঠানো যায়নি (' + e.message + ')'); });
   };
@@ -3452,6 +3518,7 @@ function askStart(manual) {                           // sent ONLY when the serv
   lastAsk = Date.now();
   var pin = $('rpin').value.trim(), line = $('msgline');
   if (pin.length < 4) { promptPin(); return; }
+  if (pin !== SIDPIN) { return sidOf(pin).then(function (s) { SID = s; SIDPIN = pin; srv = {}; srvSeen = false; srvName = ''; listen(); phoneInfoP(); }); }   // another password = another server
   lsSet('tel_pin', pin); $('go').disabled = true; line.textContent = 'দেখা হচ্ছে…';
   (srv.url ? probe(srv.url) : Promise.resolve(false)).then(function (alive) {
     if (alive === true) { $('go').disabled = false; line.textContent = ''; return check(); }
@@ -3459,7 +3526,7 @@ function askStart(manual) {                           // sent ONLY when the serv
     waitingAfter = +srv.at || 0;
     setStatus('', 'অনুরোধ পাঠানো হচ্ছে…');
     return Promise.all([ensureToken(), sha256(pin)]).then(function (a) {
-      return fetch(DB + '/jsserver/control.json' + authQ(), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1] }) });
+      return fetch(jb(SID, 'control'), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1] }) });
     }).then(function (r) {
       if (!r.ok) throw new Error('http ' + r.status);
       line.textContent = 'ফোনকে বলা হয়েছে, অপেক্ষা করুন…';
@@ -3565,7 +3632,7 @@ if (REMOTE) {
   $('go').onclick = function () { askStart(true); };
   $('srv').onclick = function () { if (base) return toast('সার্ভার চালু আছে'); lastAsk = 0; askStart(true); };
   $('rpin').onkeydown = function (e) { if (e.key === 'Enter') askStart(); };
-  listen(); setInterval(check, 6000);
+  initSid(); setInterval(check, 6000);
   /* instant connect: the last working link is tried at once, in parallel with Firebase (no waiting for it) */
   var cached = safeUrl(lsGet('tel_last') || '');
   if (cached) probe(cached).then(function (ok) {

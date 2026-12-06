@@ -36,12 +36,14 @@ public class RemoteService extends Service {
     public static final String ACTION_STOP = "com.rasel.jsserver.REMOTE_STOP";
     public static final String ACTION_START = "com.rasel.jsserver.REMOTE_START"; // from the app button
     public static final String ACTION_ARM = "com.rasel.jsserver.REMOTE_ARM";     // master key just turned on by hand: claim this phone as THE server phone
+    public static final String ACTION_REBIND = "com.rasel.jsserver.REMOTE_REBIND"; // password / name changed: listen on the new Firebase node
     public static final String ACTION_FCM = "com.rasel.jsserver.REMOTE_FCM";     // push token changed: upload it again
     private static final String CHANNEL = "jsserver_remote";
     private static final String DB = "https://rasfocus-c746d-default-rtdb.firebaseio.com";
     private static final String KEY = "AIzaSyBcsyn2COOfawUn0MVvQsM08_FUdlDd8Mw"; // public web API key
 
     private volatile boolean stop = false;
+    private volatile HttpURLConnection sse;
     private boolean started = false;
     private Thread thread;
     private SharedPreferences prefs;
@@ -69,6 +71,25 @@ public class RemoteService extends Service {
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
+        }
+        if (intent != null && ACTION_REBIND.equals(intent.getAction())) {
+            String old = intent.getStringExtra("old");
+            if (old != null && !old.isEmpty()) deleteOldAsync(old);
+            if (started) {                       // already running: listen on the new node
+                baselineSet = false;
+                justConnected = false;
+                HttpURLConnection s = sse;
+                if (s != null) {
+                    try {
+                        s.disconnect();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                publishMetaAsync();
+                uploadFcmAsync();
+                if (RemoteArm.isArmed(this)) claimHostAsync();
+                return START_STICKY;
+            }
         }
         final boolean doStart = intent != null && ACTION_START.equals(intent.getAction());
         final boolean viaPush = doStart && intent.getBooleanExtra("push", false);
@@ -119,6 +140,7 @@ public class RemoteService extends Service {
         startWatchdog();
         startHeartbeat();
         uploadFcmAsync();
+        publishMetaAsync();
         if (doArm) claimHostAsync();
         if (doStart) launchStart();
         return START_STICKY;
@@ -142,7 +164,8 @@ public class RemoteService extends Service {
                 } catch (Exception e) {
                     idToken = null; // anonymous sign-in unavailable: continue without auth (works if rules allow)
                 }
-                c = (HttpURLConnection) new URL(DB + "/jsserver/control.json" + authQ()).openConnection();
+                c = (HttpURLConnection) new URL(DB + B() + "/control.json" + authQ()).openConnection();
+                sse = c;
                 c.setRequestProperty("Accept", "text/event-stream");
                 c.setConnectTimeout(15000);
                 c.setReadTimeout(70000);
@@ -218,12 +241,14 @@ public class RemoteService extends Service {
         if ("keyon".equals(cmd)) {                       // controller gives the master key to this phone (through Firebase)
             RemoteArm.setArmed(this, true);
             claimHostAsync();
+            publishMetaAsync();
             ackAsync(ts, "keyon", cmd);
             return;
         }
         if ("keyoff".equals(cmd)) {                      // controller takes the master key back
             RemoteArm.setArmed(this, false);
             prefs.edit().putBoolean("remote", false).apply();
+            publishMetaAsync();
             ackAsync(ts, "keyoff", cmd);
             return;
         }
@@ -262,7 +287,7 @@ public class RemoteService extends Service {
         } catch (Exception ignored) {
         }
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(DB + "/jsserver/host.json" + authQ()).openConnection();
+            HttpURLConnection c = (HttpURLConnection) new URL(DB + B() + "/host.json" + authQ()).openConnection();
             c.setConnectTimeout(10000);
             c.setReadTimeout(10000);
             if (c.getResponseCode() != 200) return true;
@@ -295,7 +320,7 @@ public class RemoteService extends Service {
                         JSONObject o = new JSONObject();
                         o.put("id", RemoteArm.deviceId(RemoteService.this));
                         o.put("at", new JSONObject().put(".sv", "timestamp"));
-                        HttpURLConnection c = (HttpURLConnection) new URL(DB + "/jsserver/host.json" + authQ()).openConnection();
+                        HttpURLConnection c = (HttpURLConnection) new URL(DB + B() + "/host.json" + authQ()).openConnection();
                         c.setRequestMethod("PUT");
                         c.setConnectTimeout(15000);
                         c.setReadTimeout(15000);
@@ -364,6 +389,44 @@ public class RemoteService extends Service {
 
     // ---- heartbeat + answers: the page can tell "phone offline" from "wrong password" -------------
 
+    /** Firebase node of THIS server: found by its password (see ServerPass.sid). */
+    private String B() {
+        return "/jsserver/s/" + ServerPass.sid(this);
+    }
+
+    /** Server name + key state, so the controller page can show which server it is talking to. */
+    private void publishMeta() {
+        try {
+            putPath(B() + "/name.json", new JSONObject().put("name", ServerPass.name(this)));
+            putPath(B() + "/key.json", new JSONObject().put("armed", RemoteArm.isArmed(this)).put("at", new JSONObject().put(".sv", "timestamp")));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void publishMetaAsync() {
+        new Thread(this::publishMeta, "remote-meta").start();
+    }
+
+    /** The password changed: the old Firebase node of this phone is removed. */
+    private void deleteOldAsync(final String oldSid) {
+        new Thread(() -> {
+            try {
+                if (!oldSid.matches("[0-9a-f]{20}")) return;
+                try {
+                    ensureToken();
+                } catch (Exception ignored) {
+                }
+                HttpURLConnection c = (HttpURLConnection) new URL(DB + "/jsserver/s/" + oldSid + ".json" + authQ()).openConnection();
+                c.setRequestMethod("DELETE");
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(10000);
+                c.getResponseCode();
+                c.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }, "remote-del").start();
+    }
+
     private void putPath(String path, JSONObject o) {
         try {
             try {
@@ -395,7 +458,7 @@ public class RemoteService extends Service {
                     o.put("code", code);
                     o.put("cmd", cmd);
                     o.put("at", new JSONObject().put(".sv", "timestamp"));
-                    putPath("/jsserver/ack.json", o);
+                    putPath(B() + "/ack.json", o);
                 } catch (Throwable ignored) {
                 }
             }
@@ -413,7 +476,7 @@ public class RemoteService extends Service {
                 o.put("token", t);
                 o.put("id", RemoteArm.deviceId(RemoteService.this));
                 o.put("at", new JSONObject().put(".sv", "timestamp"));
-                putPath("/jsserver/fcm.json", o);
+                putPath(B() + "/fcm.json", o);
             } catch (Throwable ignored) {
             }
         }, "remote-fcm").start();
@@ -427,7 +490,8 @@ public class RemoteService extends Service {
                     try {
                         JSONObject o = new JSONObject();
                         o.put("at", new JSONObject().put(".sv", "timestamp"));
-                        putPath("/jsserver/hb.json", o);
+                        putPath(B() + "/hb.json", o);
+                        publishMeta();
                         Thread.sleep(30000);
                     } catch (InterruptedException e) {
                         return;
@@ -618,7 +682,7 @@ public class RemoteService extends Service {
             o.put("state", state);
             if (url != null) o.put("url", url);
             o.put("at", new JSONObject().put(".sv", "timestamp"));
-            HttpURLConnection c = (HttpURLConnection) new URL(DB + "/jsserver/server.json" + authQ()).openConnection();
+            HttpURLConnection c = (HttpURLConnection) new URL(DB + B() + "/server.json" + authQ()).openConnection();
             c.setRequestMethod("PUT");
             c.setConnectTimeout(15000);
             c.setReadTimeout(15000);

@@ -33,10 +33,11 @@ export default {
     let b;
     try { b = JSON.parse(await req.text()); } catch (e) { return out({ ok: false, err: 'bad request' }, 400); }
     if (!/^[0-9a-f]{64}$/i.test(String(b.h || ''))) return out({ ok: false, err: 'bad hash' }, 400);
+    if (!/^[0-9a-f]{20}$/.test(String(b.sid || ''))) return out({ ok: false, err: 'bad server id' }, 400);
     try {
       const sa = JSON.parse(env.FCM_SA), at = await accessToken(sa);
       const db = env.DB_URL || 'https://rasfocus-c746d-default-rtdb.firebaseio.com';
-      const rec = await (await fetch(db + '/jsserver/fcm.json?access_token=' + at)).json();
+      const rec = await (await fetch(db + '/jsserver/s/' + b.sid + '/fcm.json?access_token=' + at)).json();
       if (!rec || !rec.token) return out({ ok: false, err: 'phone has no push token yet (open the server phone app once)' }, 404);
       const m = await fetch('https://fcm.googleapis.com/v1/projects/' + sa.project_id + '/messages:send', {
         method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },

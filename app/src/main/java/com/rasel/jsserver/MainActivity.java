@@ -238,15 +238,24 @@ public class MainActivity extends Activity {
 
         pServer.addView(section("পাসওয়ার্ড"), top(20));
         LinearLayout c2 = card();
+        final EditText nameEdit = field("সার্ভারের নাম (যেমন: দোকান-১)");
+        nameEdit.setText(ServerPass.name(this));
+        c2.addView(nameEdit, lp());
         final EditText pinEdit = field("Server পাসওয়ার্ড = Controller PIN (ডিফল্ট 1111)");
         pinEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         pinEdit.setText(ServerPass.get(this));
         c2.addView(pinEdit, lp());
-        c2.addView(btn("পাসওয়ার্ড সেভ করুন", BG, ACCENT, v -> {
+        c2.addView(btn("নাম ও পাসওয়ার্ড সেভ করুন", BG, ACCENT, v -> {
             String np = pinEdit.getText().toString().trim();
+            String nn = nameEdit.getText().toString().trim();
+            if (nn.isEmpty()) { toast("সার্ভারের একটা নাম দিন"); return; }
             if (np.length() < 4) { toast("কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড দিন"); return; }
+            String oldSid = ServerPass.sid(this);
             ServerPass.set(this, np);
-            toast("সেভ হয়েছে। Controller এও এই নম্বর দিতে হবে");
+            ServerPass.setName(this, nn);
+            String newSid = ServerPass.sid(this);
+            startService(new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_REBIND).putExtra("old", oldSid.equals(newSid) ? "" : oldSid));
+            toast("সেভ হয়েছে। Controller এ এই পাসওয়ার্ড দিলেই এই সার্ভারে যুক্ত হবে");
         }), top(10));
         pServer.addView(c2, lp());
 
@@ -293,7 +302,9 @@ public class MainActivity extends Activity {
                     .setTitle("🔑 মাস্টার চাবি")
                     .setMessage("এই ফোনই সার্ভার ফোন হবে। শুধু এই ফোন Controller এর চালু/বন্ধ নির্দেশ মানবে। আগে চাবি দেওয়া অন্য কোনো ফোন থাকলে সেটা নিজে থেকে বন্ধ হয়ে যাবে।\n\nএই ফোনেই কি সার্ভার চালাতে চান?")
                     .setPositiveButton("হ্যাঁ, চালু করুন", (d, w) -> {
-                        prefs.edit().putString("remote_pin", pin).apply();
+                        String oldSid = ServerPass.sid(this);
+                        ServerPass.set(this, pin);
+                        if (!oldSid.equals(ServerPass.sid(this))) startService(new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_REBIND).putExtra("old", oldSid));
                         RemoteArm.setArmed(this, true);
                         Intent ri = new Intent(this, RemoteService.class).setAction(RemoteService.ACTION_ARM);
                         if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
