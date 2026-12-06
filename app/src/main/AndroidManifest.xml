@@ -29,6 +29,7 @@
     </queries>
 
     <application
+        android:name=".JsApp"
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:label="JS Server"
@@ -83,6 +84,12 @@
             </intent-filter>
         </receiver>
         <receiver android:name=".Updater$InstallResult" android:exported="false" />
+
+        <service android:name=".PushWakeService" android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
 
         <!-- runs in its own process so it can be killed/restarted cleanly -->
         <service

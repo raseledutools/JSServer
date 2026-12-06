@@ -68,6 +68,17 @@ jobs:
             echo "no DRIVE_JSON secret, Drive disabled"
           fi
 
+      - name: Add push wake-up config (optional secret FCM_JSON)
+        env:
+          FCM_JSON: ${{ secrets.FCM_JSON }}
+        run: |
+          if [ -n "$FCM_JSON" ]; then
+            printf '%s' "$FCM_JSON" > app/src/main/assets/fcm.json
+            echo "fcm.json added"
+          else
+            echo "no FCM_JSON secret, push wake-up disabled"
+          fi
+
       - name: Build signed release APK (versionCode = run number)
         env:
           STORE_FILE: /home/runner/.android/js-release.jks

@@ -85,6 +85,8 @@ android {
 dependencies {
     // pure-Java SSH client: used for the public tunnel (works on mobile data too)
     implementation 'com.github.mwiede:jsch:0.2.17'
+    // push wake-up ("server on by push notification"): inactive until assets/fcm.json exists
+    implementation 'com.google.firebase:firebase-messaging:23.4.1'
     // WebRTC (org.webrtc): smooth CC Camera video, hardware H.264/VP8 encoding
     implementation 'io.github.webrtc-sdk:android:125.6422.06'
     // on-device person detection for the CCTV motion alarm (model file: assets/models/person.tflite, downloaded by CI)

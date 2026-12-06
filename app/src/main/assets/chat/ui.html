@@ -1021,6 +1021,7 @@ function homeMenu() {
     d.btn('⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)' + ctlMark('off'), 'ghost', function () { ctlMode('off'); });
     d.btn('🖥📹  সার্ভার + CCTV দুটোই চালু' + ctlMark('both'), 'ghost', function () { ctlMode('both'); });
   }
+  if (REMOTE) d.btn('🔔  সার্ভার on by push notification', 'ghost', function () { pushWake(); });
   d.btn('🔄  Refresh', 'ghost', function () { S.rev = 0; if (REMOTE) check(); kick(); });
   if (window.JSApp && JSApp.checkUpdate) d.btn('⬆  আপডেট খুঁজুন (' + (JSApp.appVersion ? JSApp.appVersion() : '') + ')', 'ghost', function () { toast('নতুন সংস্করণ খোঁজা হচ্ছে…'); JSApp.checkUpdate(); });
   var hide = lsGet('tel_hide_' + me) === '1';
@@ -3342,6 +3343,23 @@ function stopRemote() {                                // the controller switche
     if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'বন্ধ করুন', send);
   }).btn('Cancel', 'outline', function () {});
 }
+/* "server on by push notification": a push (FCM) wakes the server phone even when its app is closed; sent through a small worker */
+var PUSH_URL = '', lastPush = 0;
+function pushWake(pin) {
+  if (!PUSH_URL) { toast('পুশ সেটআপ বাকি আছে (PUSH_URL বসাতে হবে)'); return; }
+  pin = (pin || lsGet('tel_pin') || '').trim();
+  if (pin.length < 4) { pinDialog('সার্ভার PIN', 'পুশ পাঠান', pushWake); return; }
+  lastPush = Date.now(); toast('🔔 ফোনকে পুশ নোটিফিকেশন পাঠানো হচ্ছে…');
+  var prev = 0;
+  phoneInfoP().then(function () { prev = phAckAt; return sha256(pin); }).then(function (hh) {
+    return fetch(PUSH_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ h: hh }) });
+  }).then(function (r) { return r.json(); }).then(function (j) {
+    if (!j.ok) throw new Error(j.err || ('http ' + j.status));
+    lsSet('tel_pin', pin); userStopped = false; waitingAfter = +srv.at || 0; toast('✅ পুশ পাঠানো হয়েছে, ফোন জাগলে সার্ভার চালু হবে');
+    clearTimeout(waitTimer); waitTimer = setTimeout(function () { waitingAfter = null; }, 100000);
+    watchAck(prev);
+  }).catch(function (e) { toast('পুশ পাঠানো যায়নি (' + e.message + ')'); });
+}
 /* control state: server off / server only / server + CCTV (shown with a tick in the menu and in the control window) */
 var ctlSt = '', phHb = 0, phAck = null, phAckAt = 0;
 function phoneInfoP() {                                     // is the server phone online at all (heartbeat) and what did it answer last
@@ -3355,7 +3373,7 @@ function phoneLine() {
   var m = Math.max(0, Math.round((Date.now() - phHb) / 60000));
   return (Date.now() - phHb > 150000 ? '📵 সার্ভার ফোন অনলাইনে নেই — শেষ সাড়া ' + m + ' মিনিট আগে (ইন্টারনেট / ওয়াইফাই / অ্যাপ দেখুন)' : '📡 সার্ভার ফোন অনলাইনে আছে');
 }
-var ACKT = { ok: '✅ ফোন অনুরোধ পেয়েছে, কাজ করছে…', pin: '❌ সার্ভারের পাসওয়ার্ড ভুল', unarmed: '⚠ ফোনে "দূর থেকে চালু" বন্ধ আছে', nothost: '⚠ এই ফোন এখন মাস্টার ফোন নয় (অন্য ফোন চালু করা)' };
+var ACKT = { push: '✅ পুশ নোটিফিকেশনে ফোন জেগেছে, সার্ভার চালু হচ্ছে…', ok: '✅ ফোন অনুরোধ পেয়েছে, কাজ করছে…', pin: '❌ সার্ভারের পাসওয়ার্ড ভুল', unarmed: '⚠ ফোনে "দূর থেকে চালু" বন্ধ আছে', nothost: '⚠ এই ফোন এখন মাস্টার ফোন নয় (অন্য ফোন চালু করা)' };
 function watchAck(prev, n) {                                // after a request: tell what the phone answered
   n = n || 0;
   phoneInfoP().then(function () {
@@ -3390,6 +3408,7 @@ function ctlWindow(pin) {                                    // any person who k
     bs[a[0]] = h('button', { type: 'button', class: 'b-ghost', text: a[1], onclick: function () { ctlMode(a[0], pin); } });
     d.add(bs[a[0]]);
   });
+  d.add(h('button', { type: 'button', class: 'b-ghost', text: '🔔  সার্ভার on by push notification', onclick: function () { pushWake(pin); } }));
   d.btn('বন্ধ করুন', 'outline', function () {});
   function paint() {
     st.textContent = ctlText();
@@ -3465,6 +3484,7 @@ function autoReconnect() {
   if (navigator.onLine === false || now - lastAsk < 2000) return;
   if (srv.state === 'starting' && now - (+srv.at || 0) < 60000) return;      // the phone is already bringing the server up
   if ((($('rpin').value || lsGet('tel_pin') || '').trim()).length < 4) return;  // no PIN yet: the button / dialog asks for it
+  if (PUSH_URL && now - offSince > 20000 && now - lastPush > 90000) pushWake();       // extra layer: the phone app may be closed
   reconnectNow(false);
 }
 if (REMOTE) {

@@ -36,6 +36,7 @@ public class RemoteService extends Service {
     public static final String ACTION_STOP = "com.rasel.jsserver.REMOTE_STOP";
     public static final String ACTION_START = "com.rasel.jsserver.REMOTE_START"; // from the app button
     public static final String ACTION_ARM = "com.rasel.jsserver.REMOTE_ARM";     // master key just turned on by hand: claim this phone as THE server phone
+    public static final String ACTION_FCM = "com.rasel.jsserver.REMOTE_FCM";     // push token changed: upload it again
     private static final String CHANNEL = "jsserver_remote";
     private static final String DB = "https://rasfocus-c746d-default-rtdb.firebaseio.com";
     private static final String KEY = "AIzaSyBcsyn2COOfawUn0MVvQsM08_FUdlDd8Mw"; // public web API key
@@ -70,6 +71,8 @@ public class RemoteService extends Service {
             return START_NOT_STICKY;
         }
         final boolean doStart = intent != null && ACTION_START.equals(intent.getAction());
+        final boolean viaPush = doStart && intent.getBooleanExtra("push", false);
+        if (viaPush && RemoteArm.isArmed(this)) ackAsync(0, "push", "start");     // the page sees that the push woke this phone
         final boolean doArm = intent != null && ACTION_ARM.equals(intent.getAction());
         if (!RemoteArm.isArmed(this)) {
             // master key is off on this phone: never listen, never start anything (a controller phone stays a plain client)
@@ -86,6 +89,7 @@ public class RemoteService extends Service {
             return START_NOT_STICKY;
         }
         if (started) {
+            if (intent != null && ACTION_FCM.equals(intent.getAction())) uploadFcmAsync();
             if (doArm) claimHostAsync();
             if (doStart) launchStart();
             return START_STICKY;
@@ -114,6 +118,7 @@ public class RemoteService extends Service {
         thread.start();
         startWatchdog();
         startHeartbeat();
+        uploadFcmAsync();
         if (doArm) claimHostAsync();
         if (doStart) launchStart();
         return START_STICKY;
@@ -381,6 +386,23 @@ public class RemoteService extends Service {
                 }
             }
         }, "remote-ack").start();
+    }
+
+
+    /** Gives the page's sender (worker) this phone's push address. Does nothing when push is not set up. */
+    private void uploadFcmAsync() {
+        new Thread(() -> {
+            try {
+                String t = PushWake.token(RemoteService.this);
+                if (t == null || stop) return;
+                JSONObject o = new JSONObject();
+                o.put("token", t);
+                o.put("id", RemoteArm.deviceId(RemoteService.this));
+                o.put("at", new JSONObject().put(".sv", "timestamp"));
+                putPath("/jsserver/fcm.json", o);
+            } catch (Throwable ignored) {
+            }
+        }, "remote-fcm").start();
     }
 
     private void startHeartbeat() {
