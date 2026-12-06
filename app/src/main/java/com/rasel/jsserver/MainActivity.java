@@ -278,7 +278,7 @@ public class MainActivity extends Activity {
                 ctlName.setText("");
             } catch (Exception e) { toast("সমস্যা হয়েছে"); }
         }), top(10));
-        cc.addView(text("একাধিক নম্বর দেওয়া যাবে। এই নম্বর দিয়ে চ্যাটে লগইন করলে সে কন্ট্রোলার হবে (CCTV, স্ক্রিন, সেটিং)। কোনো নম্বর না দিলে প্রথম রেজিস্টার করা ইউজারই কন্ট্রোলার।", 12, MUTED, false), top(8));
+        cc.addView(text("একাধিক নম্বর দেওয়া যাবে। এই নম্বর দিয়ে চ্যাটে লগইন করলে সে কন্ট্রোলার হবে: CCTV গ্রুপ (আগের সব মেসেজসহ), CCTV কন্ট্রোল, স্ক্রিন ও সেটিং পাবে। এখানে না দেওয়া নম্বর কন্ট্রোলার হতে পারে না।", 12, MUTED, false), top(8));
         pServer.addView(cc, lp());
         ctlCall(null);
 
@@ -757,7 +757,7 @@ public class MainActivity extends Activity {
         org.json.JSONArray a = o.optJSONArray("list");
         if (a == null || a.length() == 0) {
             String f = o.optString("first", "");
-            ctlBox.addView(text(f.isEmpty() ? "কোনো কন্ট্রোলার নেই।" : "এখন কন্ট্রোলার: " + f + " (প্রথম ইউজার)", 14, FG, false), lp());
+            ctlBox.addView(text("কোনো কন্ট্রোলার নেই — নিচে নম্বর যোগ না করলে CCTV ও কন্ট্রোল কেউ পাবে না।", 14, FG, false), lp());
             return;
         }
         for (int i = 0; i < a.length(); i++) {

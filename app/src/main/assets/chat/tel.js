@@ -560,6 +560,7 @@ module.exports = function createTelephone(opt) {
     const token = num + ':' + crypto.randomBytes(24).toString('hex');
     u.tokens.push(sha(token));
     if (u.tokens.length > 10) u.tokens.shift();
+    syncCctv(true);
     changed();
     json(res, 200, { token, num, name: u.name });
   }
@@ -846,6 +847,7 @@ module.exports = function createTelephone(opt) {
       }
       const g = group(String(d.id));
       if (!g || g.id === MAIN || !inGroup(g, me)) return fail(res, 404, 'group');
+      if (g.id === CCTV) return fail(res, 403, 'controllers only');      // members = the controller numbers of the Server page
       if (d.op === 'rename') {
         const name = clean(d.name, 40);
         if (!name) return fail(res, 400, 'name');
@@ -1031,11 +1033,10 @@ module.exports = function createTelephone(opt) {
   const CTL_FILE = path.join(DIR, 'controllers.json');
   let controllers = [];
   try { controllers = JSON.parse(fs.readFileSync(CTL_FILE, 'utf8')).filter((c) => c && c.num); } catch (e) {}
-  const ctlNorm = (v) => { let n = String(v || '').replace(/\D/g, ''); if (n.startsWith('880') && n.length === 13) n = '0' + n.slice(3); return n; };
-  const firstUser = () => Object.keys(db.users).filter((n) => n !== CCTV_USER && n !== BOT)
-    .sort((a, b) => (db.users[a].createdAt || 0) - (db.users[b].createdAt || 0))[0] || '';
-  const ownerNum = () => { if (!controllers.length) return firstUser(); const c = controllers.find((x) => db.users[x.num]); return c ? c.num : controllers[0].num; };
-  const isOwner = (n, req) => !!n && ((controllers.length ? controllers.some((c) => c.num === n) : n === firstUser()) || (!!req && isLocal(req)));      // a listed controller (or the first user if none listed), or the app on this phone itself
+  const ctlNorm = (v) => normNum(v);                  // exactly the rule the login uses, so a listed number always matches the number that logs in
+  // Controllers (owners) are ONLY the numbers added on this phone's Server page. There is no default controller (the first registered user no longer counts).
+  const ownerNum = () => { const c = controllers.find((x) => db.users[x.num]); return c ? c.num : controllers.length ? controllers[0].num : ''; };
+  const isOwner = (n, req) => !!n && (controllers.some((c) => c.num === n) || (!!req && isLocal(req)));      // a listed controller, or the app on this phone itself
   const ownerHint = () => { const n = ownerNum(); return n.length > 6 ? n.slice(0, 4) + '***' + n.slice(-3) : ''; };
   function ctlSet(res, d) {                       // POST { add: {num,name} } | { del: num } -- 127.0.0.1 only (the app on this phone)
     if (d.add) {
@@ -1046,8 +1047,9 @@ module.exports = function createTelephone(opt) {
     }
     if (d.del) controllers = controllers.filter((x) => x.num !== ctlNorm(d.del));
     fs.writeFile(CTL_FILE, JSON.stringify(controllers), () => {});
+    syncCctv();
     cfgChanged();
-    json(res, 200, { list: controllers, first: controllers.length ? '' : firstUser() });
+    json(res, 200, { list: controllers, first: '' });
   }
   function cfgChanged() {
     camCfg.rev = Math.max(camCfg.rev + 1, Date.now());
@@ -1100,13 +1102,26 @@ module.exports = function createTelephone(opt) {
   // "CCTV" group; the normal Drive queue (pump) then moves it to Drive and frees the phone. Footage stays private (see keepsName).
   // The group starts with the first registered user as its only member; members can add others from the group screen.
   function ensureCctv() {
-    const real = Object.keys(db.users).filter((n) => n !== CCTV_USER && n !== BOT)
-      .sort((a, b) => (db.users[a].createdAt || 0) - (db.users[b].createdAt || 0));
-    if (!real.length) return false;
     let ch = false;
     if (!db.users[CCTV_USER]) { db.users[CCTV_USER] = { name: 'CCTV', salt: '', hash: '', tokens: [], createdAt: Date.now(), seen: 0 }; ch = true; }
-    if (!db.groups[CCTV]) { db.groups[CCTV] = { id: CCTV, name: 'CCTV', members: [real[0]], admin: real[0], createdAt: Date.now() }; ch = true; }
+    if (!db.groups[CCTV]) { db.groups[CCTV] = { id: CCTV, name: 'CCTV', members: [], admin: '', createdAt: Date.now() }; ch = true; }
+    if (syncCctv(true)) ch = true;
     if (ch) changed();
+    return true;
+  }
+  // The CCTV group belongs to the controllers and nobody else: every controller number that has an account is a member (sees the whole history and
+  // every new alert / clip), a number removed from the controllers is removed here too. Called when controllers change and whenever someone logs in.
+  function syncCctv(quiet) {
+    const g = db.groups[CCTV];
+    if (!g) return false;
+    const want = controllers.map((c) => c.num).filter((n, i, a) => a.indexOf(n) === i && db.users[n] && n !== CCTV_USER && n !== BOT);
+    const same = want.length === g.members.length && want.every((n) => g.members.indexOf(n) >= 0);
+    if (same) return false;
+    const added = want.some((n) => g.members.indexOf(n) < 0);
+    g.members = want;
+    if (g.admin !== want[0]) g.admin = want[0] || '';
+    if (added) db.msgs.forEach((m) => { if (m.to === CCTV) m.rev = ++db.rev; });       // a new controller gets the whole history
+    if (!quiet) changed();
     return true;
   }
   // Motion seen by the camera phone (127.0.0.1 only): one alert message in the CCTV group (members' phones get a notification from it),
@@ -1561,7 +1576,7 @@ module.exports = function createTelephone(opt) {
     if (req.method === 'GET' && op === 'scr/poll') { scrPoll(req, res); return true; }
     if (op === 'ctl') {
       if (!isLocal(req)) { fail(res, 403, 'local only'); return true; }
-      if (req.method === 'GET') json(res, 200, { list: controllers, first: controllers.length ? '' : firstUser() });
+      if (req.method === 'GET') json(res, 200, { list: controllers, first: '' });
       else readJson(req, res, (d) => ctlSet(res, d));
       return true;
     }
