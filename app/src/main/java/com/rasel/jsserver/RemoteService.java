@@ -113,6 +113,7 @@ public class RemoteService extends Service {
         thread.setDaemon(true);
         thread.start();
         startWatchdog();
+        startHeartbeat();
         if (doArm) claimHostAsync();
         if (doStart) launchStart();
         return START_STICKY;
@@ -204,11 +205,12 @@ public class RemoteService extends Service {
         baseline = ts;
         // sent while the connection was down (phone asleep, network change): still obey it if it is recent
         if (first && Math.abs(System.currentTimeMillis() - ts) > 180000) return;
-        if (!RemoteArm.isArmed(this)) { shutDownUnarmed(); return; }   // master key off: obey nothing
+        if (!RemoteArm.isArmed(this)) { ackAsync(ts, "unarmed", ""); shutDownUnarmed(); return; }   // master key off: obey nothing
         String pin = ServerPass.get(this);               // same number as the Server page password (default 1111)
-        if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) return; // wrong PIN: ignore
+        if (!sha256(pin).equalsIgnoreCase(cur.optString("h", ""))) { ackAsync(ts, "pin", ""); return; } // wrong PIN: ignore (but tell the page why)
         final String cmd = cur.optString("cmd", "");     // "" start (old pages) | stop | off | server | both
-        if (!isHost()) return;                           // another phone holds the master key: this one stays quiet
+        if (!isHost()) { ackAsync(ts, "nothost", cmd); return; }   // another phone holds the master key: this one stays quiet
+        ackAsync(ts, "ok", cmd);                          // the page sees at once that this phone heard it
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -340,6 +342,68 @@ public class RemoteService extends Service {
     // ---- start the server and publish the new link --------------------------------------
 
     /** Keeps the server up: if it was started (and not stopped on purpose) but its port stays dead, start it again. */
+
+    // ---- heartbeat + answers: the page can tell "phone offline" from "wrong password" -------------
+
+    private void putPath(String path, JSONObject o) {
+        try {
+            try {
+                ensureToken();
+            } catch (Exception ignored) {
+            }
+            HttpURLConnection c = (HttpURLConnection) new URL(DB + path + authQ()).openConnection();
+            c.setRequestMethod("PUT");
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(10000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            OutputStream os = c.getOutputStream();
+            os.write(o.toString().getBytes("UTF-8"));
+            os.close();
+            c.getResponseCode();
+            c.disconnect();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void ackAsync(final long ts, final String code, final String cmd) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("ts", ts);
+                    o.put("code", code);
+                    o.put("cmd", cmd);
+                    o.put("at", new JSONObject().put(".sv", "timestamp"));
+                    putPath("/jsserver/ack.json", o);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "remote-ack").start();
+    }
+
+    private void startHeartbeat() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!stop) {
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("at", new JSONObject().put(".sv", "timestamp"));
+                        putPath("/jsserver/hb.json", o);
+                        Thread.sleep(30000);
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }, "remote-hb");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void startWatchdog() {
         Thread w = new Thread(new Runnable() {
             @Override

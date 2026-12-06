@@ -3343,11 +3343,31 @@ function stopRemote() {                                // the controller switche
   }).btn('Cancel', 'outline', function () {});
 }
 /* control state: server off / server only / server + CCTV (shown with a tick in the menu and in the control window) */
-var ctlSt = '';
+var ctlSt = '', phHb = 0, phAck = null, phAckAt = 0;
+function phoneInfoP() {                                     // is the server phone online at all (heartbeat) and what did it answer last
+  return ensureToken().then(function () {
+    return Promise.all([fetch(DB + '/jsserver/hb.json' + authQ(), { cache: 'no-store' }).then(function (r) { return r.json(); }),
+                        fetch(DB + '/jsserver/ack.json' + authQ(), { cache: 'no-store' }).then(function (r) { return r.json(); })]);
+  }).then(function (a) { phHb = a[0] && +a[0].at || 0; phAck = a[1] || null; phAckAt = a[1] && +a[1].at || 0; }).catch(function () {});
+}
+function phoneLine() {
+  if (!phHb) return '';
+  var m = Math.max(0, Math.round((Date.now() - phHb) / 60000));
+  return (Date.now() - phHb > 150000 ? '📵 সার্ভার ফোন অনলাইনে নেই — শেষ সাড়া ' + m + ' মিনিট আগে (ইন্টারনেট / ওয়াইফাই / অ্যাপ দেখুন)' : '📡 সার্ভার ফোন অনলাইনে আছে');
+}
+var ACKT = { ok: '✅ ফোন অনুরোধ পেয়েছে, কাজ করছে…', pin: '❌ সার্ভারের পাসওয়ার্ড ভুল', unarmed: '⚠ ফোনে "দূর থেকে চালু" বন্ধ আছে', nothost: '⚠ এই ফোন এখন মাস্টার ফোন নয় (অন্য ফোন চালু করা)' };
+function watchAck(prev, n) {                                // after a request: tell what the phone answered
+  n = n || 0;
+  phoneInfoP().then(function () {
+    if (phAckAt > prev && phAck) { toast(ACKT[phAck.code] || 'ফোন সাড়া দিয়েছে'); return; }
+    if (n < 12) return setTimeout(function () { watchAck(prev, n + 1); }, 2500);
+    toast(phHb && Date.now() - phHb > 150000 ? '📵 ফোন অনলাইনে নেই, তাই অনুরোধ পৌঁছায়নি' : '⏳ ফোন সাড়া দিচ্ছে না');
+  });
+}
 function ctlMark(c) { return ctlSt === c ? '   ✅ এখন এটা' : ''; }
 function ctlRefresh(cb) {
   if (!REMOTE) return cb && cb();
-  if (!base) { ctlSt = 'off'; return cb && cb(); }
+  if (!base) { ctlSt = 'off'; return phoneInfoP().then(function () { if (cb) cb(); }); }
   var ac = new AbortController(), to = setTimeout(function () { ac.abort(); }, 6000);
   fetch(base + '/tel/cam/info', { headers: token && token !== 'offline' ? { Authorization: 'Bearer ' + token } : {}, cache: 'no-store', signal: ac.signal })
     .then(function (r) { return r.ok ? r.json() : null; })
@@ -3355,7 +3375,8 @@ function ctlRefresh(cb) {
     .catch(function () { clearTimeout(to); ctlSt = base ? 'on?' : 'off'; if (cb) cb(); });
 }
 function ctlText() {
-  return { off: '⏻ সার্ভার এখন বন্ধ', server: '🖥 সার্ভার চালু · CCTV বন্ধ', both: '🖥📹 সার্ভার + CCTV দুটোই চালু', 'on?': '🖥 সার্ভার চালু (CCTV এর অবস্থা জানা যায়নি)' }[ctlSt] || 'অবস্থা দেখা হচ্ছে…';
+  var pl = ctlSt === 'off' ? phoneLine() : '';
+  return (pl ? pl + '\n' : '') + { off: '⏻ সার্ভার এখন বন্ধ', server: '🖥 সার্ভার চালু · CCTV বন্ধ', both: '🖥📹 সার্ভার + CCTV দুটোই চালু', 'on?': '🖥 সার্ভার চালু (CCTV এর অবস্থা জানা যায়নি)' }[ctlSt] || 'অবস্থা দেখা হচ্ছে…';
 }
 function ctlOpen() {
   if (!REMOTE) { toast('এই পেজ থেকে কন্ট্রোল করা যায় না'); return; }
@@ -3363,7 +3384,7 @@ function ctlOpen() {
 }
 function ctlWindow(pin) {                                    // any person who knows the server password can switch the server / CCTV from here
   var d = dialog('🎛 সার্ভার কন্ট্রোল', 'সার্ভারের পাসওয়ার্ড জানা যে কেউ এখান থেকে নিয়ন্ত্রণ করতে পারবে। ভুল পাসওয়ার্ড হলে ফোন কিছুই করবে না।');
-  var st = h('div', { class: 'sub', text: ctlText() }), bs = {};
+  var st = h('div', { class: 'sub', text: ctlText(), style: 'white-space:pre-line' }), bs = {};
   d.add(st);
   [['server', '🖥  শুধু সার্ভার চালু (CCTV বন্ধ)'], ['off', '⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)'], ['both', '🖥📹  সার্ভার + CCTV দুটোই চালু']].forEach(function (a) {
     bs[a[0]] = h('button', { type: 'button', class: 'b-ghost', text: a[1], onclick: function () { ctlMode(a[0], pin); } });
@@ -3387,11 +3408,12 @@ function ctlMode(cmd, pinOv) {
     var wasOff = !base;
     if (cmd === 'off') { userStopped = true; setStatus('', 'সার্ভার বন্ধ করা হচ্ছে…'); }
     else if (wasOff) { userStopped = false; waitingAfter = +srv.at || 0; setStatus('', 'অনুরোধ পাঠানো হচ্ছে…'); }
-    Promise.all([ensureToken(), sha256(pin)]).then(function (a) {
+    var prevAck = 0;
+    phoneInfoP().then(function () { prevAck = phAckAt; return Promise.all([ensureToken(), sha256(pin)]); }).then(function (a) {
       return fetch(DB + '/jsserver/control.json' + authQ(), { method: 'PUT', body: JSON.stringify({ ts: { '.sv': 'timestamp' }, h: a[1], cmd: cmd }) });
     }).then(function (r) {
       if (!r.ok) throw new Error('http ' + r.status);
-      lsSet('tel_pin', pin); toast(T[2]);
+      lsSet('tel_pin', pin); toast(T[2]); watchAck(prevAck);
       if (cmd !== 'off' && wasOff) waitTimer = setTimeout(function () { waitingAfter = null; setStatus('off', 'ফোন সাড়া দিচ্ছে না'); toast('ফোনে "দূর থেকে চালু" অন আছে কিনা আর PIN ঠিক কিনা দেখুন।'); }, 100000);
     }).catch(function (e) { userStopped = false; waitingAfter = null; setStatus(base ? 'on' : 'off', base ? 'সার্ভার চালু আছে' : 'সার্ভার বন্ধ'); toast('অনুরোধ পাঠানো যায়নি (' + e.message + ')'); });
   };
@@ -3438,7 +3460,7 @@ function autoReconnect() {
   if (!REMOTE || base) { if (rb) rb.classList.remove('show'); return; }
   var now = Date.now();
   if (!offSince) offSince = now;
-  if (rb && srvSeen && now - offSince > 6000 && navigator.onLine !== false) rb.classList.add('show');
+  if (rb && srvSeen && now - offSince > 6000 && navigator.onLine !== false) { rb.classList.add('show'); rb.textContent = phHb && now - phHb > 150000 ? '📵 সার্ভার ফোন অনলাইনে নেই — তবু চেষ্টা করতে চাপুন' : '🔄 সংযোগ হচ্ছে না — এখানে চাপুন'; }
   if (!srvSeen || userStopped || srv.state === 'stopped' || waitingAfter !== null || probing) return;
   if (navigator.onLine === false || now - lastAsk < 2000) return;
   if (srv.state === 'starting' && now - (+srv.at || 0) < 60000) return;      // the phone is already bringing the server up
