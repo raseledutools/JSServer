@@ -8,7 +8,7 @@ import android.media.AudioTrack;
 import android.os.SystemClock;
 
 /**
- * Door chime ("ding-dong", like a shop door sensor) on the server (camera) phone the moment somebody walks in front of the door camera.
+ * Door chime (soft three-note bell) on the server (camera) phone the moment a PERSON walks in front of the door camera (never for plain movement).
  * Works in every mode (WebRTC, JPEG, battery safe). Plays on the alarm stream, so it is heard even when the phone is on silent;
  * the alarm volume is raised to the maximum for the chime and put back after. Owner switch: "doorBeep" (on by default).
  */
@@ -65,21 +65,30 @@ final class DoorBeep {
         }
     }
 
-    /** "ding" (high) then "dong" (lower), each ringing out like a bell. */
+    /** A soft three-note bell chime (G - C - E, going up) that rings out: pleasant, but compressed hard so it carries as loud as the speaker can. */
     private static short[] build() {
-        short[] out = new short[RATE * 9 / 10];                           // 0.9 s
-        add(out, 0, RATE * 35 / 100, 1318.5);                            // ding: E6
-        add(out, RATE * 3 / 10, out.length - RATE * 3 / 10, 1046.5);     // dong: C6
-        return out;
-    }
-
-    private static void add(short[] out, int from, int len, double hz) {
-        for (int i = 0; i < len && from + i < out.length; i++) {
-            double s = (double) i / RATE;
-            double env = Math.min(1, s / 0.005) * Math.exp(-3.2 * s) * Math.min(1, (len - i) / (RATE * 0.05));
-            double w = Math.sin(2 * Math.PI * hz * s) + 0.5 * Math.sin(4 * Math.PI * hz * s) + 0.25 * Math.sin(6 * Math.PI * hz * s);
-            double v = out[from + i] / 32767.0 + Math.tanh(2.5 * w) * env;      // driven hard: a phone speaker carries it farther
-            out[from + i] = (short) (Math.max(-1, Math.min(1, v)) * 32767);
+        final double[] notes = {783.99, 1046.5, 1318.5};              // G5, C6, E6
+        final double[] start = {0.0, 0.20, 0.40};                     // seconds
+        double[] mix = new double[RATE * 18 / 10];                    // 1.8 s
+        for (int k = 0; k < notes.length; k++) {
+            int from = (int) (start[k] * RATE);
+            for (int i = 0; from + i < mix.length; i++) {
+                double s = (double) i / RATE;
+                double env = Math.min(1, s / 0.004) * Math.exp(-2.6 * s);           // quick strike, long smooth ring
+                double hz = notes[k];
+                double w = Math.sin(2 * Math.PI * hz * s)                            // bell: fundamental + soft overtones
+                        + 0.45 * Math.sin(2 * Math.PI * hz * 2.0 * s)
+                        + 0.18 * Math.sin(2 * Math.PI * hz * 3.0 * s)
+                        + 0.10 * Math.sin(2 * Math.PI * hz * 2.76 * s) * Math.exp(-5 * s);
+                mix[from + i] += w * env * (k == notes.length - 1 ? 1.15 : 1.0);   // the last note is the accent
+            }
         }
+        short[] out = new short[mix.length];
+        double norm = Math.tanh(2.2);
+        for (int i = 0; i < mix.length; i++) {
+            double fade = Math.min(1, (mix.length - i) / (RATE * 0.12));            // no click at the end
+            out[i] = (short) (Math.tanh(2.2 * mix[i] * 0.55) / norm * fade * 0.97 * 32767);   // soft limiter: loud but not harsh
+        }
+        return out;
     }
 }

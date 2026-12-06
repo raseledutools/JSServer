@@ -157,6 +157,7 @@ public class CameraService extends Service {
     private int wifiState = -1;                             // -1 unknown, 1 Wi-Fi, 0 no Wi-Fi
     private volatile boolean dSched = false;               // detection only inside a time window
     private volatile int dFromMin = 22 * 60, dToMin = 6 * 60;
+    private int beepWeak = 0; private long beepWeakAt = 0;      // chime: doubtful person hits in a row
     private int scanWeak = 0;                              // person-only scan: weak hits in a row
     private final ExecutorService motionExec = Executors.newSingleThreadExecutor();   // person check + photo upload, never on the camera thread
     private final AtomicBoolean checking = new AtomicBoolean(false);
@@ -867,6 +868,16 @@ public class CameraService extends Service {
 
     /** Lowest person score that counts. Lower in person-only mode and with high sensitivity: people seen from behind, from the side or
      *  only head / shoulders score low, and being missed is worse than a false alarm. Dark pictures are noisier, so a little lower still. */
+    /** A clear person chimes at once; a doubtful one (hanging clothes can look like a person) must be seen twice within 6 s. */
+    private boolean beepConfirmed(float score, float pm) {
+        if (score >= pm * 1.3f) { beepWeak = 0; return true; }
+        long now = SystemClock.elapsedRealtime();
+        if (now - beepWeakAt > 6000) beepWeak = 0;
+        beepWeakAt = now;
+        if (++beepWeak >= 2) { beepWeak = 0; return true; }
+        return false;
+    }
+
     private float personMin(boolean scan, boolean dark) {
         float base = scan ? ("high".equals(detSens) ? 0.20f : "low".equals(detSens) ? 0.34f : 0.26f)
                           : ("high".equals(detSens) ? 0.28f : "low".equals(detSens) ? 0.42f : 0.34f);
@@ -993,7 +1004,7 @@ public class CameraService extends Service {
                     return;                                              // a cat, a shadow, a curtain ...: no alarm
                 }
             }
-            if (n > 0 && doorBeepOn) DoorBeep.play(getApplicationContext());          // "tit" at once: before the face wait, photo and upload
+            if (n > 0 && doorBeepOn && beepConfirmed(personDet.lastMaxScore(), pm)) DoorBeep.play(getApplicationContext());          // chime at once for a clear person (a doubtful hit must repeat): before the face wait, photo and upload
             if (n > 0 && voiceWarn) earlyVoice(n);                      // speak NOW; the best-photo wait below no longer delays the voice
             if (n > 0 && !personDet.faceUnavailable()) {                 // best shot: a picture with the face if one comes in ~2.5 s, else the big-body-part one
                 boolean face = personDet.hasFace(bmp, dark);
@@ -1067,8 +1078,8 @@ public class CameraService extends Service {
         if (crossed || now - lastMotionPost > 4000) {                    // the server sends one message per motionGap anyway
             lastMotionPost = now;
             byte[] jpg = motionPhoto ? jpegOf(bmp, dark) : null;
-            if (doorBeepOn && people == 0) DoorBeep.play(getApplicationContext());      // plain movement (no person check): beep too
-            final byte[] keepJ = doorBeepOn ? (jpg != null ? jpg : (bmp != null ? jpegOf(bmp, dark, false) : null)) : null;   // kept on this phone
+            // plain movement (no person seen: a curtain, hanging clothes, a shadow ...) never chimes: the chime is for people only
+            final byte[] keepJ = doorBeepOn && people > 0 ? (jpg != null ? jpg : (bmp != null ? jpegOf(bmp, dark, false) : null)) : null;   // kept on this phone
             final Context kctx = getApplicationContext();
             final byte[] fj = jpg; final int fp = people; final String fn = names; final java.util.List<float[]> fe = jpg != null ? embs : null; final int fport = port;
             final String fk = kind, ft = txt;
