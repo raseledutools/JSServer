@@ -139,6 +139,7 @@ public class RemoteService extends Service {
         thread.start();
         startWatchdog();
         startHeartbeat();
+        startHostWatch();
         uploadFcmAsync();
         publishMetaAsync();
         if (doArm) claimHostAsync();
@@ -280,17 +281,17 @@ public class RemoteService extends Service {
         }
     }
 
-    /** false only when Firebase says ANOTHER phone holds the key; that phone is then disarmed for good. A network error does not block the owner's own phone. */
-    private boolean isHost() {
+    /** Id of the phone that holds the key (ONE for all servers: jsserver/host). null = network error, "" = nobody. */
+    private String readHostId() {
         try {
-            ensureToken();
-        } catch (Exception ignored) {
-        }
-        try {
-            HttpURLConnection c = (HttpURLConnection) new URL(DB + B() + "/host.json" + authQ()).openConnection();
+            try {
+                ensureToken();
+            } catch (Exception ignored) {
+            }
+            HttpURLConnection c = (HttpURLConnection) new URL(DB + "/jsserver/host.json" + authQ()).openConnection();
             c.setConnectTimeout(10000);
             c.setReadTimeout(10000);
-            if (c.getResponseCode() != 200) return true;
+            if (c.getResponseCode() != 200) return null;
             java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
             InputStream in = c.getInputStream();
             byte[] b = new byte[1024];
@@ -298,15 +299,69 @@ public class RemoteService extends Service {
             while ((n = in.read(b)) > 0) bo.write(b, 0, n);
             c.disconnect();
             String body = bo.toString("UTF-8").trim();
-            if (body.isEmpty() || body.equals("null")) return true;
-            String id = new JSONObject(body).optString("id", "");
-            if (id.isEmpty() || id.equals(RemoteArm.deviceId(this))) return true;
-            RemoteArm.setArmed(this, false);          // someone else was armed after this phone: give the key up
-            shutDownUnarmed();
-            return false;
+            if (body.isEmpty() || body.equals("null")) return "";
+            return new JSONObject(body).optString("id", "");
         } catch (Throwable e) {
-            return true;
+            return null;
         }
+    }
+
+    /** false only when Firebase says ANOTHER phone holds the key; this phone then gives its key up (and keeps listening for a new keyon). A network error does not block the owner's own phone. */
+    private boolean isHost() {
+        String id = readHostId();
+        if (id == null || id.isEmpty() || id.equals(RemoteArm.deviceId(this))) return true;
+        RemoteArm.setArmed(this, false);
+        publishMetaAsync();
+        return false;
+    }
+
+    /**
+     * Only ONE phone (of all servers) holds the key at any time. Every 10 s:
+     * - another phone took the key -> this one lets go by itself (seen twice in a row, so a claim in progress is not mistaken for a loss);
+     * - this phone was the last key holder but its key is off (it was offline / restarted) and the network is back -> it takes the key again.
+     */
+    private void startHostWatch() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean wasOk = false;
+                int lost = 0;
+                while (!stop) {
+                    try {
+                        String id = readHostId();
+                        if (id != null) {
+                            String me = RemoteArm.deviceId(RemoteService.this);
+                            boolean armed = RemoteArm.isArmed(RemoteService.this);
+                            if (!wasOk && !armed && id.equals(me)) {          // offline -> online: the last holder gets the key back
+                                RemoteArm.setArmed(RemoteService.this, true);
+                                publishMeta();
+                                armed = true;
+                            }
+                            if (armed && !id.isEmpty() && !id.equals(me)) {
+                                if (++lost >= 2) {
+                                    lost = 0;
+                                    RemoteArm.setArmed(RemoteService.this, false);
+                                    prefs.edit().putBoolean("remote", false).apply();
+                                    publishMeta();
+                                }
+                            } else {
+                                lost = 0;
+                                if (armed && id.isEmpty()) claimHostAsync();   // nobody holds it in Firebase: write this phone
+                            }
+                            wasOk = true;
+                        } else {
+                            wasOk = false;
+                        }
+                        Thread.sleep(10000);
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }, "remote-hostwatch");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** Writes this phone as the one and only server phone (retries a few times while the network comes up). */
@@ -319,8 +374,9 @@ public class RemoteService extends Service {
                         ensureToken();
                         JSONObject o = new JSONObject();
                         o.put("id", RemoteArm.deviceId(RemoteService.this));
+                        o.put("sid", ServerPass.sid(RemoteService.this));
                         o.put("at", new JSONObject().put(".sv", "timestamp"));
-                        HttpURLConnection c = (HttpURLConnection) new URL(DB + B() + "/host.json" + authQ()).openConnection();
+                        HttpURLConnection c = (HttpURLConnection) new URL(DB + "/jsserver/host.json" + authQ()).openConnection();
                         c.setRequestMethod("PUT");
                         c.setConnectTimeout(15000);
                         c.setReadTimeout(15000);
