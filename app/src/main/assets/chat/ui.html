@@ -35,6 +35,9 @@
   #dot { width:10px; height:10px; border-radius:50%; background:var(--red); flex:none; box-shadow:0 0 0 2px #0006; }
   #dot.on { background:var(--ok); } #dot.off { background:var(--red); }
   #stxt, #start { display:none !important; }
+  #reconn { display:none; position:fixed; z-index:9; left:50%; transform:translateX(-50%); top:calc(env(safe-area-inset-top) + 56px); max-width:92vw; padding:12px 18px; border:0; border-radius:26px; background:var(--red); color:#fff; font:600 15px/1.3 inherit; box-shadow:0 4px 18px #0008; animation:reconnPulse 1.6s ease-in-out infinite; }
+  #reconn.show { display:block; } #reconn:disabled { opacity:.7; animation:none; }
+  @keyframes reconnPulse { 0%,100% { transform:translateX(-50%) scale(1); } 50% { transform:translateX(-50%) scale(1.05); } }
 
 
   #view { flex:1; min-height:0; display:flex; flex-direction:column; position:relative; }
@@ -307,6 +310,7 @@
   </div>
   <div id="view"></div>
 </div>
+<button id="reconn" type="button">🔄 সংযোগ হচ্ছে না — এখানে চাপুন</button>
 <div id="toast" hidden></div>
 
 <script>
@@ -3192,6 +3196,7 @@ window.addEventListener('pagehide', function () { if (call) endCall(true); });
 var DB = 'https://rasfocus-c746d-default-rtdb.firebaseio.com';
 var KEY = 'AIzaSyBcsyn2COOfawUn0MVvQsM08_FUdlDd8Mw';
 var idToken = null, refreshToken = null, tokenExp = 0, es = null, srv = {}, waitingAfter = null, waitTimer = null, probing = false;
+var offSince = 0, reconnN = 0;
 var srvSeen = false, lastAsk = 0, ASK_GAP = 45000, userStopped = false;   // userStopped: the server was switched off on purpose, do not start it again by itself      // phone state received; start request already sent by itself
 function post(url, body, type) { return fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: body }).then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); }); }
 function ensureToken() {
@@ -3242,11 +3247,13 @@ function check() {
   })();
 }
 function goOnline(u) {
+  offSince = 0; reconnN = 0; var rb = $('reconn'); if (rb) { rb.classList.remove('show'); rb.disabled = false; }
   var fresh = base !== u; base = u; lsSet('tel_last', u); pushSync();
   setStatus('on', 'সার্ভার চালু আছে'); $('start').hidden = true; $('msgline').textContent = '';
   if (fresh || !syncCtl) { startSync(); refresh(); }
 }
 function goOffline() {
+  if (!offSince) offSince = Date.now();
   if (base) { base = null; startSync(); }
   setStatus('off', 'সার্ভার বন্ধ'); $('start').hidden = false;
   if (waitingAfter !== null) return;
@@ -3372,6 +3379,35 @@ function askStart(manual) {                           // sent ONLY when the serv
       waitTimer = setTimeout(function () { waitingAfter = null; $('go').disabled = false; setStatus('off', 'ফোন সাড়া দিচ্ছে না'); toast('ফোনে "দূর থেকে চালু" অন আছে কিনা আর PIN ঠিক কিনা দেখুন।'); }, 100000);
     }).catch(function (e) { waitingAfter = null; $('go').disabled = false; setStatus('off', 'সার্ভার বন্ধ'); toast('অনুরোধ পাঠানো যায়নি (' + e.message + ')'); });
   });
+}
+
+/* auto reconnect: while the phone is not reachable the page itself asks it to connect every 2 s (no waiting for a click);
+   if it is still not connected after 6 s a big button shows, one tap sends the request at once */
+function reconnectNow(manual) {
+  if (!REMOTE || base) return;
+  var pin = ($('rpin').value || lsGet('tel_pin') || '').trim();
+  if (pin.length < 4) { $('rpin').value = ''; promptPin(); return; }
+  $('rpin').value = pin;
+  if (manual) { clearTimeout(waitTimer); waitingAfter = null; userStopped = false; $('go').disabled = false; }
+  lastAsk = 0; reconnN++;
+  if (srv.url) check();
+  askStart(manual === true);
+}
+function autoReconnect() {
+  var rb = $('reconn');
+  if (!REMOTE || base) { if (rb) rb.classList.remove('show'); return; }
+  var now = Date.now();
+  if (!offSince) offSince = now;
+  if (rb && srvSeen && now - offSince > 6000 && navigator.onLine !== false) rb.classList.add('show');
+  if (!srvSeen || userStopped || srv.state === 'stopped' || waitingAfter !== null || probing) return;
+  if (navigator.onLine === false || now - lastAsk < 2000) return;
+  if (srv.state === 'starting' && now - (+srv.at || 0) < 60000) return;      // the phone is already bringing the server up
+  if ((($('rpin').value || lsGet('tel_pin') || '').trim()).length < 4) return;  // no PIN yet: the button / dialog asks for it
+  reconnectNow(false);
+}
+if (REMOTE) {
+  setInterval(autoReconnect, 2000);
+  $('reconn').onclick = function () { var b = this; b.disabled = true; setTimeout(function () { b.disabled = false; }, 4000); toast('ফোনকে সংযোগ করতে বলা হচ্ছে…'); reconnectNow(true); };
 }
 
 /* ============================== web push (web page only; the app has its own PushService) ============================== */
