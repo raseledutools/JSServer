@@ -827,6 +827,8 @@ function renderHome() {
   var clear = ib('close', 'Clear', function () { search.value = query = ''; fill(); });
   var list = h('div', { class: 'scroll home' }), nav = h('nav', { class: 'nav' }), fab = h('button', { type: 'button', class: 'fab' });
   search.oninput = function () { query = search.value; fill(); };
+  var ttN = 0, ttT = 0;                                      // tap the "Telephone" title 3 times: server control window (asks the server password)
+  title.onclick = function () { var n = Date.now(); ttN = n - ttT < 700 ? ttN + 1 : 1; ttT = n; if (ttN >= 3) { ttN = 0; ctlOpen(); } };
   view.append(
     h('div', { class: 'top' }, showArchived ? ib('back', 'Back', back) : null, title, ib('more', 'Menu', homeMenu)),
     h('div', { class: 'search' }, icon('search'), search, clear), list, nav, fab);
@@ -1015,9 +1017,9 @@ function homeMenu() {
     askText('Your name', u.name || '', 'Save', function (v) { lsSet('chatName', v); act('profile', { name: v }, 'Saved'); });
   });
   if (REMOTE && S.owner) {                                   // server on / off / + CCTV: only the controller (owner) sees these
-    d.btn('🖥  শুধু সার্ভার চালু (CCTV বন্ধ)', 'ghost', function () { ctlMode('server'); });
-    d.btn('⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)', 'ghost', function () { ctlMode('off'); });
-    d.btn('🖥📹  সার্ভার + CCTV দুটোই চালু', 'ghost', function () { ctlMode('both'); });
+    d.btn('🖥  শুধু সার্ভার চালু (CCTV বন্ধ)' + ctlMark('server'), 'ghost', function () { ctlMode('server'); });
+    d.btn('⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)' + ctlMark('off'), 'ghost', function () { ctlMode('off'); });
+    d.btn('🖥📹  সার্ভার + CCTV দুটোই চালু' + ctlMark('both'), 'ghost', function () { ctlMode('both'); });
   }
   d.btn('🔄  Refresh', 'ghost', function () { S.rev = 0; if (REMOTE) check(); kick(); });
   if (window.JSApp && JSApp.checkUpdate) d.btn('⬆  আপডেট খুঁজুন (' + (JSApp.appVersion ? JSApp.appVersion() : '') + ')', 'ghost', function () { toast('নতুন সংস্করণ খোঁজা হচ্ছে…'); JSApp.checkUpdate(); });
@@ -3247,12 +3249,14 @@ function check() {
   })();
 }
 function goOnline(u) {
+  ctlRefresh();
   offSince = 0; reconnN = 0; var rb = $('reconn'); if (rb) { rb.classList.remove('show'); rb.disabled = false; }
   var fresh = base !== u; base = u; lsSet('tel_last', u); pushSync();
   setStatus('on', 'সার্ভার চালু আছে'); $('start').hidden = true; $('msgline').textContent = '';
   if (fresh || !syncCtl) { startSync(); refresh(); }
 }
 function goOffline() {
+  ctlSt = 'off';
   if (!offSince) offSince = Date.now();
   if (base) { base = null; startSync(); }
   setStatus('off', 'সার্ভার বন্ধ'); $('start').hidden = false;
@@ -3338,8 +3342,44 @@ function stopRemote() {                                // the controller switche
     if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'বন্ধ করুন', send);
   }).btn('Cancel', 'outline', function () {});
 }
-function ctlMode(cmd) {
-  if (!S.owner) { toast('শুধু মালিক (Controller) পারবেন'); return; }                               // controller: server / CCTV mode from anywhere (through Firebase, same PIN as start / stop)
+/* control state: server off / server only / server + CCTV (shown with a tick in the menu and in the control window) */
+var ctlSt = '';
+function ctlMark(c) { return ctlSt === c ? '   ✅ এখন এটা' : ''; }
+function ctlRefresh(cb) {
+  if (!REMOTE) return cb && cb();
+  if (!base) { ctlSt = 'off'; return cb && cb(); }
+  var ac = new AbortController(), to = setTimeout(function () { ac.abort(); }, 6000);
+  fetch(base + '/tel/cam/info', { headers: token && token !== 'offline' ? { Authorization: 'Bearer ' + token } : {}, cache: 'no-store', signal: ac.signal })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (j) { clearTimeout(to); ctlSt = j ? (j.on ? 'both' : 'server') : 'on?'; if (cb) cb(); })
+    .catch(function () { clearTimeout(to); ctlSt = base ? 'on?' : 'off'; if (cb) cb(); });
+}
+function ctlText() {
+  return { off: '⏻ সার্ভার এখন বন্ধ', server: '🖥 সার্ভার চালু · CCTV বন্ধ', both: '🖥📹 সার্ভার + CCTV দুটোই চালু', 'on?': '🖥 সার্ভার চালু (CCTV এর অবস্থা জানা যায়নি)' }[ctlSt] || 'অবস্থা দেখা হচ্ছে…';
+}
+function ctlOpen() {
+  if (!REMOTE) { toast('এই পেজ থেকে কন্ট্রোল করা যায় না'); return; }
+  pinDialog('🎛 সার্ভার কন্ট্রোল', 'খুলুন', function (pin) { ctlWindow(pin); });
+}
+function ctlWindow(pin) {                                    // any person who knows the server password can switch the server / CCTV from here
+  var d = dialog('🎛 সার্ভার কন্ট্রোল', 'সার্ভারের পাসওয়ার্ড জানা যে কেউ এখান থেকে নিয়ন্ত্রণ করতে পারবে। ভুল পাসওয়ার্ড হলে ফোন কিছুই করবে না।');
+  var st = h('div', { class: 'sub', text: ctlText() }), bs = {};
+  d.add(st);
+  [['server', '🖥  শুধু সার্ভার চালু (CCTV বন্ধ)'], ['off', '⏻  সার্ভার বন্ধ (CCTV-ও বন্ধ)'], ['both', '🖥📹  সার্ভার + CCTV দুটোই চালু']].forEach(function (a) {
+    bs[a[0]] = h('button', { type: 'button', class: 'b-ghost', text: a[1], onclick: function () { ctlMode(a[0], pin); } });
+    d.add(bs[a[0]]);
+  });
+  d.btn('বন্ধ করুন', 'outline', function () {});
+  function paint() {
+    st.textContent = ctlText();
+    Object.keys(bs).forEach(function (k) { bs[k].textContent = bs[k].textContent.replace(/\s+✅ এখন এটা$/, '') + ctlMark(k); });
+  }
+  paint();
+  var t = setInterval(function () { if (!d.box.isConnected) return clearInterval(t); ctlRefresh(paint); }, 3000);
+  ctlRefresh(paint);
+}
+function ctlMode(cmd, pinOv) {
+  if (!S.owner && !pinOv) { toast('শুধু মালিক (Controller) পারবেন'); return; }                               // controller: server / CCTV mode from anywhere (through Firebase, same PIN as start / stop)
   var T = { off: ['সার্ভার বন্ধ করবেন?', 'চ্যাট আর CC Camera সব বন্ধ হয়ে যাবে। আবার চালু করতে সেটিং থেকে বা পেজের ডটে চাপুন।', 'ফোনকে সার্ভার ও CCTV বন্ধ করতে বলা হয়েছে'],
             server: ['শুধু সার্ভার চালু', 'সার্ভার চালু থাকবে, CCTV বন্ধ থাকবে।', 'ফোনকে শুধু সার্ভার চালু রাখতে বলা হয়েছে'],
             both: ['সার্ভার + CCTV চালু', 'সার্ভার চালু হবে, তারপর CC Camera চালু হবে।', 'ফোনকে সার্ভার ও CCTV চালু করতে বলা হয়েছে'] }[cmd];
@@ -3355,7 +3395,7 @@ function ctlMode(cmd) {
       if (cmd !== 'off' && wasOff) waitTimer = setTimeout(function () { waitingAfter = null; setStatus('off', 'ফোন সাড়া দিচ্ছে না'); toast('ফোনে "দূর থেকে চালু" অন আছে কিনা আর PIN ঠিক কিনা দেখুন।'); }, 100000);
     }).catch(function (e) { userStopped = false; waitingAfter = null; setStatus(base ? 'on' : 'off', base ? 'সার্ভার চালু আছে' : 'সার্ভার বন্ধ'); toast('অনুরোধ পাঠানো যায়নি (' + e.message + ')'); });
   };
-  var go = function () { var pin = (lsGet('tel_pin') || '').trim(); if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'পাঠান', send); };
+  var go = function () { var pin = (pinOv || lsGet('tel_pin') || '').trim(); if (pin.length >= 4) send(pin); else pinDialog('সার্ভার PIN', 'পাঠান', send); };
   if (cmd === 'off') dialog(T[0], T[1]).btn('⏻  সার্ভার বন্ধ করুন', 'primary', go).btn('Cancel', 'outline', function () {});
   else go();
 }
@@ -3407,6 +3447,7 @@ function autoReconnect() {
 }
 if (REMOTE) {
   setInterval(autoReconnect, 2000);
+  setInterval(ctlRefresh, 5000);
   $('reconn').onclick = function () { var b = this; b.disabled = true; setTimeout(function () { b.disabled = false; }, 4000); toast('ফোনকে সংযোগ করতে বলা হচ্ছে…'); reconnectNow(true); };
 }
 

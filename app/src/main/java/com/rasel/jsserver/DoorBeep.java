@@ -67,16 +67,16 @@ final class DoorBeep {
 
     /** "ding" (high) then "dong" (lower), each ringing out like a bell. */
     private static short[] build() {
-        short[] out = new short[RATE * 17 / 10];                          // 1.7 s
-        add(out, 0, RATE * 6 / 10, 1318.5);                               // ding: E6
-        add(out, RATE / 2, out.length - RATE / 2, 1046.5);                // dong: C6
+        short[] out = new short[RATE * 9 / 10];                           // 0.9 s
+        add(out, 0, RATE * 35 / 100, 1318.5);                            // ding: E6
+        add(out, RATE * 3 / 10, out.length - RATE * 3 / 10, 1046.5);     // dong: C6
         return out;
     }
 
     private static void add(short[] out, int from, int len, double hz) {
         for (int i = 0; i < len && from + i < out.length; i++) {
             double s = (double) i / RATE;
-            double env = Math.min(1, s / 0.005) * Math.exp(-1.6 * s) * Math.min(1, (len - i) / (RATE * 0.05));
+            double env = Math.min(1, s / 0.005) * Math.exp(-3.2 * s) * Math.min(1, (len - i) / (RATE * 0.05));
             double w = Math.sin(2 * Math.PI * hz * s) + 0.5 * Math.sin(4 * Math.PI * hz * s) + 0.25 * Math.sin(6 * Math.PI * hz * s);
             double v = out[from + i] / 32767.0 + Math.tanh(2.5 * w) * env;      // driven hard: a phone speaker carries it farther
             out[from + i] = (short) (Math.max(-1, Math.min(1, v)) * 32767);
