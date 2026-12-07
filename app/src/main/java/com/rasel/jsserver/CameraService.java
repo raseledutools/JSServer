@@ -120,7 +120,12 @@ public class CameraService extends Service {
     private volatile long peopleCacheAt = 0;
     private volatile org.json.JSONArray peopleCache = null;   // last named / allowed list that was read from the chat server
     private volatile long lastKnownPost = 0;
-    private volatile boolean offlineWork = false, offlineSiren = true;   // "offline work": when the internet is away the siren rings on this phone (people only)
+    private volatile boolean offlineWork = false, offlineSiren = true, offlineVoice = true, offlineLight = true, offlineChime = true;
+    private boolean off() { return offlineWork && !NetWatch.up; }                     // the internet is away and the owner uses offline work
+    private boolean voiceOn() { return voiceWarn || (off() && offlineVoice); }         // offline switches: ON = done while offline, OFF = the normal setting decides
+    private boolean torchWanted() { return motionTorchWanted || (off() && offlineLight); }
+    private boolean chimeOn() { return doorBeepOn || (off() && offlineChime); }
+    //   // "offline work": when the internet is away the siren rings on this phone (people only)
     private volatile long lastLocalSirenAt = 0;
     private final NetWatch.Listener netListener = new NetWatch.Listener() {
         @Override public void onDown() { }                                   // nothing to do: CctvRecorder keeps recording and keeps its files, the siren rings here
@@ -543,13 +548,16 @@ public class CameraService extends Service {
         clipOn = j.optBoolean("clip", false);
         offlineWork = j.optBoolean("offlineWork", false);
         offlineSiren = j.optBoolean("offlineSiren", true);
+        offlineVoice = j.optBoolean("offlineVoice", true);
+        offlineLight = j.optBoolean("offlineLight", true);
+        offlineChime = j.optBoolean("offlineChime", true);
         NetWatch.enable(getApplicationContext(), offlineWork, netListener);
         devWarn = j.optBoolean("devWarn", false);
         gapMs = Math.max(10, Math.min(600, j.optInt("motionGap", 60))) * 1000L;
         stranger = j.optBoolean("stranger", false);
         voiceWarn = j.optBoolean("voice", false);
         voiceText = j.optString("voiceText", "");
-        if (voiceWarn && !safe) VoiceWarn.prepare(getApplicationContext());
+        if ((voiceWarn || (offlineWork && offlineVoice)) && !safe) VoiceWarn.prepare(getApplicationContext());
         lineCross = j.optBoolean("lineCross", false);
         lineLR = !"rl".equals(j.optString("lineDir", "lr"));
         loiter = j.optBoolean("loiter", false);
@@ -576,7 +584,7 @@ public class CameraService extends Service {
         motionPhoto = j.optBoolean("motionPhoto", true);
         if (safe) {                                   // battery safe mode: 'person -> photo (+ clip)'; the extras are owner options (sf*)
             voiceWarn = j.optBoolean("sfVoice", false);
-            if (voiceWarn) VoiceWarn.prepare(getApplicationContext());
+            if (voiceWarn || (offlineWork && offlineVoice)) VoiceWarn.prepare(getApplicationContext());
             motionTorchWanted = j.optBoolean("sfFlash", false);
             photoBox = j.optBoolean("sfBox", false);
             clipOn = j.optBoolean("sfClip", true);
@@ -588,7 +596,7 @@ public class CameraService extends Service {
             motionDet.setEnabled(detActive());
             on = true;
         }
-        if ((!on || !motionTorchWanted) && motionTorchActive) {          // switched off from the controller while the light is on
+        if ((!on || !torchWanted()) && motionTorchActive) {          // switched off from the controller while the light is on
             motionTorchActive = false;
             JSONObject lc = lastCfg;
             if (lc != null) { final JSONObject f = lc; new Thread(() -> applyCfg(f), "cc-motion-off").start(); }
@@ -961,7 +969,7 @@ public class CameraService extends Service {
         if (stopped || paused) return;
         boolean dark = night || motionDet.meanLuma() < 55;
         RtcCamera rcam = rtcCam;
-        boolean lightPossible = motionTorchWanted && (rtcMode ? (rcam != null && !rcam.isFront()) : jpegFlash);
+        boolean lightPossible = torchWanted() && (rtcMode ? (rcam != null && !rcam.isFront()) : jpegFlash);
         boolean lightJustOn = false;
         if (!scan && dark && lightPossible && !motionTorchActive && SystemClock.elapsedRealtime() - torchOffAt > 10000) {
             motionTorchActive = true;                                    // light before the photo
@@ -1036,8 +1044,8 @@ public class CameraService extends Service {
                     return;                                              // a cat, a shadow, a curtain ...: no alarm
                 }
             }
-            if (n > 0 && doorBeepOn && beepConfirmed(personDet.lastMaxScore(), pm)) DoorBeep.play(getApplicationContext());          // chime at once for a clear person (a doubtful hit must repeat): before the face wait, photo and upload
-            if (n > 0 && voiceWarn) earlyVoice(n);                      // speak NOW; the best-photo wait below no longer delays the voice
+            if (n > 0 && chimeOn() && beepConfirmed(personDet.lastMaxScore(), pm)) DoorBeep.play(getApplicationContext());          // chime at once for a clear person (a doubtful hit must repeat): before the face wait, photo and upload
+            if (n > 0 && voiceOn()) earlyVoice(n);                      // speak NOW; the best-photo wait below no longer delays the voice
             if (n > 0 && !personDet.faceUnavailable()) {                 // best shot: a picture with the face if one comes in ~2.5 s, else the big-body-part one
                 boolean face = personDet.hasFace(bmp, dark);
                 long wEnd = SystemClock.elapsedRealtime() + (safe && sfFast ? 300 : 1000);   // safe + fast: send sooner (the photo is always the full frame, never cropped)
@@ -1103,7 +1111,7 @@ public class CameraService extends Service {
                 }
             }
         }
-        if (voiceWarn && people > 0 && !known) VoiceWarn.speak(getApplicationContext(), voiceText);   // loud Bangla warning from this phone (recording goes on as usual)
+        if (voiceOn() && people > 0 && !known) VoiceWarn.speak(getApplicationContext(), voiceText, off());   // loud Bangla warning from this phone (recording goes on as usual)
         final long now = SystemClock.elapsedRealtime();
         lastMotionAt = now;                                              // keeps the light on while the person is there
         if (crossed) { kind = "cross"; txt = "🚶 কেউ লাইন পার হয়েছে (" + (lineLR ? "বাম→ডান" : "ডান→বাম") + ")"; }
@@ -1111,7 +1119,7 @@ public class CameraService extends Service {
             lastMotionPost = now;
             byte[] jpg = motionPhoto ? jpegOf(bmp, dark) : null;
             // plain movement (no person seen: a curtain, hanging clothes, a shadow ...) never chimes: the chime is for people only
-            final byte[] keepJ = doorBeepOn && people > 0 ? (jpg != null ? jpg : (bmp != null ? jpegOf(bmp, dark, false) : null)) : null;   // kept on this phone
+            final byte[] keepJ = chimeOn() && people > 0 ? (jpg != null ? jpg : (bmp != null ? jpegOf(bmp, dark, false) : null)) : null;   // kept on this phone
             final Context kctx = getApplicationContext();
             final byte[] fj = jpg; final int fp = people; final String fn = names; final java.util.List<float[]> fe = jpg != null ? embs : null; final int fport = port;
             final String fk = kind, ft = txt;
@@ -1122,7 +1130,7 @@ public class CameraService extends Service {
             new Thread(() -> { if (keepJ != null) EntryPhotos.save(kctx, keepJ); postAlert(fport, fp, fj, fn, fe, fk, ft); }, "cc-alert").start();   // upload does not hold up the next look
             if (!known) afterAlert(dark);                                // an allowed person: one photo is enough
         }
-        if (motionTorchWanted && !motionTorchActive && now - torchOffAt > 10000) {
+        if (torchWanted() && !motionTorchActive && now - torchOffAt > 10000) {
             motionTorchActive = true;
             torchOnAt = now;
             final JSONObject lc = lastCfg;
@@ -1245,7 +1253,7 @@ public class CameraService extends Service {
                 }
                 if (best != null && best.optBoolean("a", false)) allowed++;
             }
-            if (allowed < n) VoiceWarn.speak(getApplicationContext(), voiceText);
+            if (allowed < n) VoiceWarn.speak(getApplicationContext(), voiceText, off());
         } catch (Throwable ignored) { }
     }
 

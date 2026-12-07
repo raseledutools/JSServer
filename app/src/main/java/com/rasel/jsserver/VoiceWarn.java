@@ -30,6 +30,7 @@ final class VoiceWarn {
     private static AudioManager am;
     private static Context app;
     private static String mine = "";
+    private static boolean offlineNow = false, offVoiceSet = false;
 
     private VoiceWarn() { }
 
@@ -40,7 +41,13 @@ final class VoiceWarn {
     }
 
     /** custom = the sentence the owner wrote in the controller's CCTV settings (empty = the built-in warnings). */
-    static synchronized void speak(Context c, String custom) {
+    static void speak(Context c, String custom) {
+        speak(c, custom, false);
+    }
+
+    /** offline = the internet is away: only a voice that is installed on the phone is used (a network voice would stay silent). */
+    static synchronized void speak(Context c, String custom, boolean offline) {
+        offlineNow = offline;
         long now = SystemClock.elapsedRealtime();
         if (now - lastAt < GAP_MS) return;
         lastAt = now;
@@ -86,13 +93,44 @@ final class VoiceWarn {
     private static void say() {
         try {
             boostVolume();
-            String t = bn ? BN[idx++ % BN.length] : EN;
-            if (mine.length() > 0 && (bn || !mine.matches(".*[\\u0980-\\u09FF].*"))) t = mine;   // own words (Bangla text needs a Bangla voice)
+            boolean b = bn;
+            if (offlineNow) {
+                b = pickOffline();
+                offVoiceSet = true;
+            } else if (offVoiceSet) {                                   // back online: the normal voice again
+                offVoiceSet = false;
+                bn = setLang(new Locale("bn", "BD")) || setLang(new Locale("bn", "IN"));
+                if (!bn) setLang(Locale.US);
+                b = bn;
+            }
+            String t = b ? BN[idx++ % BN.length] : EN;
+            if (mine.length() > 0 && (b || !mine.matches(".*[\\u0980-\\u09FF].*"))) t = mine;   // own words (Bangla text needs a Bangla voice)
             tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "vw1");
             tts.speak(t, TextToSpeech.QUEUE_ADD, null, "vw2");      // said twice, so it is heard even when the first words are missed
         } catch (Throwable e) {
             restoreVolume();
         }
+    }
+
+    /** Chooses an installed voice (needs no internet): Bangla if there is one, else English. true = Bangla. */
+    private static boolean pickOffline() {
+        try {
+            java.util.Set<android.speech.tts.Voice> vs = tts.getVoices();
+            android.speech.tts.Voice bnV = null, enV = null;
+            if (vs != null) {
+                for (android.speech.tts.Voice v : vs) {
+                    if (v.isNetworkConnectionRequired()) continue;
+                    java.util.Set<String> f = v.getFeatures();
+                    if (f != null && f.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue;
+                    String lang = v.getLocale().getLanguage();
+                    if ("bn".equals(lang) && bnV == null) bnV = v;
+                    else if ("en".equals(lang) && enV == null) enV = v;
+                }
+            }
+            if (bnV != null) { tts.setVoice(bnV); return true; }
+            if (enV != null) tts.setVoice(enV);
+        } catch (Throwable ignored) { }
+        return false;
     }
 
     private static void boostVolume() {

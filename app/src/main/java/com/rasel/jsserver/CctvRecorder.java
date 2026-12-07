@@ -65,6 +65,7 @@ final class CctvRecorder implements VideoSink {
     private static volatile CctvRecorder current;                       // the running recorder (for NetWatch: internet is back, send now)
     private static volatile int dropped = 0;                            // old recordings deleted because the offline storage limit was reached
     private volatile boolean cfgOffline = false;                        // "offline work": keep recording and keep the files while the internet is away
+    private volatile boolean cfgOffRec = true, cfgOffHold = true;       // offline: keep recording whatever the schedule says / keep the files here until the internet is back
     private volatile int cfgCapGB = 5;                                  // ... up to this many GB
 
     private final Context app;
@@ -130,12 +131,14 @@ final class CctvRecorder implements VideoSink {
         cfgWifi = j.optBoolean("upWifi", true);
         cfgCharging = j.optBoolean("upCharging", false);
         cfgOffline = j.optBoolean("offlineWork", false);
+        cfgOffRec = j.optBoolean("offlineRecord", true);
+        cfgOffHold = j.optBoolean("offlineHold", true);
         cfgCapGB = Math.max(1, Math.min(64, j.optInt("offlineCapGB", 5)));
     }
 
     /** Recording is on, and (when a schedule is set) the phone clock is inside the window. */
     private boolean shouldRecord() {
-        if (cfgOffline && !NetWatch.up) return true;                // internet away: record whatever the schedule says, nothing may be missed
+        if (cfgOffline && cfgOffRec && !NetWatch.up) return true;   // internet away: record whatever the schedule says, nothing may be missed
         if (!cfgReady || !cfgRec) return false;
         if (!cfgSched) return true;
         Calendar c = Calendar.getInstance();
@@ -147,7 +150,7 @@ final class CctvRecorder implements VideoSink {
 
     /** Upload conditions: Wi-Fi (not metered) and / or charging, as set by the owner. */
     private boolean uploadAllowed() {
-        if (cfgOffline && !NetWatch.up) return false;               // internet away: the files stay on this phone, NetWatch wakes the upload when it is back
+        if (cfgOffline && cfgOffHold && !NetWatch.up) return false; // internet away: the files stay on this phone, NetWatch wakes the upload when it is back
         try {
             if (cfgWifi) {
                 ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
