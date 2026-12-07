@@ -119,7 +119,13 @@ public class CameraService extends Service {
     private volatile boolean voiceWarn = false;               // the camera phone itself speaks a loud Bangla warning for a person who is not allowed
     private volatile long peopleCacheAt = 0;
     private volatile org.json.JSONArray peopleCache = null;   // last named / allowed list that was read from the chat server
-    private volatile long lastKnownPost = 0;              // last quiet photo of an allowed person
+    private volatile long lastKnownPost = 0;
+    private volatile boolean offlineWork = false, offlineSiren = true;   // "offline work": when the internet is away the siren rings on this phone (people only)
+    private volatile long lastLocalSirenAt = 0;
+    private final NetWatch.Listener netListener = new NetWatch.Listener() {
+        @Override public void onDown() { }                                   // nothing to do: CctvRecorder keeps recording and keeps its files, the siren rings here
+        @Override public void onUp(long downMs, int detections) { backOnline(downMs, detections); }
+    };              // last quiet photo of an allowed person
     private volatile boolean torchWantedNow = false;
     private long lastMotionPost = 0;
     private Thread motionThread;
@@ -535,6 +541,9 @@ public class CameraService extends Service {
         photoBox = j.optBoolean("photoBox", false);
         photoMulti = j.optBoolean("photoMulti", false);
         clipOn = j.optBoolean("clip", false);
+        offlineWork = j.optBoolean("offlineWork", false);
+        offlineSiren = j.optBoolean("offlineSiren", true);
+        NetWatch.enable(getApplicationContext(), offlineWork, netListener);
         devWarn = j.optBoolean("devWarn", false);
         gapMs = Math.max(10, Math.min(600, j.optInt("motionGap", 60))) * 1000L;
         stranger = j.optBoolean("stranger", false);
@@ -787,6 +796,29 @@ public class CameraService extends Service {
             wifiState = wifi;
         } catch (Throwable ignored) {
         }
+    }
+
+    /** The internet is back: the Drive queue forgets its waiting times, held recordings go out now, and the CCTV group gets one summary. */
+    private void backOnline(long downMs, int detections) {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:" + portOr(port) + "/tel/cam/netup").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(4000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.getOutputStream().close();
+            c.getResponseCode();
+            c.disconnect();
+        } catch (Throwable ignored) {
+        }
+        CctvRecorder.netBack();
+        int waiting = CctvRecorder.waitingCount(getApplicationContext()), gone = CctvRecorder.takeDropped();
+        java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US);
+        long now = System.currentTimeMillis();
+        sysWarn("📶 নেট ফিরেছে (ছিল না " + f.format(new java.util.Date(now - downMs)) + "–" + f.format(new java.util.Date(now)) + ")"
+                + (detections > 0 ? ", " + detections + "বার মানুষ ধরা পড়েছিল" : "")
+                + (waiting > 0 ? " · " + waiting + "টি ভিডিও আপলোড হচ্ছে" : "")
+                + (gone > 0 ? " · জায়গার সীমা পূর্ণ হওয়ায় " + gone + "টি পুরনো ভিডিও মুছে গেছে" : ""));
     }
 
     private void sysWarn(final String text) {
@@ -1083,6 +1115,10 @@ public class CameraService extends Service {
             final Context kctx = getApplicationContext();
             final byte[] fj = jpg; final int fp = people; final String fn = names; final java.util.List<float[]> fe = jpg != null ? embs : null; final int fport = port;
             final String fk = kind, ft = txt;
+            if (offlineWork && !NetWatch.up && people > 0) {                 // nobody can be told now: count it, and ring here (not for an allowed person)
+                NetWatch.missed++;
+                if (offlineSiren && !known && now - lastLocalSirenAt > 30000) { lastLocalSirenAt = now; Siren.startLocal(getApplicationContext(), 20000L); }
+            }
             new Thread(() -> { if (keepJ != null) EntryPhotos.save(kctx, keepJ); postAlert(fport, fp, fj, fn, fe, fk, ft); }, "cc-alert").start();   // upload does not hold up the next look
             if (!known) afterAlert(dark);                                // an allowed person: one photo is enough
         }
@@ -2201,6 +2237,7 @@ public class CameraService extends Service {
         try { if (motionThread != null) motionThread.interrupt(); } catch (Throwable ignored) { }
         try { if (personThread != null) personThread.interrupt(); } catch (Throwable ignored) { }
         try { if (clipThread != null) clipThread.interrupt(); } catch (Throwable ignored) { }
+        NetWatch.enable(getApplicationContext(), false, null);
         try { if (safeThread != null) safeThread.interrupt(); } catch (Throwable ignored) { }
         synchronized (safeWake) { safeWake.notifyAll(); }
         try { motionExec.shutdownNow(); } catch (Throwable ignored) { }

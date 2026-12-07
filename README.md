@@ -108,3 +108,12 @@ Server পেজের সেটিংসে দুটো আলাদা টগ
 - **স্ক্রিন শেয়ার**: চাপলে Android নিজে \"স্ক্রিন রেকর্ড/কাস্ট\" অনুমতি চায় (একবার ফোনেই দিতে হয়)। তারপর অন্য অ্যাপ, হোম স্ক্রিন সহ পুরো স্ক্রিন Controller লাইভ দেখে (`ScreenShareService`, ছবি শুধু কেউ দেখলে তৈরি হয়)।
 - **Controller কে ইনপুট দিতে দিন**: টাচ, সোয়াইপ, লং-প্রেস, টাইপ, Back/Home/Recents/Notification/Lock। এর জন্য Accessibility → \"JS Server Remote Control\" একবার চালু করতে হয় (`ControlAccessibilityService`)।
 Controller: Telephone মেনু (⋮) → \"🖥 ফোন কন্ট্রোল\" (শুধু মালিক)। এন্ডপয়েন্ট: `/tel/scr/info`, `/tel/scr/frame`, `/tel/scr/input` (মালিক), আর `/tel/scr/push|state|poll` (শুধু 127.0.0.1)। ফোনের টগল বন্ধ থাকলে সার্ভার ও অ্যাপ দুই জায়গাতেই ইনপুট ফেলে দেয়। `ui.html` বদলেছে, তাই `raseledutools.github.io/telephone/index.html` এও কপি করুন।
+
+## Offline work (camera phone keeps working without internet)
+
+Switch **অফলাইন ওয়ার্ক** in the CCTV settings (set it before the internet goes, nobody can change it while the phone is cut off). WebRTC mode.
+
+- `NetWatch` checks real internet access (Google "204" page, two misses = down). While it is down: recording goes on whatever the schedule says, finished videos stay in the phone's `cctv` folder (not handed to the chat server), a person alert rings the siren on the camera phone itself for 20 s (switch: `offlineSiren`, not for allowed people).
+- Storage limit `offlineCapGB` (2 / 5 / 10 / 20 GB): when the pile is bigger the oldest videos are deleted first.
+- When the internet is back: the Drive queue forgets its waiting times (`/tel/cam/netup`), the held videos upload at once (oldest first, still honouring the Wi-Fi / charging switches), they land in the CCTV group and the Drive queue removes the phone copies. One summary message goes to the group (how long it was away, how many person alerts, videos uploading, videos dropped for the limit).
+- Not possible: live view and notifications to the controllers while the camera phone has no internet.

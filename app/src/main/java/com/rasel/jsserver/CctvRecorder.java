@@ -62,6 +62,10 @@ final class CctvRecorder implements VideoSink {
     private static final long MIN_FREE_BYTES = 500L * 1024 * 1024;      // below this the oldest recordings on the phone are deleted
     private static final Object UP_LOCK = new Object();
     private static volatile String uploadingName = "";                  // the file being sent now: never deleted to make room
+    private static volatile CctvRecorder current;                       // the running recorder (for NetWatch: internet is back, send now)
+    private static volatile int dropped = 0;                            // old recordings deleted because the offline storage limit was reached
+    private volatile boolean cfgOffline = false;                        // "offline work": keep recording and keep the files while the internet is away
+    private volatile int cfgCapGB = 5;                                  // ... up to this many GB
 
     private final Context app;
     private final File dir;
@@ -125,10 +129,13 @@ final class CctvRecorder implements VideoSink {
         schedTo = minutes(j.optString("to", "06:00"), 6 * 60);
         cfgWifi = j.optBoolean("upWifi", true);
         cfgCharging = j.optBoolean("upCharging", false);
+        cfgOffline = j.optBoolean("offlineWork", false);
+        cfgCapGB = Math.max(1, Math.min(64, j.optInt("offlineCapGB", 5)));
     }
 
     /** Recording is on, and (when a schedule is set) the phone clock is inside the window. */
     private boolean shouldRecord() {
+        if (cfgOffline && !NetWatch.up) return true;                // internet away: record whatever the schedule says, nothing may be missed
         if (!cfgReady || !cfgRec) return false;
         if (!cfgSched) return true;
         Calendar c = Calendar.getInstance();
@@ -140,6 +147,7 @@ final class CctvRecorder implements VideoSink {
 
     /** Upload conditions: Wi-Fi (not metered) and / or charging, as set by the owner. */
     private boolean uploadAllowed() {
+        if (cfgOffline && !NetWatch.up) return false;               // internet away: the files stay on this phone, NetWatch wakes the upload when it is back
         try {
             if (cfgWifi) {
                 ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -159,6 +167,21 @@ final class CctvRecorder implements VideoSink {
 
     /** Phone storage low: delete the oldest recordings (not the one being sent) until there is room again. */
     private void ensureSpace() {
+        if (cfgOffline) {                                           // the owner's limit for what may pile up on the phone: oldest go first
+            long cap = cfgCapGB * 1024L * 1024L * 1024L;
+            File[] mp = dir.listFiles((d, n) -> n.endsWith(".mp4"));
+            if (mp != null) {
+                Arrays.sort(mp);
+                long total = 0;
+                for (File f : mp) total += f.length();
+                for (File f : mp) {
+                    if (total <= cap) break;
+                    if (f.getName().equals(uploadingName)) continue;
+                    total -= f.length();
+                    if (f.delete()) dropped++;
+                }
+            }
+        }
         if (dir.getUsableSpace() >= MIN_FREE_BYTES) return;
         File[] old = dir.listFiles((d, n) -> n.endsWith(".mp4") || n.endsWith(".bad"));
         if (old != null) {
@@ -173,6 +196,7 @@ final class CctvRecorder implements VideoSink {
     }
 
     void start() {
+        current = this;
         dir.mkdirs();
         File[] old = dir.listFiles((d, n) -> n.endsWith(".part"));        // unfinished files of a crashed run cannot be played
         if (old != null) for (File f : old) f.delete();
@@ -187,6 +211,7 @@ final class CctvRecorder implements VideoSink {
     void stop() {
         if (stopped) return;
         stopped = true;
+        if (current == this) current = null;
         try { if (uploader != null) uploader.interrupt(); } catch (Throwable ignored) { }
         Handler h = handler;
         if (h != null) {
@@ -503,6 +528,29 @@ final class CctvRecorder implements VideoSink {
             if (stopped) return;
             wait = uploadAll() ? UPLOAD_EVERY_MS : RETRY_MS;
         }
+    }
+
+    /** The internet is back (NetWatch): send the held recordings now, not at the next look-around. */
+    static void netBack() {
+        CctvRecorder r = current;
+        if (r != null) r.kickUpload();
+    }
+
+    /** How many finished recordings wait on this phone. */
+    static int waitingCount(Context c) {
+        try {
+            File[] f = new File(c.getFilesDir(), "cctv").listFiles((d, n) -> n.endsWith(".mp4"));
+            return f == null ? 0 : f.length;
+        } catch (Throwable e) {
+            return 0;
+        }
+    }
+
+    /** Recordings deleted for the storage limit since the last call. */
+    static int takeDropped() {
+        int d = dropped;
+        dropped = 0;
+        return d;
     }
 
     private void kickUpload() {

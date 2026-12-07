@@ -51,10 +51,19 @@ final class Siren {
 
     /** Helper command "find my phone": rings for one minute, loud, even when the CCTV siren is switched off. */
     static synchronized void startFind(Context c) {
-        start(c, true);
+        start(c, true, 60000L);
+    }
+
+    /** Offline work: nobody can be told while the internet is away, so the camera phone itself rings (loud, `ms` long). */
+    static synchronized void startLocal(Context c, long ms) {
+        start(c, true, ms);
     }
 
     private static synchronized void start(Context c, boolean find) {
+        start(c, find, 0L);
+    }
+
+    private static synchronized void start(Context c, boolean find, long forMs) {
         if (track != null || (!find && !enabled(c))) return;
         try {
             // one cycle: 0.45 s at 960 Hz, then 0.45 s at 770 Hz (a little 3rd harmonic makes it sharp and loud)
@@ -92,7 +101,7 @@ final class Siren {
             t.play();
             track = t;
             int sc = secs(c);
-            main.postDelayed(autoStop, find ? 60000L : sc <= 0 ? CAP_MS : sc * 1000L);
+            main.postDelayed(autoStop, forMs > 0 ? forMs : find ? 60000L : sc <= 0 ? CAP_MS : sc * 1000L);
         } catch (Throwable e) {
             track = null;
         }
