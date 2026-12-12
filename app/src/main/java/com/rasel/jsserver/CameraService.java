@@ -1061,6 +1061,10 @@ public class CameraService extends Service {
                 }
                 if (!face && n > 0) { int n3 = personDet.count(bmp, dark, pm); if (n3 > 0) n = n3; }   // keep the body picture's boxes / embeddings
             }
+            if (safe && n < 0) {                                         // battery safe mode: ONLY a confirmed person raises an alert (no model / no picture = quiet)
+                if (lightJustOn) torchOnAt = SystemClock.elapsedRealtime() - motionHold * 1000L + 3000;
+                return;
+            }
             if (n > 0) people = n;                                       // -1 (no model / no picture): plain motion alarm as before
             if (n > 0) {
                 embs = personDet.lastEmbeddings();
